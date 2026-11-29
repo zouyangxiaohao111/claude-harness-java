@@ -5,6 +5,7 @@ import type { Client, StompSubscription } from '@stomp/stompjs'
 import '@xterm/xterm/css/xterm.css'
 import { terminalApi, type TerminalInfo, type TerminalOutputEvent } from '@/api/terminal'
 import { onSocketConnect } from '@/api/socket'
+import { createTopicRegistry, type TopicRegistry } from '@/api/topicSubscriptions'
 import { ApiError } from '@/api/rest'
 
 /**
@@ -132,6 +133,10 @@ export function TerminalPanel({ sessionId, sessionRunning, clientRef, showToast 
     return raw
   }
 
+  /** [统一订阅注册器] 各终端输出订阅统一登记（切会话 / 卸载时随 disposeHandle 一并退订）。 */
+  const registryRef = useRef<TopicRegistry | null>(null)
+  if (registryRef.current === null) registryRef.current = createTopicRegistry()
+  const registry = registryRef.current
   const handlesRef = useRef<Map<string, TermHandle>>(new Map())
   /** 每终端一个稳定的 ref 回调（内联箭头函数每次渲染都会 ref(null)→ref(el)，会把实例建了又销毁） */
   const screenRefCbsRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map())
@@ -183,6 +188,7 @@ export function TerminalPanel({ sessionId, sessionRunning, clientRef, showToast 
     return () => {
       cancelled = true
       disposeAll()
+      registry.disposeAll()
       setTerminals([])
       setActiveId(null)
     }
@@ -208,7 +214,7 @@ export function TerminalPanel({ sessionId, sessionRunning, clientRef, showToast 
     const client = clientHolderRef.current?.current
     if (!client?.connected) return
     const topic = `/topic/sessions/${sessionRef.current}/terminal/${id}`
-    h.sub = client.subscribe(topic, (msg) => {
+    h.sub = registry.subscribe(client, topic, (msg) => {
       const hh = handlesRef.current.get(id)
       if (!hh) return
       let evt: TerminalOutputEvent

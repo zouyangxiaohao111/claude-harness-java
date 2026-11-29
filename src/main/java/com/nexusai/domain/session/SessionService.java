@@ -2,6 +2,7 @@ package com.nexusai.domain.session;
 
 import com.alibaba.fastjson2.JSON;
 import com.mybatisflex.core.query.QueryWrapper;
+import com.nexusai.application.agent.LlmAgentLoop;
 import com.nexusai.application.agent.compact.MicroCompactor;
 import com.nexusai.application.agent.cost.CacheHitRate;
 import com.nexusai.application.agent.cost.CostTracker;
@@ -33,7 +34,11 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -179,6 +184,51 @@ public class SessionService {
             result.add(toDto(s));
         }
         return result;
+    }
+
+    /**
+     * [订阅收窄 2026-11-29] 本地自然日（系统时区）内有消息的会话 id。
+     *
+     * <p><b>WHY</b>：前端重启后把「全部会话」当 knownSessionIds 常驻订阅 status/permission topic，
+     * 本机 500+ 会话 ⇒ 单连接一次 500+ topic。用户裁定「只订阅今天还在活跃的（消息表中今天的自然日），
+     * 等用户跟历史的对话了自然就会被订阅」。⛔ 不能用 SessionDto.updatedAt 过滤（它只在生成标题时更新，
+     * 发消息不更新 ⇒ 漏掉今天发过消息的老会话）。
+     *
+     * <p><b>返回 = 两路并集</b>（用户 2026-11-29 裁定）：
+     * <ol>
+     *   <li>内存 RUNNING 会话（{@link LlmAgentLoop#activeSessionIds}，不新造注册表）——
+     *       「今天还没消息但正在跑」的会话也算；后端重启后内存为空是已知可接受项，由第 2 路兜底；</li>
+     *   <li>本地自然日有消息的会话（{@code messages.created_at >= 本地 0 点}）。</li>
+     * </ol>
+     * 当前会话由前端无条件并入名单（不依赖本接口）。
+     *
+     * <p><b>边界在 Java 算</b>：⛔ 不用 SQLite {@code localtime}（存值已带偏移，再做时区换算会二次偏移）。
+     * 阈值形态见 {@link MessageMapper#selectSessionIdsSince}（存量 = ISO 本地偏移；schema 默认 = UTC 短格式）。
+     * ⛔ 不用 {@code SessionDto.updatedAt}（只在生成标题时更新，发消息不更新）。
+     *
+     * @return 会话 id 并集（去重；RUNNING 在前，其余按 id 排序）
+     */
+    public List<String> activeTodaySessionIds() {
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate today = LocalDate.now(zone);
+        // 形态① 本仓实际写入口径：OffsetDateTime.toString()（本地偏移，如 2026-11-29T14:30:01.965+08:00）
+        String sinceIso = today.atStartOfDay().toString();   // 2026-11-29T00:00
+        // 形态② schema DEFAULT datetime('now') 的 UTC 短格式：本地 0 点换算到 UTC
+        String sinceUtcShort = today.atStartOfDay(zone).withZoneSameInstant(ZoneOffset.UTC)
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        Set<String> union = new LinkedHashSet<>();
+        // 路①：内存运行态（哨兵 no-session 不是真实会话，剔除）
+        for (String id : LlmAgentLoop.activeSessionIds()) {
+            if (id != null && !SessionKeys.isNoSession(id)) union.add(id);
+        }
+        // 路②：本地自然日有消息
+        List<String> ids = messageMapper.selectSessionIdsSince(sinceIso, sinceUtcShort);
+        if (ids != null) union.addAll(ids);
+        if (log.isDebugEnabled()) {
+            log.debug("[SessionService] activeToday: sinceIso={} sinceUtcShort={} running={} → 并集 {} 个会话",
+                sinceIso, sinceUtcShort, LlmAgentLoop.activeSessionIds().size(), union.size());
+        }
+        return new ArrayList<>(union);
     }
 
     /** {@link #search} 的每页条数上限（防止前端传超大 size 把整表拉回）。 */

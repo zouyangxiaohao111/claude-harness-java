@@ -2014,7 +2014,14 @@ public class SubagentExecutor {
             //   用户看到的是内置子代理在答。ACP 是 JSON-RPC 长连接，argv 模板 / streamFormat
             //   都不适用，故独立 runner + 独立规格（AcpRuntimeSpec）。
             if ("acp".equalsIgnoreCase(externalDef.runtime())) {
-                String acpAgentId = com.nexusai.application.agent.subagent.external.ExternalAgentRunner.newAgentId();
+                // [acp-identity 2026-11-29] 与外部运行时分支同一条规则：async 路径必须用
+                //   SubagentTool 注入的 agentIdOverride（=taskId/注册名），否则 ACP 自铸的 id
+                //   与父代理按名解析到的 taskId 不一致 ⇒ 右栏查不到 transcript、
+                //   SendMessage 也命不中（2026-11-29 真机：返回 a14d…，落盘 a5f7…）。
+                String acpAgentId = agentIdOverride != null && !agentIdOverride.isBlank()
+                        ? agentIdOverride
+                        : com.nexusai.application.agent.subagent.external.ExternalAgentRunner
+                                .newAgentId();
                 log.info("[SubagentExecutor] 走 ACP 运行时: type={} cwd={} agentId={}",
                         effectiveType, externalCwd, acpAgentId);
                 return com.nexusai.application.agent.acp.AcpAgentRunner.run(

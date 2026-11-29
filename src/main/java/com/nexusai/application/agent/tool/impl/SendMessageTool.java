@@ -1050,6 +1050,24 @@ public class SendMessageTool implements Tool {
         if (!(def instanceof com.nexusai.application.agent.subagent.AgentDefinition.ExternalAgentDefinition ext)) {
             return null;
         }
+        // ACP 是独立运行时（不进 ExternalRuntimeCatalog）：用 session/resume + 一轮 prompt 续接。
+        if ("acp".equalsIgnoreCase(ext.runtime())) {
+            java.nio.file.Path acpCwd = meta.get().cwd() == null
+                    ? null : java.nio.file.Path.of(meta.get().cwd());
+            try {
+                var conv = com.nexusai.application.agent.acp.AcpAgentRunner.resumeConversation(
+                        ext, null, acpCwd, conversationId, sessionId, agentId, summary, ctx, null);
+                try {
+                    var turn = conv.prompt(content);
+                    return ToolResult.success(call.id(), turn.text());
+                } finally {
+                    conv.close();
+                }
+            } catch (RuntimeException e) {
+                log.warn("[SendMessageTool] ACP 续接失败（回落原报错）: {}", e.getMessage());
+                return null;
+            }
+        }
         var preset = com.nexusai.application.agent.subagent.external.ExternalRuntimeCatalog
                 .find(ext.runtime());
         if (preset == null || !preset.supportsResume()) return null;

@@ -51,6 +51,8 @@ vi.mock('@/api/sessions', () => ({
       { id: OTHER, title: '乙会话', modelName: 'ds-openai/deepseek-v4-flash', mainProjectId: 'proj-app' },
     ]),
     create: vi.fn(), remove: vi.fn(), update: vi.fn(),
+    // [订阅收窄] App 启动拉「今天活跃会话」名单（空 = 只订当前会话）
+    activeToday: vi.fn(async () => ({ ids: [] })),
   },
 }))
 vi.mock('@/api/sessionFiles', () => ({ sessionFilesApi: { list: vi.fn(async () => []), diff: vi.fn(), revert: vi.fn() } }))

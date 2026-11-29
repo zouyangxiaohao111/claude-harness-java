@@ -1,6 +1,6 @@
 import { api, ApiError } from './rest'
 import { isCommonResult } from './peerInboxOutcome'
-import type { SessionDto, SessionSearchPage, SessionCreateRequest, SessionUpdateRequest, SessionToolDto, SessionToolPatchRequest, SessionToolCategory, SessionToolCategoryToggleRequest, SessionUsageResponse, ComputerUseApproval, ForkSessionRequest, ForkSessionResponse, PlanExitRequest, PlanExitResponse, SessionModeDto, SessionModeToggleRequest } from './types'
+import type { ActiveTodaySessionsResponse, SessionDto, SessionSearchPage, SessionCreateRequest, SessionUpdateRequest, SessionToolDto, SessionToolPatchRequest, SessionToolCategory, SessionToolCategoryToggleRequest, SessionUsageResponse, ComputerUseApproval, ForkSessionRequest, ForkSessionResponse, PlanExitRequest, PlanExitResponse, SessionModeDto, SessionModeToggleRequest } from './types'
 
 /**
  * [V329] 拆统一返回体：成功 = `success === true && code === 0`。
@@ -32,6 +32,11 @@ export const sessionApi = {
     api<SessionSearchPage>(
       `/sessions/search?q=${encodeURIComponent(q)}&page=${page}&size=${size}`,
     ),
+  /**
+   * [订阅收窄 2026-11-29] 本地自然日有消息的会话 id（`GET /sessions/active-today`）。
+   * 前端只对这些会话常驻订阅 status/permission topic；历史会话切到时由当前会话订阅补齐。
+   */
+  activeToday: () => api<ActiveTodaySessionsResponse>('/sessions/active-today'),
   get: (id: string) => api<SessionDto>(`/sessions/${encodeURIComponent(id)}`),
   create: (req: SessionCreateRequest) => api<SessionDto>('/sessions', { method: 'POST', body: req }),
   /** 分叉：从某轮末消息截断复制出一个新会话（标题追加「 分叉」，产物/附件按新会话 id 复制） */

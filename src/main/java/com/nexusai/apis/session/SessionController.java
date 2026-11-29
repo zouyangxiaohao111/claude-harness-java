@@ -77,6 +77,18 @@ public class SessionController {
     }
 
     /**
+     * [订阅收窄 2026-11-29] 本地自然日有消息的会话 id · {@code GET /api/v1/sessions/active-today}。
+     *
+     * <p>供前端把 STOMP 常驻订阅面从「全部会话」收窄到「今天活跃 + 当前会话」。
+     * 路径是字面量，Spring 优先于 {@code /{id}} 匹配（同 {@code /search}）。
+     */
+    @GetMapping("/active-today")
+    public com.nexusai.model.session.dto.ActiveTodaySessions activeToday() {
+        return new com.nexusai.model.session.dto.ActiveTodaySessions(
+            sessionService.activeTodaySessionIds());
+    }
+
+    /**
      * 会话模糊搜索（标题 / id 子串匹配）· 分页 · {@code GET /api/v1/sessions/search?q=&page=1&size=10}。
      *
      * <p>供左栏「任务」区搜索按钮打开的面板使用（此前面板只过滤静态演示数据 = 假搜索）。

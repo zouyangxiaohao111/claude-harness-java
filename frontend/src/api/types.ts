@@ -1035,6 +1035,15 @@ export interface SessionSearchPage {
   pageSize: number
 }
 
+/**
+ * [订阅收窄 2026-11-29] `GET /sessions/active-today`：本地自然日有消息的会话 id。
+ *
+ * <p>前端常驻订阅面 = 当前会话 + 本列表（不再用全量会话）。
+ */
+export interface ActiveTodaySessionsResponse {
+  ids: string[]
+}
+
 // ---- 用量统计（S3 · 对齐后端 GET /api/v1/stats StatsResponse）----
 // [V101 读侧重构] 数据源 = `llm_usage_calls` 明细表（唯一真源，聚合下推 SQL，无 rollup 表）；
 //   金额一律**元**（后端字段名 costYuan；旧 byModel.costUSD 与 anthropic 标志已删除）。

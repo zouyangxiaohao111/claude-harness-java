@@ -4,6 +4,7 @@ import { subagentApi } from '@/api/subagents'
 import { commandApi } from '@/api/command'
 import { ApiError } from '@/api/rest'
 import { onSocketConnect } from '@/api/socket'
+import { createTopicRegistry, type TopicRegistry } from '@/api/topicSubscriptions'
 import type { AgentTranscriptMessage, ChatMessageDto } from '@/api/types'
 import { MessageList } from '@/components/center/MessageList'
 import { useSubagentStore } from '@/stores/subagentStore'
@@ -65,6 +66,10 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
   /** 复用的 STOMP 连接（App 的 useChatSocket clientRef）· 省略 = 不订阅实时（测试/嵌入方） */
   clientRef?: { current: Client | null }
 }) {
+  /** [统一订阅注册器] 本组件的 STOMP 订阅统一登记（切 agent / 卸载时 disposeAll 兜底）。 */
+  const registryRef = useRef<TopicRegistry | null>(null)
+  if (registryRef.current === null) registryRef.current = createTopicRegistry()
+  const registry = registryRef.current
   const [msgs, setMsgs] = useState<AgentTranscriptMessage[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   /** 订阅期间收到的增量（已按 resolvedAgentId 过滤）· 与 msgs 按 uuid 合并 */
@@ -182,7 +187,7 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
       const client: Client | null = clientRef?.current ?? null
       if (!client?.connected) return
       try { sub?.unsubscribe() } catch { /* 旧订阅已随连接失效 */ }
-      sub = client.subscribe(topic, handle)
+      sub = registry.subscribe(client, topic, handle)
       // 订阅生效后补拉一次：闭合「首次拉取完成 → 订阅建立」之间写入的消息（按 uuid 幂等）。
       // 每次都补拉（不只在运行中）—— 重连/状态翻面同样可能有丢窗，代价只是一次 REST。
       subagentApi.transcript(sessionId, resolvedAgentId)
@@ -195,6 +200,7 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
       cancelled = true
       off()
       try { sub?.unsubscribe() } catch { /* 连接已失效 */ }
+      registry.disposeAll()
     }
   }, [sessionId, resolvedAgentId, clientRef, appendLive])
 

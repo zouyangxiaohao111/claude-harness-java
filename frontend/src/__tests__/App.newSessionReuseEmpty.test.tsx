@@ -57,6 +57,8 @@ vi.mock('@/api/sessions', () => ({
     ]),
     create: vi.fn(async () => { throw new Error('同组已有空会话时不应再创建') }),
     remove: vi.fn(), update: vi.fn(),
+    // [订阅收窄] App 启动拉「今天活跃会话」名单（空 = 只订当前会话）
+    activeToday: vi.fn(async () => ({ ids: [] })),
   },
 }))
 vi.mock('@/api/sessionFiles', () => ({ sessionFilesApi: { list: vi.fn(async () => []), diff: vi.fn(), revert: vi.fn() } }))

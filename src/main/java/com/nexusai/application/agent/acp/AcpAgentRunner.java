@@ -104,6 +104,8 @@ public final class AcpAgentRunner {
 
             client.initialize(INIT_TIMEOUT_MS);
             client.newSession(spec.cwd(), SESSION_TIMEOUT_MS);
+            // 会话 id 落 meta.conversationId ⇒ SendMessage 续接时作为 session/resume 的入参
+            state.acpSessionId = client.sessionId();
 
             JsonNode promptResult;
             try {
@@ -305,7 +307,7 @@ public final class AcpAgentRunner {
             Path sessionDir = ResumeService.resolveSessionDir(sessionId);
             AgentTranscript.writeMetadata(sessionDir, sessionId, agentId,
                     new AgentTranscript.AgentMetadata(def.agentType(), null, description,
-                            cwd != null ? cwd.toString() : null));
+                            cwd != null ? cwd.toString() : null, state.acpSessionId));
             String ts = OffsetDateTime.now().toString();
             List<Map<String, Object>> messages = new ArrayList<>();
             if (state.reasoning.length() > 0) {
@@ -390,6 +392,8 @@ public final class AcpAgentRunner {
         final StringBuilder reasoning = new StringBuilder();
         final Map<String, ToolEntry> tools = new LinkedHashMap<>();
         boolean transcriptWritten;
+        /** 本轮 ACP 会话 id（session/new 或 session/resume 的返回值）· 落 meta 供续接。 */
+        String acpSessionId;
 
         int toolCount() {
             return tools.size();

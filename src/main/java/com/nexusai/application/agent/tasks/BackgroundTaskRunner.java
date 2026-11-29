@@ -2521,6 +2521,11 @@ public class BackgroundTaskRunner {
         //   [FORK-02] 透传保留 worktree (SubagentExecutor Step 21.0 登记, CC getWorktreeResult)
         String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
             finalTask, result, finalTask.worktreePath(), finalTask.worktreeBranch());
+        // [notify-trace 2026-11-29] 定位「ACP 完成不触发队列事件」：
+        //   前后各一行看 size 是否 N→N+1。只有前一行 ⇒ enqueue 内部被挡/抛；
+        //   两行都在 ⇒ 入队成功、问题在消费侧（poll 谓词/streamContext）。
+        log.debug("[notify-trace] enqueue 前 task={} next={} session={} queueSize={} prevStatus={}",
+                taskId, next, finalTask.sessionId(), notificationQueue.size(), snapshot.status());
         notificationQueue.enqueuePendingNotification(
             new NotificationQueue.QueueItem(xml, "task-notification",
                 null,
@@ -2537,6 +2542,7 @@ public class BackgroundTaskRunner {
                 //   语义不同，不属本修正，一律不动（LocalShellTask.tsx:121-137,204 shell 才带 owning agentId）。
                 null,
                 null, false, null, false, null, finalTask.sessionId()));
+        log.debug("[notify-trace] enqueue 后 task={} queueSize={}", taskId, notificationQueue.size());
 
         emitTerminatedSdk(finalTask);
 

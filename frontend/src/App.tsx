@@ -2121,7 +2121,51 @@ function App() {
   //   压缩落库成功（complete.compacted=true）→ finalize 后收尾重拉尾页补对账层（即时层 = message.insert 插行）。
   // [会话状态同步] 实时监听「所有已知会话」的权限/提问（不止当前会话）——否则别的会话发起的
   //   AskUserQuestion 到达时无订阅者、事件被丢弃（侧栏无黄点，切回也不弹）。
-  const knownSessionIds = useMemo(() => storeSessions.map((s) => s.id), [storeSessions])
+  // [订阅收窄 2026-11-29] 常驻订阅面 = **当前会话 + 本地自然日有消息的会话**（用户裁定：
+//   「只订阅今天还在活跃的（消息表中今天的自然日），等用户跟历史的对话了自然就会被订阅」）。
+//   ⛔ 不用 storeSessions（= 全部会话，本机 500+ → 单连接 500+ topic）；
+//   ⛔ 不用 SessionDto.updatedAt 过滤（它只在生成标题时更新，发消息不更新 ⇒ 漏掉今天发过消息的老会话）。
+//   名单由后端算（GET /sessions/active-today = 内存 RUNNING ∪ 本地自然日有消息），
+//   启动拉一次 + **每 30 秒**刷新（⛔ 不跟 storeSessions 的 5s 轮询走）：
+//   后端重启后内存 RUNNING 为空，靠这个频率把「已落库但未订阅」的会话在 ~30s 内带进来。
+const [activeTodayIds, setActiveTodayIds] = useState<string[]>([])
+/** 拉取代次：连续请求（onConnect + 30s 定时器）时丢弃过期响应，⛔ 旧响应不得覆盖新名单。 */
+const activeTodaySeqRef = useRef(0)
+/**
+ * 拉一次 active-today（3s 超时）· 成功才写 state；失败/超时/过期响应 → null（保留上次名单）。
+ * onConnect（重启/切会话/首开三入口）与 30s 定时器共用本函数。
+ */
+const fetchActiveToday = useCallback(async (): Promise<string[] | null> => {
+  const seq = ++activeTodaySeqRef.current
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const r = await Promise.race([
+      sessionApi.activeToday(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('active-today timeout')), 3_000)
+      }),
+    ])
+    if (seq !== activeTodaySeqRef.current) return null
+    const ids = Array.isArray(r?.ids) ? r.ids : []
+    setActiveTodayIds(ids)
+    return ids
+  } catch {
+    // 老后端无该端点 / 超时 / 网络失败 → 保留上一次名单（一次抖动不掉订阅）
+    return null
+  } finally {
+    if (timer != null) clearTimeout(timer)
+  }
+}, [])
+useEffect(() => {
+  void fetchActiveToday()
+  const timer = window.setInterval(() => { void fetchActiveToday() }, 30_000)
+  return () => window.clearInterval(timer)
+}, [fetchActiveToday])
+const knownSessionIds = useMemo(() => {
+  // 当前会话必须始终在名单内（哪怕今天没消息）——否则它自己的 status/permission 订阅会丢
+  const ids = activeSessionId ? [activeSessionId, ...activeTodayIds] : activeTodayIds
+  return Array.from(new Set(ids))
+}, [activeSessionId, activeTodayIds])
   /**
    * [产物实时推送 2026-11-02] 后端抽取完成即推 → 立刻重拉产物列表（不再等 15 秒轮询）**并按需自动打开侧栏**。
    *
@@ -2178,7 +2222,7 @@ function App() {
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId])
-  const { clientRef } = useChatSocket(activeSessionId, activeStreams, showToast, handleSessionDone, handleQueueDrained, handleQueueChanged, handleReconnectReload, handleReconnectReload, knownSessionIds, handleArtifactPush)
+  const { clientRef } = useChatSocket(activeSessionId, activeStreams, showToast, handleSessionDone, handleQueueDrained, handleQueueChanged, handleReconnectReload, handleReconnectReload, knownSessionIds, handleArtifactPush, fetchActiveToday)
 
   // ---- away-summary：blur 5min 触发，REST 摘要回插为系统消息 ----
   useAwaySummary(activeSessionId, (text) => {

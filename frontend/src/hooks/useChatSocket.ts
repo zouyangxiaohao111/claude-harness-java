@@ -3,7 +3,7 @@ import { Client, type StompSubscription } from '@stomp/stompjs'
 import { parseGoalPayload } from '@/utils/goalState'
 import { useChatStore, type PermissionRequestItem } from '../stores/chatStore'
 import { sessionApi, type PermissionEventPayload } from '../api/sessions'
-import { createSocketClient, subscribeStream, notifySocketConnect, isChunk, isSubagentStream, isPushedUser, isComplete, isCitations, isMessageUsage, isToolCall, isToolResult, isBoundary, isMessageInsert, isRetry, isError, isCancelled, isStatus, isTokenWarning } from '../api/socket'
+import { createSocketClient, notifySocketConnect, isChunk, isSubagentStream, isPushedUser, isComplete, isCitations, isMessageUsage, isToolCall, isToolResult, isBoundary, isMessageInsert, isRetry, isError, isCancelled, isStatus, isTokenWarning } from '../api/socket'
 import { peerFailureRowFromEvent } from '../stores/messageTurns'
 import { useSubagentStore } from '../stores/subagentStore'
 import { useSkillSurveyStore } from '../components/center/SkillSurvey'
@@ -21,6 +21,7 @@ import { askQuestionSummary, markAskUserQuestionNotified } from '../utils/askUse
 import { sendSystemNotification } from '../utils/systemNotify'
 import { isQueuedCommandEditable } from './useCommandQueue'
 import { refreshServerRunning } from './useServerRunning'
+import { createTopicRegistry, type TopicRegistry } from '../api/topicSubscriptions'
 
 /**
  * [多会话运行点] 按 sid 一次性重查服务端运行态（非轮询 · 并发上限 6 · 失败静默）。
@@ -212,8 +213,8 @@ function taskUsageOf(u: TaskEventUsage | null | undefined): SubagentUsageStat | 
  * status：created → 刷新详情；deleted → 清空面板；messages → 追加气泡 + 未读计数。
  * 返回订阅句柄，供调用方按需解绑（leadSessionId 变化 / 会话切换 / 断线重连由 onConnect 兜底）。
  */
-function subscribeTeamTopics(client: Client, leadSessionId: string) {
-  const status = client.subscribe(`/topic/sessions/${leadSessionId}/team-status`, (msg) => {
+function subscribeTeamTopics(client: Client, leadSessionId: string, registry: TopicRegistry = createTopicRegistry()) {
+  const status = registry.subscribe(client, `/topic/sessions/${leadSessionId}/team-status`, (msg) => {
     try {
       const evt = JSON.parse(msg.body) as TeamStatusEvent
       const st = useTeamStore.getState()
@@ -228,7 +229,7 @@ function subscribeTeamTopics(client: Client, leadSessionId: string) {
       }
     } catch { /* 非法载荷忽略 */ }
   })
-  const messages = client.subscribe(`/topic/sessions/${leadSessionId}/team-messages`, (msg) => {
+  const messages = registry.subscribe(client, `/topic/sessions/${leadSessionId}/team-messages`, (msg) => {
     try {
       const evt = JSON.parse(msg.body) as TeammateMessageEvent
       // [2026-10-23] 按订阅键（lead 会话）入桶 —— 原实现追加进全局数组，多会话并行时串台
@@ -372,7 +373,7 @@ function replayPendingPermissions(sid: string): void {
 /** 订阅单会话 3 种权限 topics（message/bridge/channel）→ 入队。
  *  多会话各订阅各的；弹窗由 App 过滤当前会话（非本会话不默认弹，侧栏黄点提示）。
  *  导出仅供测试直接驱动（归一化字段清单是本模块唯一的入队点，改错无编译期约束）。 */
-export function subscribePermTopics(client: Client, sid: string): { message: StompSubscription; bridge: StompSubscription; channel: StompSubscription } {
+export function subscribePermTopics(client: Client, sid: string, registry: TopicRegistry = createTopicRegistry()): { message: StompSubscription; bridge: StompSubscription; channel: StompSubscription } {
   const topics = [
     { kind: 'message', topic: `/topic/sessions/${sid}/permission-requests` },
     { kind: 'bridge', topic: `/topic/sessions/${sid}/permission-bridge-requests` },
@@ -380,7 +381,7 @@ export function subscribePermTopics(client: Client, sid: string): { message: Sto
   ] as const
   const subs = {} as { message: StompSubscription; bridge: StompSubscription; channel: StompSubscription }
   topics.forEach(({ kind, topic }) => {
-    subs[kind] = client.subscribe(topic, (msg) => {
+    subs[kind] = registry.subscribe(client, topic, (msg) => {
       // ⭐ 解析结果**标注线格式类型**（不是 any）⇒ 三条通道的字段名由 `PermissionEventPayload`
       //   统一约束：后端改字段名（如 computerUse）时**编译期**报错，而不是静默丢字段
       //   ⇒ 症状（授权范围消失 / 命中 fail-loud）不会以「编译全绿但线上坏」的形式出现。
@@ -408,7 +409,7 @@ export function subscribePermTopics(client: Client, sid: string): { message: Sto
   //   · resolved       = 别处答了 → 关本地的弹窗（本订阅）
   //   最终都走 dequeuePermission —— 队列按 requestId 唯一，重复删是幂等的。
   if (!permissionResolvedSubs.has(sid)) {
-    const resolved = client.subscribe(`/topic/sessions/${sid}/permission-resolved`, (msg) => {
+    const resolved = registry.subscribe(client, `/topic/sessions/${sid}/permission-resolved`, (msg) => {
       try {
         // [P0] 后端同时下发 toolUseId（三条通道共用的关联键）。只按 requestId 删会漏掉
         //   bridge/channel 副本 ⇒ 卡片不消失、输入框锁死；这里按 `toolUseId ?? requestId`
@@ -427,7 +428,7 @@ export function subscribePermTopics(client: Client, sid: string): { message: Sto
     permissionResolvedSubs.set(sid, resolved)
   }
   if (!bridgeDismissSubs.has(sid)) {
-    const dismiss = client.subscribe(`/topic/sessions/${sid}/permission-bridge-dismiss`, (msg) => {
+    const dismiss = registry.subscribe(client, `/topic/sessions/${sid}/permission-bridge-dismiss`, (msg) => {
       try {
         const payload = JSON.parse(msg.body) as { requestId?: string }
         if (payload.requestId) useChatStore.getState().dequeuePermission(payload.requestId)
@@ -439,7 +440,7 @@ export function subscribePermTopics(client: Client, sid: string): { message: Sto
   //   只补到已存在的卡片上；请求卡片由 message 通道先到（后端顺序保证），
   //   没找到就忽略 —— 绝不因此新建一张卡。
   if (!permissionDeliverySubs.has(sid)) {
-    const delivery = client.subscribe(`/topic/sessions/${sid}/permission-delivery`, (msg) => {
+    const delivery = registry.subscribe(client, `/topic/sessions/${sid}/permission-delivery`, (msg) => {
       try {
         const payload = JSON.parse(msg.body) as {
           requestId?: string
@@ -539,8 +540,26 @@ export function useChatSocket(
    * <p>⚠️ 必须放在参数表**末尾**：调用方全用位置参数，插在中间会让后续实参整体错位。
    */
   onArtifactPush?: (sid: string, payload: ArtifactPushPayload) => void,
+  /**
+   * [active-today 重启主动补齐 2026-11-29] 拉一次「今天活跃」会话名单（成功 → ids；失败/超时 → null）。
+   *
+   * <p>onConnect（首开 / 后端重启重连 / 切会话重建）会**立即**调用它，完成后才建 known 订阅；
+   * 失败沿用当前名单继续订阅。30s 定时器是兜底，二者并存。
+   */
+  fetchActiveToday?: () => Promise<string[] | null>,
 ) {
   const clientRef = useRef<Client | null>(null)
+  /** [统一订阅注册器] 本 hook 所有 STOMP 订阅的唯一登记点：切会话 / 断连 / 卸载一把清空。 */
+  const registryRef = useRef<TopicRegistry | null>(null)
+  if (registryRef.current === null) registryRef.current = createTopicRegistry()
+  const registry = registryRef.current
+  /** 最近一次已处理的 sessionId（区分首挂载与真实切换） */
+  const lastSessionSidRef = useRef<string | null>(null)
+  /** 切会话重建连接的串行链（快速连切时不并发 deactivate/activate） */
+  const reconnectChainRef = useRef<Promise<void>>(Promise.resolve())
+  /** [订阅兜底 A] 断连/切会话前仍「应持续接收」的会话 stream topic（重连后补订）——
+   *  仅保留当前会话 / activeStreams / 已知会话，避免把历史访问过的 sid 无限累积回来。 */
+  const resubscribeStreamSidsRef = useRef<Set<string>>(new Set())
   const setConnection = useChatStore((s) => s.setConnection)
   /** 当前会话团队 leadSessionId（STOMP 订阅键 · TeamPanel 从 teamContext 写入） */
   const leadSessionId = useTeamStore((s) => s.leadSessionId)
@@ -549,6 +568,11 @@ export function useChatSocket(
   /** 名单经 ref 读最新值（onConnect 闭包用） */
   const knownSessionIdsRef = useRef<string[]>(knownSessionIds ?? [])
   knownSessionIdsRef.current = knownSessionIds ?? []
+  /** [active-today] onConnect 主动拉名单的函数（经 ref：onConnect 闭包建立于 [] 依赖，不能捕获过期 prop） */
+  const fetchActiveTodayRef = useRef(fetchActiveToday)
+  fetchActiveTodayRef.current = fetchActiveToday
+  /** [active-today] 连续 onConnect 的代次：旧响应不得覆盖新名单 */
+  const knownSessionsSyncSeqRef = useRef(0)
   /** [多会话运行点] 上次已处理的已知会话集合（差集守卫）。null = 尚未初始化（首次 effect 只记账不重查，
    *  载入那一次由 onConnect 的全量重建覆盖）—— storeSessions 每 5s 刷新 ⇒ knownSessionIds 引用每次都变，
    *  全量重建会退化成「每 5s × N 个 GET」。 */
@@ -639,11 +663,11 @@ export function useChatSocket(
     // Team 协作 topics（方案3：按 lead 会话订阅）。当前 sid 常驻订阅——创建团队的会话 = 当前会话，
     //   团队创建瞬间 leadSessionId 尚未写入 store，若只靠 leadSessionId 订阅会漏 created 事件。
     //   lead 会话的 team 订阅由独立 leadSessionId effect 负责（不在此，避免双订）。
-    const activeTeamSub = subscribeTeamTopics(client, sid)
+    const activeTeamSub = subscribeTeamTopics(client, sid, registry)
     subs.push(activeTeamSub.status, activeTeamSub.messages)
     teamSubsRef.current = { status: activeTeamSub.status, messages: activeTeamSub.messages }
     // Todo 清单（整体替换语义）
-    subs.push(client.subscribe(`/topic/sessions/${sid}/todos`, (msg) => {
+    subs.push(registry.subscribe(client, `/topic/sessions/${sid}/todos`, (msg) => {
       let raw: Record<string, unknown>
       try { raw = JSON.parse(msg.body) } catch { return }
       if (raw.type !== 'todo.update') return
@@ -652,7 +676,7 @@ export function useChatSocket(
       useTodoStore.getState().setTodos(todoKey, list)
     }))
     // 会话级事件 / skill_improvement.suggestion
-    subs.push(client.subscribe(`/topic/sessions/${sid}`, (msg) => {
+    subs.push(registry.subscribe(client, `/topic/sessions/${sid}`, (msg) => {
       const raw = JSON.parse(msg.body) as SkillImprovementSuggestionWire
       if (raw.type === 'skill_improvement.suggestion') {
         useSkillSurveyStore.getState().show({
@@ -676,7 +700,7 @@ export function useChatSocket(
    *   原会话切走后仍需收到 → 按 sid 登记，不随 sessionId 重订（对齐 stream/perm/status 模式）。 */
   function subscribeSessionLevel(client: Client, sid: string) {
     if (sessionLevelSubsRef.current.has(sid)) return
-    const token = client.subscribe(`/topic/sessions/${sid}/token-warning`, (msg) => {
+    const token = registry.subscribe(client, `/topic/sessions/${sid}/token-warning`, (msg) => {
       let raw: Record<string, unknown>
       try { raw = JSON.parse(msg.body) } catch { return }
       const st = useChatStore.getState()
@@ -698,7 +722,7 @@ export function useChatSocket(
     //   与既有轮末 3 秒补拉同一条路径，避免两处各自解析 DTO 而漂移）。
     //   WHY 要这两个字段：只「踢一脚」的话，App 不知道推的是哪一条 ⇒ 只能取 list[0]
     //   ⇒ 旧产物被重新推送时会被当成新的弹出来（用户实测「新轮次会默认打开之前的产物」）。
-    const artifact = client.subscribe(`/topic/sessions/${sid}/artifact`, (msg) => {
+    const artifact = registry.subscribe(client, `/topic/sessions/${sid}/artifact`, (msg) => {
       let raw: Record<string, unknown> | null = null
       try { raw = JSON.parse(msg.body) } catch { return }
       const artifactNode = raw?.artifact as { id?: unknown; kind?: unknown } | undefined
@@ -712,14 +736,14 @@ export function useChatSocket(
       onArtifactPushRef.current?.(sid, payload)
     })
     // 压缩进度（compact-progress · 按 sid 常驻）：manual/auto /compact 进行中 → 驱动输入框上方进度横幅 + 发送键变停止
-    const compact = client.subscribe(`/topic/sessions/${sid}/compact-progress`, (msg) => {
+    const compact = registry.subscribe(client, `/topic/sessions/${sid}/compact-progress`, (msg) => {
       let raw: Record<string, unknown>
       try { raw = JSON.parse(msg.body) } catch { return }
       // [透传 sid] 订阅闭包里的 sid 即事件归属会话 —— 原实现把 raw 交给无 sid 的 handler，
       //   任何会话的事件都写进同一个全局对象（切会话后 B 显示 A 的进度）。
       handleCompactEvent(sid, raw as CompactProgressWire)
     })
-    const queue = client.subscribe(`/topic/sessions/${sid}/queue`, (msg) => {
+    const queue = registry.subscribe(client, `/topic/sessions/${sid}/queue`, (msg) => {
       let raw: Record<string, unknown>
       try { raw = JSON.parse(msg.body) } catch { return }
       // isEditable 判据单点 = isQueuedCommandEditable（CC :359-361 非 task-notification && !isMeta）——
@@ -746,7 +770,7 @@ export function useChatSocket(
       }
     })
     // [Phase2 · session-file-panel-collapse-atfile] 会话改动文件（files.changed · 全量快照整表替换 → chatStore.changedFiles）
-    const files = client.subscribe(`/topic/sessions/${sid}/files`, (msg) => {
+    const files = registry.subscribe(client, `/topic/sessions/${sid}/files`, (msg) => {
       let parsed: unknown
       try { parsed = JSON.parse(msg.body) } catch { return }
       const raw = parsed as { files?: Array<{ path?: string | null; status?: string | null; additions?: number | null; deletions?: number | null }> } | null
@@ -758,7 +782,7 @@ export function useChatSocket(
     //   ⚠️ 归一判据单点 = utils/goalState.parseGoalPayload（字段缺失/类型不对 → null ⇒ 不渲染坏 UI）。
     //   前端**不自己推断** phase（那会重演 DSH「activation 失真」的坑：进程内状态重启后 disarm，
     //   UI 直读会误判「在跑」）。
-    const goal = client.subscribe(`/topic/sessions/${sid}/goal`, (msg) => {
+    const goal = registry.subscribe(client, `/topic/sessions/${sid}/goal`, (msg) => {
       let raw: Record<string, unknown>
       try { raw = JSON.parse(msg.body) } catch { return }
       if (raw.type !== 'goal.changed') return
@@ -788,7 +812,7 @@ export function useChatSocket(
     if (!client?.connected) return
     for (const sid of knownSessionIdsRef.current) {
       if (!sid || permSubsRef.current.has(sid) || watchSubsRef.current.has(sid)) continue
-      watchSubsRef.current.set(sid, client.subscribe(`/topic/sessions/${sid}/permission-requests`, (msg) => {
+      watchSubsRef.current.set(sid, registry.subscribe(client, `/topic/sessions/${sid}/permission-requests`, (msg) => {
         try {
           const raw = JSON.parse(msg.body) as PermissionEventPayload
           if (!raw?.requestId) return
@@ -818,16 +842,28 @@ export function useChatSocket(
     if (!sid || streamSubsRef.current.has(sid)) return
     const topic = `/topic/sessions/${sid}/stream`
     console.debug('[sub] stream subscribe（当前会话常驻）', { sid, topic })
-    streamSubsRef.current.set(sid, subscribeStream(client, topic, (evt) => acceptStreamEvent(evt, topic)))
+    streamSubsRef.current.set(sid, registry.subscribeStream(client, topic, (evt) => acceptStreamEvent(evt, topic)))
   }
 
-  // ---- STOMP client 单例（mount 一次创建，sessionId 变化不重建 → 原会话订阅常驻不丢）----
+  // ---- STOMP client 单例（mount 一次创建；⚠️ sessionId **真实切换**时由下方 effect deactivate→activate
+//   重建连接以清掉 broker 侧旧 topic 订阅 —— client 对象复用，不重新 createSocketClient）----
   useEffect(() => {
     // STOMP 断线/关闭时清空订阅登记（断线后所有 STOMP subscription 随连接失效；map 残留会让
     //   onConnect 重连时的 ensureSessionStream/subscribeStatusTopic/subscribeSessionLevel 等幂等
     //   判断误判「已订阅」→ 永不重订 → 该会话 chunk/complete 事件永久丢失（打字机卡死 / resume
     //   会话无打字机 / 无法停止）。@stomp/stompjs 断线只重连连接、不自动重订阅，必须由 onConnect 重建。）
     const clearSubscriptions = () => {
+      // [订阅兜底 A] 快照「仍应持续接收」的 stream 会话（重连后补订；后台/子代理/cron 代跑的轮次
+      //   不在 activeStreams、又可能不是当前会话，仅靠 onConnect 的现有路径会漏订 → 该轮帧永久丢）。
+      const stillRelevant = (sid: string) =>
+        sid === sessionIdRef.current
+        || !!activeStreamsRef.current[sid]
+        || knownSessionIdsRef.current.includes(sid)
+      resubscribeStreamSidsRef.current = new Set(
+        [...streamSubsRef.current.keys()].filter(stillRelevant),
+      )
+      // [统一订阅注册器] 连接已失效 → 先清空登记表（逐条 unsubscribe 会因断连抛错，内部已 try/catch）
+      registry.disposeAll()
       sessionScopedSubsRef.current = []
       sessionLevelSubsRef.current.clear()
       streamSubsRef.current.clear()
@@ -841,6 +877,8 @@ export function useChatSocket(
       statusSubsRef.current.clear()
     }
     const client = createSocketClient()
+    // 首挂载：本 hook 的第一个 sessionId 记为基线（只有后续真实切换才触发连接重建）
+    lastSessionSidRef.current = sessionIdRef.current
     client.onDisconnect = () => { setConnection('disconnected'); clearSubscriptions() }
     client.onWebSocketClose = () => {
       // [打字机节流] 断连前 flush 缓冲（把已收到但仍在窗口内的增量渲染, 减少断连视觉缺口）
@@ -860,10 +898,17 @@ export function useChatSocket(
         // [会话状态同步] 重连后同样补拉当前会话的 pending（断线期间到达的请求不会重放）
         replayPendingPermissions(sid)
         sessionScopedSubsRef.current = subscribeCurrentSessionScoped(client, sid)
+        // [订阅兜底 A] 重连/切会话重建后补回「非当前会话」的 lead 团队订阅（原实现只在
+        //   leadSessionId 变化时建立，连接重建后 map 已清空 → 不补则团队面板停更）。
+        const leadSid = useTeamStore.getState().leadSessionId
+        if (leadSid && leadSid !== sid) {
+          const teamSubs = subscribeTeamTopics(client, leadSid, registry)
+          teamLeadSubsRef.current = { status: teamSubs.status, messages: teamSubs.messages }
+        }
         // 会话级常驻订阅（token-warning / queue）
         subscribeSessionLevel(client, sid)
         // C1 · 当前会话常驻订阅权限 topics（leader 会话 idle 时 worker 发权限请求也能收到）
-        if (!permSubsRef.current.has(sid)) permSubsRef.current.set(sid, subscribePermTopics(client, sid))
+        if (!permSubsRef.current.has(sid)) permSubsRef.current.set(sid, subscribePermTopics(client, sid, registry))
         // 常驻订阅会话 status topic（session.title/session.status）
         subscribeStatusTopic(client, sid)
         // cron/Ask 实时流：当前会话 stream topic 常驻订阅（后端主动推流也能收到）
@@ -871,19 +916,47 @@ export function useChatSocket(
       }
       // 多会话订阅：对每个活跃会话订阅 stream + 权限 topics（动态增删 · 见 syncAllStreams）
       syncAllStreams(client)
-      // [会话状态同步] 连接建立/重连 → 为已知会话补订 permission-requests（实时黄点）
-      syncKnownPermSubscriptions(client)
-      // [多会话运行点] 已知会话的 status topic 全部补订（非当前会话的起轮/收口事件才有人收）
-      syncKnownStatusSubscriptions(client)
-      // [多会话运行点] 连接建立/重连 → 一次性重建**全部**已知会话的服务端运行态（F5/重启后侧栏点的唯一补齐途径）。
-      //   ⛔ 放在所有订阅之后，别做成轮询（实时翻转走上面的 status 事件）。
-      {
+      // 用「已知会话名单」建 status/permission 订阅 + 重建运行态（名单可能刚被 active-today 刷新）。
+      const applyKnownSubscriptions = () => {
+        // [会话状态同步] 为已知会话补订 permission-requests（实时黄点）
+        syncKnownPermSubscriptions(client)
+        // [多会话运行点] 已知会话的 status topic 全部补订（非当前会话的起轮/收口事件才有人收）
+        syncKnownStatusSubscriptions(client)
+        // [多会话运行点] 一次性重建**全部**已知会话的服务端运行态（F5/重启后侧栏点的唯一补齐途径）。
+        //   ⛔ 不做成轮询（实时翻转走 status 事件）。
         const known = knownSessionIdsRef.current.filter(Boolean)
         knownIdsSnapRef.current = new Set(known)
         void rebuildKnownRunning(known)
       }
+      // [active-today · 重启主动补齐 2026-11-29] 用户要求「每次重启主动做一次」：
+      //   连接建立/重连成功（后端重启 → WS 必断 → 重连；切会话重建；首开）**立即**拉一次名单，
+      //   拉取完成后再建 known 订阅 —— 不等 30s 定时器。失败/超时 → 沿用当前名单继续订阅
+      //   （⛔ 不因一次请求失败一个都不订）。连续 onConnect 用代次丢弃过期响应。
+      const fetchFn = fetchActiveTodayRef.current
+      if (!fetchFn) {
+        applyKnownSubscriptions()
+      } else {
+        const seq = ++knownSessionsSyncSeqRef.current
+        void (async () => {
+          let fresh: string[] | null = null
+          try { fresh = await fetchFn() } catch { fresh = null }
+          if (seq !== knownSessionsSyncSeqRef.current) return   // 过期响应丢弃
+          if (fresh) {
+            // 当前会话无条件并入（哪怕今天没消息）—— 它自己的 status/permission 订阅不能丢
+            const cur = sessionIdRef.current
+            knownSessionIdsRef.current = Array.from(new Set([...(cur ? [cur] : []), ...fresh]))
+          }
+          applyKnownSubscriptions()
+        })()
+      }
+      // [订阅兜底 A] 重建断连/切会话前仍在接收的会话 stream + 会话级常驻订阅（幂等）
+      for (const sid of resubscribeStreamSidsRef.current) {
+        ensureSessionStream(client, sid)
+        subscribeSessionLevel(client, sid)
+      }
+      resubscribeStreamSidsRef.current.clear()
       // 后台任务 SDK 事件通道（/topic/tasks）：drain 出站为 JSON 数组；tool_use_summary 为单对象
-      client.subscribe(TASKS_TOPIC, (msg) => {
+      registry.subscribe(client, TASKS_TOPIC, (msg) => {
         const raw = JSON.parse(msg.body)
         const events: TaskEvent[] = Array.isArray(raw) ? raw : [raw]
         events.forEach(handleTaskEvent)
@@ -924,6 +997,8 @@ export function useChatSocket(
       teamLeadSubsRef.current = null
       for (const sub of statusSubsRef.current.values()) sub.unsubscribe()
       statusSubsRef.current.clear()
+      // [统一订阅注册器] 兜住上面未逐一退订的订阅（/topic/tasks、goal、watch 名单）
+      registry.disposeAll()
       // [多会话隔离] 压缩进度表（ui+累加器）/ 渐隐定时器随 hook 卸载整体释放（每会话一份 → 逐个清）
       for (const t of compactDoneTimersRef.current.values()) clearTimeout(t)
       compactDoneTimersRef.current.clear()
@@ -934,12 +1009,41 @@ export function useChatSocket(
   }, [])
 
   // 子代理历史按会话分区（localStorage 持久化 · 切会话恢复对应历史）+ 当前会话 scoped 订阅切换。
-  //   client 单例不重建 → 原会话 stream/perm/status 订阅常驻；仅重订当前会话 team/todo/token/queue/skill。
+  //
+  // [订阅兜底 A · 2026-11-29] **真实会话切换**时重建 STOMP 连接（deactivate → activate）：
+  //   broker 侧随连接丢弃旧 sid 的全部 topic 订阅 —— 这是「订阅只增不减」（实测单连接 578 个
+  //   topic）的根治手段。重连后 onConnect 按最新 sessionId 全量重订（scoped / stream / perm /
+  //   status / known）+ 尾页重拉 + pending 补拉，行为与断线重连同一条路径，不新增一套逻辑。
+  //   首次赋值（null → sid）与首挂载不走重建：此时本就只有当前会话的订阅，直接沿用原订阅路径。
   useEffect(() => {
     useSubagentStore.getState().setSession(sessionId)
-    const client = clientRef.current
-    if (!client?.connected) return
     if (!sessionId) return
+    const client = clientRef.current
+    const prev = lastSessionSidRef.current
+    lastSessionSidRef.current = sessionId
+    if (!client) return
+    if (prev !== null && prev !== sessionId) {
+      // 串行链：快速连切时上一轮 deactivate/activate 未完成也不再并发启动
+      reconnectChainRef.current = reconnectChainRef.current.then(async () => {
+        try {
+          // 快照仍应持续接收的 stream 会话（deactivate 触发的 onDisconnect 也会再算一次，二者合并）
+          for (const sid of streamSubsRef.current.keys()) {
+            if (sid === sessionId || !!activeStreamsRef.current[sid] || knownSessionIdsRef.current.includes(sid)) {
+              resubscribeStreamSidsRef.current.add(sid)
+            }
+          }
+          registry.disposeAll()
+          if (typeof client.deactivate === 'function' && typeof client.activate === 'function') {
+            await client.deactivate()
+            await client.activate()
+          }
+        } catch (e) {
+          console.warn('[sub] 切会话重建连接失败，沿用现有连接', e)
+        }
+      })
+      return
+    }
+    if (!client.connected) return
     // 切换 scoped 订阅：先退订旧会话的 team/todo/token/queue/skill，再订阅新会话
     unsubscribeCurrentSessionScoped()
     sessionScopedSubsRef.current = subscribeCurrentSessionScoped(client, sessionId)
@@ -947,7 +1051,7 @@ export function useChatSocket(
     subscribeSessionLevel(client, sessionId)
     // C1 · 新会话常驻订阅权限 topics
     if (!permSubsRef.current.has(sessionId)) {
-      permSubsRef.current.set(sessionId, subscribePermTopics(client, sessionId))
+      permSubsRef.current.set(sessionId, subscribePermTopics(client, sessionId, registry))
     }
     // 常驻订阅会话 status topic
     subscribeStatusTopic(client, sessionId)
@@ -1043,11 +1147,11 @@ export function useChatSocket(
         const topic = `/topic/sessions/${sid}/stream`
         // TEMP 诊断：确认会话级单 topic 订阅建立（sid 对应 B 会话应出现）
         console.debug('[sub] stream subscribe', { sid, topic })
-        streamSubsRef.current.set(sid, subscribeStream(client, topic, (evt) => acceptStreamEvent(evt, topic)))
+        streamSubsRef.current.set(sid, registry.subscribeStream(client, topic, (evt) => acceptStreamEvent(evt, topic)))
       }
       if (!permSubsRef.current.has(sid)) {
         console.debug('[sub] perm subscribe', { sid })
-        permSubsRef.current.set(sid, subscribePermTopics(client, sid))
+        permSubsRef.current.set(sid, subscribePermTopics(client, sid, registry))
       }
       // 会话级常驻订阅（queue.drained 排队消费 / token-warning 压缩警告）· 按 sid 常驻，切走不退订
       subscribeSessionLevel(client, sid)
@@ -1083,7 +1187,7 @@ export function useChatSocket(
     teamLeadSubsRef.current = null
     if (!client?.connected || !leadSessionId) return
     // leadSessionId 已由当前会话常驻订阅覆盖 → 仅当指向其他会话才额外订阅
-    const subs = subscribeTeamTopics(client, leadSessionId)
+    const subs = subscribeTeamTopics(client, leadSessionId, registry)
     teamLeadSubsRef.current = { status: subs.status, messages: subs.messages }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [leadSessionId])
@@ -1095,7 +1199,7 @@ export function useChatSocket(
     if (statusSubsRef.current.has(sid)) return
     const topic = `/topic/sessions/${sid}/status`
     console.debug('[status-topic] subscribe', { sid, topic })
-    statusSubsRef.current.set(sid, client.subscribe(topic, (msg) => {
+    statusSubsRef.current.set(sid, registry.subscribe(client, topic, (msg) => {
       try {
         const evt = JSON.parse(msg.body) as StreamEvent
         dispatchEvent(evt, topic)

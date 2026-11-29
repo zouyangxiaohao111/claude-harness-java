@@ -31,8 +31,13 @@ const fakeClient = vi.hoisted(() => {
     onConnect: null as null | (() => void),
     onDisconnect: null as null | (() => void),
     onWebSocketClose: null as null | (() => void),
+    // [订阅兜底 A] 切会话会 deactivate→activate 重建连接：断连丢弃全部订阅（broker 语义），
+    //   测试里显式调 onConnect 模拟重连完成（真实 stomp 由 CONNECTED 帧触发）。
     activate: () => {},
-    deactivate: async () => {},
+    deactivate: async () => {
+      for (const s of subscriptions) s.unsubscribed = true
+      fakeClient.onDisconnect?.()
+    },
     publish: () => {},
     subscribe: (destination: string, cb: (msg: { body: string }) => void) => {
       const rec = { destination, cb, unsubscribed: false }
@@ -75,8 +80,15 @@ function HostWithStreams({ sid, streams }: { sid: string; streams: Record<string
   )
 }
 
+/** 投递到**最新**的该会话 stream 订阅（切会话重连后旧句柄已随连接失效，新句柄才是活的）。 */
+function latestStreamSub(sid: string) {
+  return [...fakeClient.subscriptions]
+    .reverse()
+    .find((s) => s.destination === `/topic/sessions/${sid}/stream`)
+}
+
 function pushChunk(sid: string, assistantMessageId: string, delta: string) {
-  const sub = fakeClient.subscriptions.find((s) => s.destination === `/topic/sessions/${sid}/stream`)
+  const sub = latestStreamSub(sid)
   if (!sub) throw new Error(`前置失败：${sid} 的 stream topic 未订阅`)
   act(() => { sub.cb({ body: JSON.stringify({ type: 'message.chunk', sessionId: sid, assistantMessageId, delta }) }) })
 }
@@ -110,21 +122,26 @@ describe('[跨会话流式] 切走期间的内容，切回立即可见', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 40)) })
     expect(container!.textContent).toContain('前半段')
 
-    // ---- 切到 B ----
+    const beforeSwitchCount = fakeClient.subscriptions.length
+
+    // ---- 切到 B（重连：旧连接订阅全部失效，onConnect 按新连接重订） ----
     act(() => { root!.render(<Host sid={B} />) })
     await act(async () => { await new Promise((r) => setTimeout(r, 40)) })
+    act(() => { fakeClient.onConnect?.() })
+
+    // A 仍是活跃流 ⇒ 重连后必须重新订阅（旧句柄已随连接失效，新句柄必须存在且未被退订）
+    const subA = latestStreamSub(A)
+    expect(fakeClient.subscriptions.length, '重连后应重建订阅').toBeGreaterThan(beforeSwitchCount)
+    expect(subA?.unsubscribed, '重连后 A 的 stream 订阅未重建 ⇒ 后续内容必丢').toBe(false)
 
     // 切走期间 A 仍在推流
     pushChunk(A, 'blk-a', '后半段')
     await act(async () => { await new Promise((r) => setTimeout(r, 40)) })
 
-    // A 的 stream 订阅不得被退订（否则后续 chunk 永久丢失）
-    const subA = fakeClient.subscriptions.find((s) => s.destination === `/topic/sessions/${A}/stream`)
-    expect(subA?.unsubscribed, '切走后 A 的 stream 订阅被退订 ⇒ 后续内容必丢').toBe(false)
-
     // ---- 切回 A：store 已是最新 ⇒ 渲染立即包含两段 ----
     act(() => { root!.render(<Host sid={A} />) })
     await act(async () => { await new Promise((r) => setTimeout(r, 40)) })
+    act(() => { fakeClient.onConnect?.() })
 
     expect(container!.textContent).toContain('前半段')
     expect(container!.textContent).toContain('后半段')
@@ -147,15 +164,16 @@ describe('[跨会话流式] 切走期间的内容，切回立即可见', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 40)) })
     expect(container!.textContent).toContain('开始')
 
-    // 切到 B，且 activeStreams 仍为空（模拟后台轮次从未登记）—— effect 依赖变化会触发 syncAllStreams
+    // 切到 B，且 activeStreams 仍为空（模拟后台轮次从未登记）—— 重连后 A 仍须重订
     act(() => { root!.render(<HostWithStreams sid={B} streams={{}} />) })
     await act(async () => { await new Promise((r) => setTimeout(r, 40)) })
+    act(() => { fakeClient.onConnect?.() })
 
-    const subA = fakeClient.subscriptions.find((s) => s.destination === `/topic/sessions/${A}/stream`)
-    expect(subA, '前置失败：A 的 stream 订阅应已建立').toBeTruthy()
+    const subA = latestStreamSub(A)
+    expect(subA, '前置失败：A 的 stream 订阅应已重建').toBeTruthy()
     expect(
       subA?.unsubscribed,
-      'A 不在 activeStreams（后台代跑轮）且已切走 ⇒ 旧判据会退订；订阅一摘，该轮帧永久丢失',
+      'A 不在 activeStreams（后台代跑轮）且已切走 ⇒ 重连后必须补订；订阅一摘，该轮帧永久丢失',
     ).toBe(false)
 
     // 行为级验证：切走后 A 的后台内容仍能进入 store
