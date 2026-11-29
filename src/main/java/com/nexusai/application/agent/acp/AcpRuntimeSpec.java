@@ -238,7 +238,7 @@ public record AcpRuntimeSpec(
         // 出站代理：agy（Google）在本机直连不通，必须继承应用的出站代理配置
         //   （设置页 settings.http_proxy → 环境变量 → 无）。未配置 ⇒ 不注入。
         // ⛔ 与 ExternalRuntimeSpec.outboundProxyEnv 同源，别在这里另写一份解析。
-        env.putAll(com.nexusai.application.agent.subagent.external.ExternalRuntimeSpec.outboundProxyEnv());
+        env.putAll(com.nexusai.application.agent.subagent.external.ExternalRuntimeSpec.outboundProxyEnv(runtime));
         return Map.copyOf(env);
     }
 }

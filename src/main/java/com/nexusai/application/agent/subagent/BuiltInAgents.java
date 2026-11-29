@@ -536,6 +536,59 @@ public class BuiltInAgents {
         .filename("acp-external")
         .build();
 
+    // ── 外部 CLI 运行时 Agent · 内置定义 ─────────────────────────────────────
+    // 随安装包内置，装完即可派发，无需用户往 ~/.nexusai/agents 写 md。
+    // 用户若写了同 agentType 的 md，按 6 组优先级（user > built-in）覆盖本定义。
+
+    public static final AgentDefinition CLAUDE_EXTERNAL_AGENT = AgentDefinition.ExternalAgentDefinition.builder(
+            "claude-external",
+            "把整段编码任务交给本机的 Claude Code CLI 执行（独立进程、独立上下文）。"
+                + "适合需要大范围读改代码、或想让另一个模型独立给方案的场景。任务描述要自足，"
+                + "对方看不到本会话的上下文。",
+            "built-in", "")
+        .runtime("claude")
+        .color("orange")
+        .filename("claude-external")
+        .build();
+
+    public static final AgentDefinition CODEX_EXTERNAL_AGENT = AgentDefinition.ExternalAgentDefinition.builder(
+            "codex-external",
+            "把任务交给本机 codex CLI 执行（DeepSeek 后端）。任务描述要自足，对方看不到本会话上下文。",
+            "built-in", "")
+        .runtime("codex")
+        .color("blue")
+        .filename("codex-external")
+        .build();
+
+    public static final AgentDefinition OPENCODE_EXTERNAL_AGENT = AgentDefinition.ExternalAgentDefinition.builder(
+            "opencode-external",
+            "把任务交给本机 opencode CLI 执行。任务描述要自足，对方看不到本会话上下文。",
+            "built-in", "")
+        .runtime("opencode")
+        .color("cyan")
+        .filename("opencode-external")
+        .build();
+
+    public static final AgentDefinition PI_EXTERNAL_AGENT = AgentDefinition.ExternalAgentDefinition.builder(
+            "pi-external",
+            "把任务交给本机 pi CLI 执行。任务描述要自足，对方看不到本会话上下文。",
+            "built-in", "")
+        .runtime("pi")
+        .color("yellow")
+        .filename("pi-external")
+        .build();
+
+    public static final AgentDefinition AGY_EXTERNAL_AGENT = AgentDefinition.ExternalAgentDefinition.builder(
+            "agy-external",
+            "把任务交给本机 Antigravity CLI（agy）执行，模型由 agy 自己的登录态决定"
+                + "（可用 gemini-4-neon 系列）。任务描述要自足，对方看不到本会话上下文。"
+                + "需要能访问 Google（自动继承应用出站代理）。",
+            "built-in", "")
+        .runtime("agy")
+        .color("green")
+        .filename("agy-external")
+        .build();
+
     public static final AgentDefinition GENERAL_PURPOSE_AGENT = AgentDefinition.BuiltInAgentDefinition.create(
         GENERAL_PURPOSE,
         "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. " +
@@ -844,8 +897,13 @@ public class BuiltInAgents {
         List<AgentDefinition> agents = new java.util.ArrayList<>();
         agents.add(GENERAL_PURPOSE_AGENT);
         agents.add(STATUSLINE_SETUP_AGENT);
-        // ACP 外部运行时 Agent（内置定义，不写用户家目录的 md）
+        // 外部运行时 Agent（内置定义，不写用户家目录的 md；装完即可派发）
         agents.add(ACP_EXTERNAL_AGENT);
+        agents.add(CLAUDE_EXTERNAL_AGENT);
+        agents.add(CODEX_EXTERNAL_AGENT);
+        agents.add(OPENCODE_EXTERNAL_AGENT);
+        agents.add(PI_EXTERNAL_AGENT);
+        agents.add(AGY_EXTERNAL_AGENT);
         if (areExplorePlanAgentsEnabled()) {
             agents.add(EXPLORE_AGENT);
             agents.add(PLAN_AGENT);

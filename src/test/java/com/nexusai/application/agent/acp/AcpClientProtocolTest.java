@@ -189,6 +189,52 @@ class AcpClientProtocolTest {
         }
     }
 
+    @Test
+    @DisplayName("session/resume：参数形状正确，之后 prompt 沿用恢复的 sessionId")
+    void resumeSessionShape() throws Exception {
+        try (FakeAcpServer server = new FakeAcpServer().start()) {
+            server.on("initialize", frame -> List.of(
+                    FakeAcpServer.response(frame.get("id").asLong(), Map.of("protocolVersion", 1))));
+            server.on("session/resume", frame -> List.of(
+                    FakeAcpServer.response(frame.get("id").asLong(),
+                            Map.of("sessionId", "s-old", "models", Map.of()))));
+            server.on("session/prompt", frame -> List.of(
+                    FakeAcpServer.response(frame.get("id").asLong(), Map.of("stopReason", "end_turn"))));
+            AcpTransport transport = server.clientTransport().start();
+            AcpClient client = new AcpClient(transport);
+
+            client.initialize(3_000);
+            JsonNode resumed = client.resumeSession("s-old", Path.of("."), 3_000);
+            client.prompt("continue", 3_000);
+
+            assertThat(resumed.path("sessionId").asText()).isEqualTo("s-old");
+            assertThat(client.sessionId()).isEqualTo("s-old");
+            JsonNode resume = received(server, "session/resume").get(0);
+            assertThat(resume.path("params").path("sessionId").asText()).isEqualTo("s-old");
+            assertThat(resume.path("params").path("cwd").asText()).isNotBlank();
+            assertThat(resume.path("params").path("mcpServers").isArray()).isTrue();
+            assertThat(received(server, "session/new")).isEmpty();
+            assertThat(received(server, "session/prompt").get(0)
+                    .path("params").path("sessionId").asText()).isEqualTo("s-old");
+            transport.close();
+        }
+    }
+
+    @Test
+    @DisplayName("session/resume：空 sessionId ⇒ 直接拒绝，不发帧")
+    void resumeRejectsBlankSessionId() throws Exception {
+        try (FakeAcpServer server = new FakeAcpServer().start()) {
+            AcpTransport transport = server.clientTransport().start();
+            AcpClient client = new AcpClient(transport);
+
+            assertThatThrownBy(() -> client.resumeSession(" ", Path.of("."), 3_000))
+                    .isInstanceOf(AcpException.class)
+                    .hasMessageContaining("sessionId");
+            assertThat(received(server, "session/resume")).isEmpty();
+            transport.close();
+        }
+    }
+
     private static List<JsonNode> received(FakeAcpServer server, String method) {
         List<JsonNode> out = new ArrayList<>();
         for (JsonNode frame : server.received()) {

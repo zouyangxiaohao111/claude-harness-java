@@ -42,6 +42,9 @@ public record ExternalRuntimeSpec(
         AgentDefinition.ExternalAgentDefinition.Capabilities capabilities
 ) {
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(ExternalRuntimeSpec.class);
+
     /** 任务文本占位符（argv 模板里替换）。 */
     public static final String PROMPT_PLACEHOLDER = "{prompt}";
     /** 模型占位符。 */
@@ -119,10 +122,10 @@ public record ExternalRuntimeSpec(
         finalArgs.addAll(argvSource);
 
         // ⑤ 模型：优先级 = 本次调用传的 model > 设置页选的 > md 里写的
-        String effectiveModel = (model != null && !model.isBlank()) ? model.trim()
-                : (ExternalRuntimeEnvStore.modelFor(rt) != null
-                        ? ExternalRuntimeEnvStore.modelFor(rt)
-                        : def.model().orElse(null));
+        String callerModel = (model != null && !model.isBlank()) ? model.trim() : null;
+        String configuredModel = ExternalRuntimeEnvStore.modelFor(rt);
+        final String effectiveModel = callerModel != null ? callerModel
+                : (configuredModel != null ? configuredModel : def.model().orElse(null));
         String cwdStr = cwd != null ? cwd.toAbsolutePath().toString() : System.getProperty("user.dir", ".");
 
         List<String> argv = new ArrayList<>(finalArgs.size() + 4);
@@ -137,8 +140,20 @@ public record ExternalRuntimeSpec(
         //    （用户手写 args 时完全以他的为准，⛔ 不要再叠一份造成重复参数）
         boolean userWroteArgs = !def.args().isEmpty();
         if (preset != null && !userWroteArgs) {
-            if (effectiveModel != null && argv.stream().noneMatch(a -> a.contains(effectiveModel))) {
-                argv.addAll(ExternalRuntimeCatalog.modelArgs(preset, effectiveModel));
+            // ⛔ 外部 CLI 只认自己的模型 id。调用方（NexusAI 子代理）传的是**内部模型名**
+            //    （如 deepseek/deepseek-flash），自动追加成 --model 会被 CLI 拒绝：
+            //      agy    → invalid model selection ... is not recognized
+            //      claude → API Error: 400 Model not exist
+            //    只拦「自动追加」这一路；用户 md 里显式写的 {model} 占位符仍按原值替换（尊重作者）。
+            String candidateModel = effectiveModel;
+            if (callerModel != null && isUnknownModel(preset, callerModel)) {
+                log.warn("[external-agent] 不自动追加模型 '{}'（不在 {} 的已知模型内），回落 runtime 配置：{}",
+                        callerModel, rt, configuredModel != null ? configuredModel : "(CLI 默认)");
+                candidateModel = configuredModel != null ? configuredModel : def.model().orElse(null);
+            }
+            final String modelForArgv = candidateModel;
+            if (modelForArgv != null && argv.stream().noneMatch(a -> a.contains(modelForArgv))) {
+                argv.addAll(ExternalRuntimeCatalog.modelArgs(preset, modelForArgv));
             }
             argv.addAll(ExternalRuntimeCatalog.reasoningArgs(preset,
                     ExternalRuntimeEnvStore.reasoningFor(rt)));
@@ -149,7 +164,7 @@ public record ExternalRuntimeSpec(
         // 出站代理：agy 等需要访问 Google 的 CLI 在本机直连不通（2026-11-26 实测），
         //   必须继承应用的出站代理配置。未配置 ⇒ 什么都不加（⛔ 不注入空串 —— 部分 CLI
         //   会把空串当成「显式直连」而覆盖自身默认）。
-        runtimeEnv.putAll(outboundProxyEnv());
+        runtimeEnv.putAll(outboundProxyEnv(rt));
         return new Resolution(new ExternalRuntimeSpec(rt, resolvedBin, List.copyOf(argv),
                 def.promptVia(), streamFormat, def.timeoutMs(), Map.copyOf(runtimeEnv), def.capabilities()), null);
     }
@@ -168,6 +183,22 @@ public record ExternalRuntimeSpec(
      * @return 代理已配置 ⇒ 四个代理变量；未配置 ⇒ 空 map（不注入）
      */
     public static Map<String, String> outboundProxyEnv() {
+        return outboundProxyEnv(null);
+    }
+
+    /**
+     * 带 runtime 的出站代理：**该 runtime 的专属代理优先**，未配置才回落全局。
+     *
+     * <p>三态：{@code null} = 未配置（回落全局 {@code settings.http_proxy}）；
+     * 空串 = 显式直连（压过全局，返回空 map）；非空 = 用该代理。
+     */
+    public static Map<String, String> outboundProxyEnv(String runtime) {
+        if (runtime != null) {
+            String perRuntime = ExternalRuntimeEnvStore.proxyFor(runtime);
+            if (perRuntime != null) {
+                return perRuntime.isBlank() ? Map.of() : proxyEnvFrom(perRuntime.trim());
+            }
+        }
         try {
             java.net.Proxy proxy = com.nexusai.infra.llm.OutboundProxy.httpProxy();
             if (proxy == null || !(proxy.address() instanceof java.net.InetSocketAddress addr)) {
@@ -182,6 +213,19 @@ public record ExternalRuntimeSpec(
             // 代理解析失败不能拖垮外部运行时启动（宁可直连，让 CLI 自己报连接错误）
             return Map.of();
         }
+    }
+
+    /**
+     * 该模型是否不是这个 CLI 认的 id。
+     *
+     * <p>preset 未声明模型集合（空）⇒ 不拦（保持旧行为，交给 CLI 自己判断）；
+     * 声明了才校验 —— 这是「调用方把 NexusAI 内部模型名透传给外部 CLI」的唯一拦截点。
+     */
+    static boolean isUnknownModel(ExternalRuntimeCatalog.RuntimePreset preset, String model) {
+        if (preset == null || preset.fallbackModels().isEmpty()) {
+            return false;
+        }
+        return preset.fallbackModels().stream().noneMatch(m -> m.equalsIgnoreCase(model));
     }
 
     /**

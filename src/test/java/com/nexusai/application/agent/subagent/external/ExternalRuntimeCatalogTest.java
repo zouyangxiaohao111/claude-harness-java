@@ -22,12 +22,34 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ExternalRuntimeCatalogTest {
 
     @Test
-    @DisplayName("每个预设的 argv 都含 {prompt}（否则任务根本传不进 CLI）")
-    void everyPresetCarriesPromptPlaceholder() {
+    @DisplayName("每个预设的 argv 都含 {prompt}；stdin 常驻的预设改为 stdinInputFormat")
+    void everyPresetCarriesPromptPlaceholderOrStdinFormat() {
         for (var p : ExternalRuntimeCatalog.presets()) {
-            assertThat(p.args())
-                    .as("runtime=%s 的 args 必须含 {prompt}", p.runtime())
-                    .anyMatch(a -> a.contains("{prompt}"));
+            if (p.supportsPersistentStdin()) {
+                // claude：prompt 不占 argv，逐轮写 stdin 帧 ⇒ 两类传递方式二选一
+                assertThat(p.stdinInputFormat())
+                        .as("runtime=%s 声明了 stdin 常驻，必须有编码格式", p.runtime())
+                        .isEqualTo("stream-json");
+            } else {
+                assertThat(p.args())
+                        .as("runtime=%s 的 args 必须含 {prompt}", p.runtime())
+                        .anyMatch(a -> a.contains("{prompt}"));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("只有 claude 声明 stdin 常驻，其余四家保持 null（一次性 spawn，零回归）")
+    void onlyClaudeDeclaresPersistentStdin() {
+        for (var p : ExternalRuntimeCatalog.presets()) {
+            if ("claude".equals(p.runtime())) {
+                assertThat(p.stdinInputFormat()).isEqualTo("stream-json");
+            } else {
+                assertThat(p.stdinInputFormat())
+                        .as("runtime=%s 不该启用 stdin 常驻", p.runtime())
+                        .isNull();
+                assertThat(p.supportsPersistentStdin()).isFalse();
+            }
         }
     }
 

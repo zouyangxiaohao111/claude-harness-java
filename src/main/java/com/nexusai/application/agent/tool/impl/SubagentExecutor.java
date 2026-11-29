@@ -2041,8 +2041,16 @@ public class SubagentExecutor {
                                     + "），且内置 general-purpose 也取不到");
                 }
             } else {
-                String externalAgentId = com.nexusai.application.agent.subagent.external.ExternalAgentRunner
-                        .newAgentId();
+                // [stdin-midturn 2026-11-28] 身份必须与 async 任务同一个 agentId（taskId）：
+                //   旧实现自铸 newAgentId() ⇒ transcript/meta 落在 B，而父代理按名解析到的
+                //   taskId=A（SubagentTool.registerAsyncAgentName）—— 右栏查不到、SendMessage
+                //   到常驻会话也命不中（落到 mailbox「queued」= 假成功）。
+                //   async 路径由 SubagentTool 注入统一键（setAgentIdOverride）；直调（测试/同步）
+                //   仍可用 newAgentId() 兜底。
+                String externalAgentId = agentIdOverride != null && !agentIdOverride.isBlank()
+                        ? agentIdOverride
+                        : com.nexusai.application.agent.subagent.external.ExternalAgentRunner
+                                .newAgentId();
                 log.info("[SubagentExecutor] 走外部运行时后端: type={} runtime={} capabilities={} agentId={} cwd={}",
                         effectiveType, externalDef.runtime(), externalDef.capabilities(),
                         externalAgentId, externalCwd);

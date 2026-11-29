@@ -38,10 +38,11 @@ public final class AcpAgentRunner {
 
     /** 结论文本上限（与 ExternalAgentRunner.RESULT_LIMIT 一致）。 */
     private static final int RESULT_LIMIT = 100_000;
-    private static final long INIT_TIMEOUT_MS = 60_000L;
-    private static final long SESSION_TIMEOUT_MS = 30_000L;
+    // 包内可见：AcpConversation 复用同一组超时/宽限，避免两份数值漂移
+    static final long INIT_TIMEOUT_MS = 60_000L;
+    static final long SESSION_TIMEOUT_MS = 30_000L;
     /** 关 stdin 后等子进程自行退出的宽限（DSH 默认 6s）。 */
-    private static final long EOF_GRACE_MS = 6_000L;
+    static final long EOF_GRACE_MS = 6_000L;
 
     private AcpAgentRunner() {
     }
@@ -183,6 +184,55 @@ public final class AcpAgentRunner {
         }
     }
 
+    /**
+     * 常驻会话入口 · 开一个全新 ACP 会话并把句柄交给调用方（一问一答之外的场景：
+     * 同一 session 上再发 prompt、运行中 steering）。
+     *
+     * <p>与 {@link #run} 的区别只在生命周期：{@code run} 收完一轮就关进程；
+     * 这里返回的 {@link AcpConversation} 由调用方用完 {@code close()}。
+     * 每轮的事件推送、transcript 落盘与 {@code run} 同源。
+     */
+    public static AcpConversation openConversation(
+            AgentDefinition.ExternalAgentDefinition def, String model, Path cwd,
+            String sessionId, String agentId, String description,
+            ToolUseContext parentTuc, ToolPermissionGate permissionGate) {
+        AcpRuntimeSpec spec = resolveSpecOrThrow(def, model, cwd);
+        try {
+            return AcpConversation.open(spec, def, sessionId, agentId, description,
+                    AcpStreamPublisher.current(), permissionGate, parentTuc);
+        } catch (java.io.IOException e) {
+            throw new AcpException("ACP 会话启动失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 常驻会话入口 · 按已有 sessionId 恢复（session/resume，不重放历史）。
+     *
+     * @param acpSessionId 上一次会话中 {@link AcpConversation#sessionId()} 的值
+     */
+    public static AcpConversation resumeConversation(
+            AgentDefinition.ExternalAgentDefinition def, String model, Path cwd,
+            String acpSessionId, String sessionId, String agentId, String description,
+            ToolUseContext parentTuc, ToolPermissionGate permissionGate) {
+        AcpRuntimeSpec spec = resolveSpecOrThrow(def, model, cwd);
+        try {
+            return AcpConversation.resume(spec, acpSessionId, def, sessionId, agentId, description,
+                    AcpStreamPublisher.current(), permissionGate, parentTuc);
+        } catch (java.io.IOException e) {
+            throw new AcpException("ACP 会话恢复失败: " + e.getMessage(), e);
+        }
+    }
+
+    /** 走与 {@link #run} 同一条解析链；不可用时抛带人话原因（会话 API 无法回 SubagentResult）。 */
+    private static AcpRuntimeSpec resolveSpecOrThrow(
+            AgentDefinition.ExternalAgentDefinition def, String model, Path cwd) {
+        AcpRuntimeSpec.Resolution resolution = AcpRuntimeSpec.tryResolve(def, model, cwd);
+        if (!resolution.isAvailable()) {
+            throw new AcpException(resolution.unavailableReason());
+        }
+        return resolution.spec();
+    }
+
     private static String safeAssistantId(AcpEventSink sink, String sessionId) {
         if (sink == null) {
             return null;
@@ -195,8 +245,9 @@ public final class AcpAgentRunner {
         }
     }
 
-    private static void onUpdate(JsonNode update, RunState state, AcpEventSink sink,
-                                 String sessionId, String assistantMessageId) {
+    /** 单条 session/update → 状态累积 + 实时推送（AcpConversation 多轮复用同一分发）。 */
+    static void onUpdate(JsonNode update, RunState state, AcpEventSink sink,
+                         String sessionId, String assistantMessageId) {
         AcpEventMapper.MappedUpdate mapped = AcpEventMapper.map(update);
         switch (mapped.kind()) {
             case CHUNK -> {
@@ -243,9 +294,9 @@ public final class AcpAgentRunner {
         };
     }
 
-    private static void recordTranscript(String sessionId, String agentId, String description,
-                                         AgentDefinition.ExternalAgentDefinition def,
-                                         RunState state, boolean isError, String errorText, Path cwd) {
+    static void recordTranscript(String sessionId, String agentId, String description,
+                                 AgentDefinition.ExternalAgentDefinition def,
+                                 RunState state, boolean isError, String errorText, Path cwd) {
         if (sessionId == null || agentId == null || state.transcriptWritten) {
             return;
         }

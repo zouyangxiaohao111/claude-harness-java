@@ -177,10 +177,13 @@ public final class ExternalRuntimeProbe {
         // 模型参数：与真实派发用同一套拼装（ExternalRuntimeCatalog.modelArgs）
         List<String> modelPart = ExternalRuntimeCatalog.modelArgs(preset, model);
         if (!modelPart.isEmpty()) {
-            // 模型参数要插在 prompt 之前，否则会被 CLI 当成任务文本的一部分
+            // 模型参数必须插在 prompt **之后**：argv 形如 {"-p", "<prompt>", ...}，
+//   prompt 是 `-p` 的取值。插在 prompt 之前会变成 {"-p", "--model", "x", "<prompt>"}
+//   ⇒ `--model` 被当成 prompt 值，真 prompt 变成多余位置参数，agy 直接退出码 2
+//   （2026-11-28 真机：test 150ms exit 2；同一 argv 手动把 --model 放后面即可 SUCCESS）。
             int promptAt = argv.indexOf("Reply with exactly: OK");
-            if (promptAt < 0) promptAt = argv.size();
-            argv.addAll(promptAt, modelPart);
+            int insertAt = promptAt < 0 ? argv.size() : promptAt + 1;
+            argv.addAll(insertAt, modelPart);
             log.info("[ExternalRuntimeProbe] {} 测试带模型 model={} 追加参数={}",
                     preset.runtime(), model, modelPart);
         }

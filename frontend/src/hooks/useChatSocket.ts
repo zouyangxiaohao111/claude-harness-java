@@ -3,7 +3,7 @@ import { Client, type StompSubscription } from '@stomp/stompjs'
 import { parseGoalPayload } from '@/utils/goalState'
 import { useChatStore, type PermissionRequestItem } from '../stores/chatStore'
 import { sessionApi, type PermissionEventPayload } from '../api/sessions'
-import { createSocketClient, subscribeStream, notifySocketConnect, isChunk, isPushedUser, isComplete, isCitations, isMessageUsage, isToolCall, isToolResult, isBoundary, isMessageInsert, isRetry, isError, isCancelled, isStatus, isTokenWarning } from '../api/socket'
+import { createSocketClient, subscribeStream, notifySocketConnect, isChunk, isSubagentStream, isPushedUser, isComplete, isCitations, isMessageUsage, isToolCall, isToolResult, isBoundary, isMessageInsert, isRetry, isError, isCancelled, isStatus, isTokenWarning } from '../api/socket'
 import { peerFailureRowFromEvent } from '../stores/messageTurns'
 import { useSubagentStore } from '../stores/subagentStore'
 import { useSkillSurveyStore } from '../components/center/SkillSurvey'
@@ -1393,6 +1393,13 @@ export function useChatSocket(
           if (cleaned.trim()) acc.reasoning += cleaned
         }
         scheduleStreamFlush()
+      }
+    } else if (isSubagentStream(evt)) {
+      // [外部 CLI 子代理实时可见] 与主会话 chunk 分流：归属键是 agentId，写进子代理视图的
+      //   实时缓冲（subagentStore.liveBySession），⛔ 不进本会话的流式块 / 消息列表。
+      //   高频（逐 delta）事件只做字符串累积，不触发主对话重渲染路径。
+      if (evt.agentId && evt.kind) {
+        useSubagentStore.getState().appendLive(sid, evt.agentId, evt.kind, evt.delta ?? '', evt.toolName ?? null)
       }
     } else if (isToolCall(evt)) {
       // TEMP 诊断：tool_call 目标 id vs 现有流式块 ids（确认是否同源匹配）

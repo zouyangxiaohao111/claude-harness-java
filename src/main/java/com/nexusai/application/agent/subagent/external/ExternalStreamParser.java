@@ -59,14 +59,21 @@ public final class ExternalStreamParser {
      *                  text 非空且 error 非空 ⇒ 仍算成功，error 只作诊断（codex 会在成功的库里
      *                  夹带 item error，不能一律判失败）。
      */
-    public record Parsed(String text, String reasoning, List<ToolCall> toolCalls, String error) {
+    public record Parsed(String text, String reasoning, List<ToolCall> toolCalls, String error,
+                         /** 该轮 CLI 会话 id（agy init.conversation_id / codex thread_id）；null=没拿到。 */
+                         String sessionId) {
+        /** 兼容旧 4 参构造。 */
+        public Parsed(String text, String reasoning, List<ToolCall> toolCalls, String error) {
+            this(text, reasoning, toolCalls, error, null);
+        }
+
         /** 兼容旧 3 参构造（既有测试/调用点）· 等价于「没有错误信号」。 */
         public Parsed(String text, String reasoning, List<ToolCall> toolCalls) {
-            this(text, reasoning, toolCalls, null);
+            this(text, reasoning, toolCalls, null, null);
         }
 
         public static Parsed empty() {
-            return new Parsed("", "", List.of(), null);
+            return new Parsed("", "", List.of(), null, null);
         }
 
         public boolean isEmpty() {
@@ -151,6 +158,13 @@ public final class ExternalStreamParser {
         /** result 事件的权威结论（优先于 delta 累积）。 */
         private String finalResult;
         /**
+         * 本 turn 是否已结束（claude {@code {"type":"result"}}）。
+         *
+         * <p>常驻 stdin 模式下判断「这一轮答复完了、该把结果交回调用方」，与进程是否退出无关
+         * （进程跨 turn 存活）。一次性 spawn 路径不看它，零行为变化。
+         */
+        private boolean turnComplete;
+        /**
          * 最后一条「行内错误项」· codex 会在 JSONL 里发
          * {@code item.completed{item.type=error}}（如 WebSocket 回退、重连）。
          * 这类错误**伴随成功答案**出现，故不能一律判失败 —— 只有最终既无正文又只有错误时才用。
@@ -160,6 +174,35 @@ public final class ExternalStreamParser {
         private final StreamFormatStrategy formatStrategy;
         /** 无法解析的行原样保留（plain 回退用）。 */
         private final StringBuilder raw = new StringBuilder();
+
+        // ── 实时增量回调（2026-11-28）────────────────────────────────────────
+        // 解析仍以累积结果为准；回调只用于把「已解析到的增量」实时推给前端，
+        // 与 transcript 落盘是两条路（transcript 在 freeze 之后统一写）。
+        // 默认空实现 ⇒ 单测/无 Spring 环境零开销。
+        /** 本轮 CLI 会话 id（agy init.conversation_id）· resume 用。 */
+        private String sessionId;
+
+        private java.util.function.Consumer<String> textSink = s -> {};
+        private java.util.function.Consumer<String> reasoningSink = s -> {};
+        private java.util.function.Consumer<ToolCall> toolSink = t -> {};
+
+        /** 正文增量。 */
+        public Accumulator onTextDelta(java.util.function.Consumer<String> c) {
+            this.textSink = c != null ? c : s -> {};
+            return this;
+        }
+
+        /** 思考增量。 */
+        public Accumulator onReasoningDelta(java.util.function.Consumer<String> c) {
+            this.reasoningSink = c != null ? c : s -> {};
+            return this;
+        }
+
+        /** 工具调用出现（每次 addToolCall 一次）。 */
+        public Accumulator onToolCall(java.util.function.Consumer<ToolCall> c) {
+            this.toolSink = c != null ? c : t -> {};
+            return this;
+        }
 
         Accumulator(String streamFormat) {
             this.formatStrategy = strategyFor(streamFormat);
@@ -196,19 +239,44 @@ public final class ExternalStreamParser {
         private void acceptNode(JsonNode node) {
             String type = node.path("type").asText("");
 
-            // ── agy stream-json（2026-11-26 真机实测失败分支）──
-            //   {"event":"result","result":{"status":"ERROR","error":"...","response":""}}
-            //   ⚠️ 成功分支的事件/字段形状**未实测**（账号被 Eligibility 拦截）⇒ 这里只捕获错误，
-            //      不从 result.response 猜正文；拿到真实成功输出后再补映射。
-            if (node.has("event") && "result".equals(node.path("event").asText(""))) {
-                JsonNode result = node.path("result");
-                String status = result.path("status").asText("");
-                String err = result.path("error").asText("");
-                boolean failed = "ERROR".equalsIgnoreCase(status) || "FAILED".equalsIgnoreCase(status);
-                if (failed && !err.isBlank()) {
-                    lastItemError = err;
+            // ── agy stream-json（2026-11-27 真机实测：成功 + 失败两支均已拿到）──
+            //   成功：{"event":"step_update","step_update":{...,"step_type":"agent_response",
+            //          "text_delta":"可用"}}
+            //         {"event":"result","result":{"status":"SUCCESS","response":"可用\n",...}}
+            //   失败：{"event":"result","result":{"status":"ERROR","error":"...","response":""}}
+            //   其余事件（init / user_input 步骤）无正文，一律吞掉，避免污染回退。
+            if (node.has("event")) {
+                String event = node.path("event").asText("");
+                if ("step_update".equals(event)) {
+                    // ACTIVE 推增量，DONE 再推一次尾部（实测为 "\n"）⇒ 直接追加即可
+                    String delta = node.path("step_update").path("text_delta").asText("");
+                    if (!delta.isEmpty()) appendText(delta);
+                    return;
                 }
-                return;
+                if ("init".equals(event)) {
+                    // ⚠️ agy 的会话 id 在事件**顶层**：{"event":"init","conversation_id":"..",
+                    //   "init":{...}}（2026-11-28 真机）。先读顶层，再兼容嵌在 init 里的形态。
+                    String cid = node.path("conversation_id").asText("");
+                    if (cid.isBlank()) cid = node.path("init").path("conversation_id").asText("");
+                    if (!cid.isBlank()) sessionId = cid;
+                    return;
+                }
+                if ("result".equals(event)) {
+                    JsonNode result = node.path("result");
+                    String status = result.path("status").asText("");
+                    String err = result.path("error").asText("");
+                    boolean failed = "ERROR".equalsIgnoreCase(status)
+                            || "FAILED".equalsIgnoreCase(status);
+                    if (failed) {
+                        if (!err.isBlank()) lastItemError = err;
+                    } else {
+                        // result.response 是该轮最终完整正文，优先于 delta 累积
+                        String response = result.path("response").asText("");
+                        if (!response.isBlank()) finalResult = response;
+                    }
+                    return;
+                }
+                return; // init 等元数据事件
             }
 
             // ── opencode-jsonl（`opencode run --format json`，2026-11-04 真机实测）──
@@ -231,13 +299,24 @@ public final class ExternalStreamParser {
                     return;
                 }
                 // step-start / step-finish 等无文本事件：明确吞掉，不让它污染回退
-                if ("step-start".equals(pType) || "step-finish".equals(pType)
-                        || "step_start".equals(pType) || "step_finish".equals(pType)) {
+                // 但 step_start 携带 opencode 的会话 id（resume 用），顺手捕获。
+                if ("step-start".equals(pType) || "step_start".equals(pType)) {
+                    String sid = firstNonBlank(part, "sessionID", "sessionId", "session_id");
+                    if (!sid.isBlank()) sessionId = sid;
+                    return;
+                }
+                if ("step-finish".equals(pType) || "step_finish".equals(pType)) {
                     return;
                 }
             }
 
             // ── claude-stream-json ──
+            // 会话 id 在 system/init 事件里（resume 用）
+            if ("system".equals(type)) {
+                String sid = node.path("session_id").asText("");
+                if (!sid.isBlank()) sessionId = sid;
+                return;
+            }
             if ("assistant".equals(type)) {
                 JsonNode content = node.path("message").path("content");
                 acceptContentArray(content);
@@ -256,6 +335,8 @@ public final class ExternalStreamParser {
             if ("result".equals(type)) {
                 String result = node.path("result").asText("");
                 if (!result.isBlank()) finalResult = result;
+                // claude 的 turn 终态：常驻模式下据此交回本轮结果（进程不退出）
+                turnComplete = true;
                 return;
             }
 
@@ -263,6 +344,12 @@ public final class ExternalStreamParser {
             //   实测事件：thread.started / turn.started / item.completed / turn.completed
             //   item.type ∈ agent_message | reasoning | command_execution | error
             //   ⚠️ 必须用 item.completed 而不是 turn.completed 取答案：turn.completed 只带 usage。
+            // codex 会话 id：thread.started.thread_id（resume 用）
+            if ("thread.started".equals(type)) {
+                String tid = node.path("thread_id").asText("");
+                if (!tid.isBlank()) sessionId = tid;
+                return;
+            }
             if ("item.completed".equals(type) || "item.started".equals(type)) {
                 JsonNode item = node.path("item");
                 String itemType = item.path("type").asText("");
@@ -367,7 +454,10 @@ public final class ExternalStreamParser {
         }
 
         private void appendText(String s) {
-            if (s != null && !s.isEmpty()) textBuffer.append(s);
+            if (s != null && !s.isEmpty()) {
+                textBuffer.append(s);
+                textSink.accept(s);
+            }
         }
 
         /** pi 的 content 是 block 数组：`[{"type":"text","text":"5"}]`。 */
@@ -385,7 +475,10 @@ public final class ExternalStreamParser {
         }
 
         private void appendReasoning(String s) {
-            if (s != null && !s.isEmpty()) reasoning.append(s);
+            if (s != null && !s.isEmpty()) {
+                reasoning.append(s);
+                reasoningSink.accept(s);
+            }
         }
 
         private void addToolCall(String name, JsonNode args) {
@@ -398,7 +491,9 @@ public final class ExternalStreamParser {
                     argStr = args.toString();
                 }
             }
-            toolCalls.add(new ToolCall(name, argStr));
+            ToolCall call = new ToolCall(name, argStr);
+            toolCalls.add(call);
+            toolSink.accept(call);
         }
 
         private static String firstNonBlank(JsonNode node, String... keys) {
@@ -419,8 +514,19 @@ public final class ExternalStreamParser {
          */
         private void captureTaggedDiagnostic(String line) {
             if (line == null || line.isEmpty()) return;
-            if (!TAGGED_DIAGNOSTIC.matcher(line).matches()) return;
-            lastItemError = line;
+            // 旧实现只认 `[namespace:code]`，其余非 JSON 行静默丢弃 —— CLI 明明在 stdout
+            // 报错（如 `Error: unauthorized` / `fatal: ... failed`），上层只能看到
+            // 「未返回任何正文」（2026-11-28 对齐 OpenDesign 的「不静默丢」）。
+            boolean tagged = TAGGED_DIAGNOSTIC.matcher(line).matches();
+            if (!tagged) {
+                String lower = line.toLowerCase();
+                boolean errorish = lower.contains("error") || lower.contains("failed")
+                        || lower.contains("denied") || lower.contains("invalid")
+                        || lower.contains("unauthorized") || lower.contains("forbidden");
+                if (!errorish) return;
+            }
+            // 有界：诊断行可能很长（CLI 把整段 help 打出来）⇒ 只留前 500 字
+            lastItemError = line.length() > 500 ? line.substring(0, 500) : line;
         }
 
         /**
@@ -446,7 +552,17 @@ public final class ExternalStreamParser {
             // 其余情况保持空白 = 「没有答案」，⛔ 不拿原始 JSON 冒充结论
             String error = (lastItemError == null || lastItemError.isBlank())
                     ? null : redact(lastItemError);
-            return new Parsed(finalText, reasoning.toString(), List.copyOf(toolCalls), error);
+            return new Parsed(finalText, reasoning.toString(), List.copyOf(toolCalls), error, sessionId);
+        }
+
+        /**
+         * 本 turn 是否已结束（claude {@code result} 事件）。
+         *
+         * <p>只用于常驻 stdin 模式：读线程每收一行后检查，为 true 即冻结并交回本轮结果，
+         * 但<b>不关 stdin、不杀进程</b>（下一轮/空闲回收由 runner 控制）。
+         */
+        public boolean isTurnComplete() {
+            return turnComplete;
         }
 
         /** 是否只收到错误、没有任何正文（供 runner 判失败）。 */

@@ -60,7 +60,35 @@ export interface SubagentIdentity {
 /** 会话 → 键 → 身份（键 = tool_use_id / task_id） */
 export type SubagentBySession = Record<string, Record<string, SubagentIdentity>>
 
+/**
+ * 运行中子代理的**实时内容**（后端 {@code subagent_stream} 事件累积）。
+ *
+ * <p>WHY 与 transcript 分开：transcript 只在**本轮结束时**整批落盘（外部 CLI 路径），
+ * 运行中右栏是空的。本缓冲让正文/思考/工具卡随流增长；子代理一结束就清空
+ * （transcript 为权威，避免同一内容渲染两遍）。
+ *
+ * <p>⛔ 纯易失展示态：不进 localStorage（刷新后由 transcript 恢复），也不进主会话消息列表。
+ */
+export interface SubagentLiveContent {
+  text: string
+  reasoning: string
+  /** 本次运行出现过的工具（name + 原始参数 JSON） */
+  tools: Array<{ name: string; args: string }>
+}
+
+/** 会话 → 子代理 id → 实时内容 */
+export type SubagentLiveBySession = Record<string, Record<string, SubagentLiveContent>>
+
 const STORAGE_KEY = 'nexusai-subagents'
+
+/** 清掉某会话某个子代理的实时缓冲（不存在 → 原引用返回，便于调用方判等跳过更新）。 */
+function dropLive(map: SubagentLiveBySession, sessionId: string, agentId: string): SubagentLiveBySession {
+  const session = map[sessionId]
+  if (!session || !session[agentId]) return map
+  const next = { ...session }
+  delete next[agentId]
+  return { ...map, [sessionId]: next }
+}
 
 /**
  * 从 localStorage 加载（损坏/不可用 → 空 map）。
@@ -116,8 +144,15 @@ export interface SubagentState {
   sessionId: string | null
   /** 会话级身份映射（sessionId → 键 → 身份） */
   bySession: SubagentBySession
+  /** 会话级**实时内容**缓冲（sessionId → agentId → 正文/思考/工具）· 仅运行中有值 */
+  liveBySession: SubagentLiveBySession
   /** 切换当前会话（App/useChatSocket 会话变化时调用；不删历史） */
   setSession: (id: string | null) => void
+  /** 追加一条实时增量（subagent_stream）· kind=text/reasoning 累加文本，tool 追加一张工具卡 */
+  appendLive: (sessionId: string, agentId: string, kind: 'text' | 'reasoning' | 'tool',
+    delta?: string | null, toolName?: string | null) => void
+  /** 清掉某会话（或其中某个子代理）的实时缓冲（子代理结束 / 进程关闭时调用） */
+  clearLive: (sessionId: string, agentId?: string) => void
   /** task_started 事件登记子代理身份（toolUseId 为主 join key，taskId 兜底）+ 初始化活动时间线 */
   register: (toolUseId: string | null, taskId: string, name: string, taskType?: string | null, sessionId?: string) => void
   /** 追加活动（progress/终态），更新 status/currentTool */
@@ -141,7 +176,33 @@ export const useSubagentStore = create<SubagentState>()((set, get) => {
   return {
     sessionId: null,
     bySession: loadSaved(),
+    liveBySession: {},
     setSession: (id) => set({ sessionId: id }),
+    appendLive: (sessionId, agentId, kind, delta, toolName) => {
+      if (!sessionId || !agentId) return
+      set((st) => {
+        const session = st.liveBySession[sessionId] ?? {}
+        const cur = session[agentId] ?? { text: '', reasoning: '', tools: [] }
+        const next: SubagentLiveContent = kind === 'reasoning'
+          ? { ...cur, reasoning: cur.reasoning + (delta ?? '') }
+          : kind === 'tool'
+            ? { ...cur, tools: [...cur.tools, { name: toolName ?? 'tool', args: delta ?? '' }] }
+            : { ...cur, text: cur.text + (delta ?? '') }
+        return { liveBySession: { ...st.liveBySession, [sessionId]: { ...session, [agentId]: next } } }
+      })
+    },
+    clearLive: (sessionId, agentId) => {
+      set((st) => {
+        if (!st.liveBySession[sessionId]) return st
+        if (agentId) {
+          const liveBySession = dropLive(st.liveBySession, sessionId, agentId)
+          return liveBySession === st.liveBySession ? st : { liveBySession }
+        }
+        const liveBySession = { ...st.liveBySession }
+        delete liveBySession[sessionId]
+        return { liveBySession }
+      })
+    },
     register: (toolUseId, taskId, name, taskType, sessionId) => {
       const sid = sessionId ?? get().sessionId ?? ''
       const identity: SubagentIdentity = {
@@ -161,15 +222,20 @@ export const useSubagentStore = create<SubagentState>()((set, get) => {
     },
     addActivity: (taskId, activity, sessionId) => {
       const sid = sessionId ?? get().sessionId ?? ''
+      // 终态到达 ⇒ 实时缓冲作废（transcript 已是权威，再留着只会让视图渲染两遍）
+      const terminal = activity.type === 'done' || activity.type === 'failed' || activity.type === 'stopped'
       set((st) => {
+        const liveBySession = terminal ? dropLive(st.liveBySession, sid, taskId) : st.liveBySession
+        const withLive = (patch: Partial<SubagentState>): Partial<SubagentState> =>
+          liveBySession === st.liveBySession ? patch : { ...patch, liveBySession }
         const session = st.bySession[sid] ?? {}
         const identity = session[taskId] ?? Object.values(session).find((i) => i.taskId === taskId)
-        if (!identity) return st
+        if (!identity) return withLive({})
         // 终态幂等：已 done/failed/stopped 再收到终态活动（STOMP 终态事件 + REST 兜底补录
         //   双路径可能各推一次）→ 忽略，防止活动时间线重复追加、状态抖动。
         if ((identity.status === 'done' || identity.status === 'failed' || identity.status === 'stopped')
             && (activity.type === 'done' || activity.type === 'failed' || activity.type === 'stopped')) {
-          return st
+          return withLive({})
         }
         const updated: SubagentIdentity = {
           ...identity,
@@ -188,7 +254,7 @@ export const useSubagentStore = create<SubagentState>()((set, get) => {
         }
         const bySession = { ...st.bySession, [sid]: nextSession }
         persist(bySession)
-        return { bySession }
+        return withLive({ bySession })
       })
     },
     setUsage: (taskId, usage, sessionId, opts) => {

@@ -148,4 +148,38 @@ class ExternalStreamParserTest {
 
         assertThat(parsed.text()).isEqualTo("{\"type\":\"session\"}");
     }
+
+    // ── agy（Antigravity CLI）· 2026-11-27 真机成功输出逐字取自
+    //    `agy -p "只回复两个字：可用" --output-format stream-json --effort low`
+    //    （账号已通过资格、走代理；此前只见过失败分支，成功分支形状未测） ──
+
+    @Test
+    @DisplayName("agy stream-json: step_update.text_delta 累积，result.response 为权威结论")
+    void agyStreamJson_accumulatesTextDeltaAndPrefersResultResponse() {
+        String stdout = String.join("\n",
+                "{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"cwd\":\"D:\\\\x\",\"tools\":[\"finish\"]}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c1\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"user_input\"}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c1\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"可用\"}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c1\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"\\n\",\"usage\":{\"input_tokens\":9933,\"output_tokens\":5}}}",
+                "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"可用\\n\",\"num_turns\":1}}");
+
+        ExternalStreamParser.Parsed parsed = ExternalStreamParser.parse("jsonl", stdout);
+
+        assertThat(parsed.text()).isEqualTo("可用\n");
+        assertThat(parsed.error()).isNull();
+        // agy 的会话 id 在 init 事件**顶层**（不是 init.conversation_id）· resume 的唯一来源
+        assertThat(parsed.sessionId()).isEqualTo("c1");
+    }
+
+    @Test
+    @DisplayName("agy stream-json: 失败分支只报错、不把 error 冒充正文")
+    void agyStreamJson_errorResultIsErrorNotAnswer() {
+        String stdout = "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\","
+                + "\"error\":\"Eligibility check failed: not eligible for Antigravity\",\"response\":\"\"}}";
+
+        ExternalStreamParser.Parsed parsed = ExternalStreamParser.parse("jsonl", stdout);
+
+        assertThat(parsed.text()).isBlank();
+        assertThat(parsed.error()).contains("Eligibility check failed");
+    }
 }

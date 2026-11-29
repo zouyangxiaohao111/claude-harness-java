@@ -49,6 +49,8 @@ public final class AcpClient {
     private volatile UpdateListener updateListener;
     private volatile AcpPermissionBridge permissionBridge;
     private volatile String sessionId;
+    /** 最近一次 session/new | session/resume 的 result（models/modes/configOptions）。 */
+    private volatile JsonNode sessionResult;
 
     public AcpClient(AcpTransport transport) {
         this.transport = transport;
@@ -66,6 +68,11 @@ public final class AcpClient {
 
     public String sessionId() {
         return sessionId;
+    }
+
+    /** 最近一次 session/new | session/resume 的 result 原样（可空）。 */
+    public JsonNode sessionResult() {
+        return sessionResult;
     }
 
     /**
@@ -104,12 +111,45 @@ public final class AcpClient {
             throw new AcpException("session/new 响应缺少 sessionId");
         }
         this.sessionId = id;
+        this.sessionResult = result;
         log.info("[AcpClient] session/new 完成: sessionId={}", id);
         return id;
     }
 
     /**
+     * 按 sessionId 恢复已有会话（{@code session/resume}）。
+     *
+     * <p>与 {@code session/new} 的区别只有一点：不新建、不重放历史 —— 对端（agy 实测）
+     * 把会话上下文从自身存储挂回来，返回形状与 {@code session/new} 同构
+     * （sessionId / models / modes / configOptions）。恢复后的 prompt 沿用该会话上下文。
+     *
+     * @return session/resume 的 result 节点
+     * @throws AcpException sessionId 为空，或对端不支持/拒绝恢复
+     */
+    public JsonNode resumeSession(String sessionId, Path cwd, long timeoutMs) {
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new AcpException("session/resume 需要非空 sessionId");
+        }
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("sessionId", sessionId);
+        params.put("cwd", cwd != null ? cwd.toAbsolutePath().toString()
+                : System.getProperty("user.dir", "."));
+        params.put("mcpServers", new ArrayList<>());
+        JsonNode result = transport.request("session/resume", params, timeoutMs);
+        String echoed = result == null ? null : result.path("sessionId").asText(null);
+        // 对端可以只回 models/configOptions 不回 sessionId ⇒ 用请求值兜底，绝不置空
+        this.sessionId = (echoed == null || echoed.isBlank()) ? sessionId : echoed;
+        this.sessionResult = result;
+        log.info("[AcpClient] session/resume 完成: sessionId={}", this.sessionId);
+        return result;
+    }
+
+    /**
      * 发一次任务并等待终态。
+     *
+     * <p>可在同一 session 上重复调用（第二轮沿用上下文）；也可以从另一个线程在对端
+     * 仍在处理时并发调用 —— 这就是 ACP 的 steering（agy 实测接受，第二轮在其后结算）。
+     * 传输层按 id 分发响应，并发请求互不串线。
      *
      * @return session/prompt 的 result 节点（含 stopReason）
      */

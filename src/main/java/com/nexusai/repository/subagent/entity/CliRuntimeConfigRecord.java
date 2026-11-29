@@ -31,6 +31,12 @@ public class CliRuntimeConfigRecord {
     private String model;
     /** 推理强度 id。V262 新增。 */
     private String reasoning;
+    /**
+     * 该 runtime 单独的出站 HTTP 代理（V339 新增）。
+     * NULL = 回落全局 settings.http_proxy；空串 = 显式直连；非空 = 用该代理。
+     * ⛔ 与 baseUrl 不是一回事（后者是 CLI 的 API 接口地址）。
+     */
+    private String proxy;
     /** 上次「测试连接」的结果（V262 新增）。 */
     private Boolean lastTestOk;
     private String lastTestedAt;
@@ -66,6 +72,9 @@ public class CliRuntimeConfigRecord {
 
     public String getReasoning() { return reasoning; }
     public void setReasoning(String reasoning) { this.reasoning = reasoning; }
+
+    public String getProxy() { return proxy; }
+    public void setProxy(String proxy) { this.proxy = proxy; }
 
     public Boolean getLastTestOk() { return lastTestOk; }
     public void setLastTestOk(Boolean lastTestOk) { this.lastTestOk = lastTestOk; }

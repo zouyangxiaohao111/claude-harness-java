@@ -139,11 +139,28 @@ export const MODE_META: Record<SessionMode, ModeMeta> = {
  * <p>形态来自后端 `ScheduleDto.sessionMode`（缺省 REUSE ⇒ 存量行显示 A）。
  * `detail` 是形态后面的具体位置：A ⇒ 会话名 · B/C ⇒ 调度类型 · D ⇒ 无。
  */
-export function OwnCapsule({ mode, detail }: { mode: SessionMode; detail?: string | null }) {
+export function OwnCapsule({ mode, detail, onClick }: {
+  mode: SessionMode
+  detail?: string | null
+  /** 传了才可点（A 形态跳到绑定的会话）；不传保持纯展示 */
+  onClick?: () => void
+}) {
   const b = MODE_BADGE[mode]
   const text = detail ? `${MODE_LABEL[mode]} · ${detail}` : MODE_LABEL[mode]
+  const clickable = Boolean(onClick)
   return (
-    <span className={`own ${b}`}>
+    <span
+      className={`own ${b}${clickable ? ' link' : ''}`}
+      role={clickable ? 'button' : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      title={clickable ? '打开这个会话' : undefined}
+      onClick={clickable ? (e) => { e.preventDefault(); e.stopPropagation(); onClick?.() } : undefined}
+      onKeyDown={clickable ? (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault(); e.stopPropagation(); onClick?.()
+        }
+      } : undefined}
+    >
       <span className="kk">{b}</span>
       {text}
     </span>

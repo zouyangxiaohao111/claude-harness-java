@@ -93,8 +93,10 @@ public class CliRuntimeConfigController {
             row.put("bin", v.bin());
             row.put("model", v.model());
             row.put("reasoning", v.reasoning());
+            row.put("proxy", v.proxy());
             row.put("configured", v.configDir() != null || v.baseUrl() != null || v.apiKeySet()
-                    || v.bin() != null || v.model() != null || v.reasoning() != null);
+                    || v.bin() != null || v.model() != null || v.reasoning() != null
+                    || v.proxy() != null);
             row.put("updatedAt", v.updatedAt());
 
             // 能力位：前端按位渲染（不支持就不显示该控件，⛔ 不显示灰掉的假控件）
@@ -151,6 +153,27 @@ public class CliRuntimeConfigController {
         row.put("apiKeyEnvs", List.of(com.nexusai.model.acp.AcpRuntimeConstants.DEFAULT_API_KEY_ENV));
         row.put("binEnv", null);
 
+        // ACP 适配器候选：自动探测本机可用的 ACP server（dsh / agy），
+        // 前端下拉直接选；探测不到再让用户手填绝对路径。
+        // agy 通常不在 PATH（官方安装脚本不写 PATH）⇒ 额外探 %LOCALAPPDATA%\agy\bin\agy.exe。
+        List<Map<String, Object>> adapters = new ArrayList<>();
+        String localAppData = System.getenv("LOCALAPPDATA");
+        for (String[] cand : new String[][]{{"dsh", "dsh"}, {"agy", "Antigravity"}}) {
+            String found = ExternalRuntimeSpec.resolveExecutable(cand[0]);
+            if (found == null && "agy".equals(cand[0])
+                    && localAppData != null && !localAppData.isBlank()) {
+                found = ExternalRuntimeSpec.resolveExecutable(
+                        localAppData + "\\agy\\bin\\agy.exe");
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", cand[0]);
+            m.put("name", cand[1]);
+            m.put("path", found);
+            m.put("available", found != null);
+            adapters.add(m);
+        }
+        row.put("adapterCandidates", adapters);
+
         row.put("configDir", v.configDir());
         row.put("baseUrl", v.baseUrl());
         row.put("secrets", v.secrets());
@@ -158,8 +181,10 @@ public class CliRuntimeConfigController {
         row.put("bin", v.bin());
         row.put("model", v.model());
         row.put("reasoning", v.reasoning());
+        row.put("proxy", v.proxy());
         row.put("configured", v.configDir() != null || v.baseUrl() != null || v.apiKeySet()
-                || v.bin() != null || v.model() != null || v.reasoning() != null);
+                || v.bin() != null || v.model() != null || v.reasoning() != null
+                || v.proxy() != null);
         row.put("updatedAt", v.updatedAt());
 
         // ACP 没有「推理强度 / 模型枚举」的通用语义 ⇒ 前端按不支持渲染（不显示假控件）
@@ -270,8 +295,13 @@ public class CliRuntimeConfigController {
         }
         ExternalRuntimeCatalog.RuntimePreset preset = requirePreset(runtime);
         String bin = resolveBinFor(preset);
+        // ⛔ 与真实派发同源：agy 等需要联网的 CLI 必须带出站代理。
+        //    envFor() 只含连接信息（key/配置目录/baseUrl），不含代理 ⇒ 漏了就会直连
+        //    Google 并干等到 60s 超时（2026-11-28 真机：手动带代理 4.5s 成功，test 60s 超时）。
+        Map<String, String> testEnv = new LinkedHashMap<>(ExternalRuntimeEnvStore.envFor(preset));
+        testEnv.putAll(ExternalRuntimeSpec.outboundProxyEnv(preset.runtime()));
         ExternalRuntimeProbe.TestResult result = ExternalRuntimeProbe.test(preset, bin,
-                ExternalRuntimeEnvStore.envFor(preset), ExternalRuntimeEnvStore.modelFor(preset.runtime()));
+                testEnv, ExternalRuntimeEnvStore.modelFor(preset.runtime()));
 
         // 结果存档：用户下次打开页面能看到「上次测过、什么时候、成不成」
         try {
@@ -306,6 +336,7 @@ public class CliRuntimeConfigController {
                             body == null ? null : body.bin(),
                             body == null ? null : body.model(),
                             body == null ? null : body.reasoning(),
+                            body == null ? null : body.proxy(),
                             body == null ? null : body.secrets()));
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("ok", true);
@@ -437,6 +468,6 @@ public class CliRuntimeConfigController {
 
     /** 请求体 · 各项允许 null（= 不改该项）。 */
     public record SaveBody(String configDir, String baseUrl, String bin, String model,
-                           String reasoning, Map<String, String> secrets) {
+                           String reasoning, String proxy, Map<String, String> secrets) {
     }
 }

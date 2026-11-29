@@ -1,7 +1,7 @@
 import { Client, type IMessage, type StompSubscription } from '@stomp/stompjs'
 import SockJS from 'sockjs-client'
 import { WS_BASE, SOCKJS_BASE } from './base'
-import type { StreamEvent, MessageChunkEvent, PushedUserMessageEvent, MessageCompleteEvent, MessageUsageEvent, PermissionRequestEvent, ApiRetryEvent, MessageErrorEvent, MessageCancelledEvent, MessageToolCallEvent, MessageToolResultEvent, MessageBoundaryEvent, MessageInsertEvent, TokenWarningEvent, AskUserAnswers, AskUserAnnotations, PermissionUpdate } from './types'
+import type { StreamEvent, StreamEventBase, MessageChunkEvent, PushedUserMessageEvent, MessageCompleteEvent, MessageUsageEvent, PermissionRequestEvent, ApiRetryEvent, MessageErrorEvent, MessageCancelledEvent, MessageToolCallEvent, MessageToolResultEvent, MessageBoundaryEvent, MessageInsertEvent, TokenWarningEvent, AskUserAnswers, AskUserAnnotations, PermissionUpdate } from './types'
 
 export function parseStreamEvent(raw: unknown): StreamEvent {
   const obj = (raw ?? {}) as Record<string, unknown>
@@ -32,6 +32,22 @@ export const isTitle = (e: StreamEvent): boolean => e.type === 'session.title'
 export const isError = (e: StreamEvent): e is MessageErrorEvent => e.type === 'message.error'
 export const isTokenWarning = (e: StreamEvent): e is TokenWarningEvent => e.type === 'token_warning'
 export const isCancelled = (e: StreamEvent): e is MessageCancelledEvent => e.type === 'message.cancelled'
+
+/**
+ * 外部 CLI 子代理实时增量（后端 {@code SubagentStreamEvent} · type=subagent_stream）。
+ *
+ * <p>与主会话 {@code message.chunk} 共用会话流 topic，但**没有 assistantMessageId** ——
+ * 子代理是异步执行，归属键是 {@code agentId}。⛔ 不得按 chunk 处理（否则会混进主代理气泡）。
+ */
+export interface SubagentStreamEvent extends StreamEventBase {
+  type: 'subagent_stream'
+  agentId?: string | null
+  kind?: 'text' | 'reasoning' | 'tool'
+  /** 增量内容；kind=tool 时为工具参数 JSON */
+  delta?: string | null
+  toolName?: string | null
+}
+export const isSubagentStream = (e: StreamEvent): e is SubagentStreamEvent => e.type === 'subagent_stream'
 
 /**
  * 创建 STOMP Client（不激活，由 useChatSocket 管理生命周期）。

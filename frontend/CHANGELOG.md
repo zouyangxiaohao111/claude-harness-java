@@ -2,6 +2,12 @@
 
 All notable changes to NexusAI will be documented in this file.
 
+## [0.1.93] - 2026-11-29
+
+### Added
+
+- 子代理实时流推送 + ACP 会话 + 外部 CLI 运行时代理配置
+
 ## [0.1.92] - 2026-11-27
 
 ### Added

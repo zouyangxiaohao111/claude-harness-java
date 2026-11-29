@@ -141,6 +141,54 @@ class AgyRuntimePresetTest {
     }
 
     @Test
+    @DisplayName("调用方传入 NexusAI 模型名（deepseek/deepseek-flash）⇒ 不透传给 agy")
+    void foreignModelIsNotPassedToAgy() throws Exception {
+        Path fakeBin = Files.createTempFile("agy-fake-", ".exe");
+        try {
+            var def = AgentDefinition.ExternalAgentDefinition.builder(
+                            "agy-external", "测试用 agy", "built-in", "")
+                    .runtime("agy")
+                    .bin(fakeBin.toString())
+                    .build();
+            ExternalRuntimeEnvStore.replace(Map.of("agy", new ExternalRuntimeEnvStore.Overlay(
+                    null, null, Map.of(), fakeBin.toString(), null, null)));
+
+            // 2026-11-27 真机：agy 对 --model deepseek/deepseek-flash 回
+            //   "invalid model selection ... is not recognized"
+            ExternalRuntimeSpec.Resolution r =
+                    ExternalRuntimeSpec.tryResolve(def, "deepseek/deepseek-flash", Path.of("."));
+            assertThat(r.isAvailable()).isTrue();
+            assertThat(r.spec().argv())
+                    .as("非 agy 模型 id 不得透传，否则 CLI 直接拒绝整次调用")
+                    .doesNotContain("--model", "deepseek/deepseek-flash");
+        } finally {
+            Files.deleteIfExists(fakeBin);
+        }
+    }
+
+    @Test
+    @DisplayName("调用方传 agy 自己的模型 id ⇒ 正常透传")
+    void ownModelIsPassedThrough() throws Exception {
+        Path fakeBin = Files.createTempFile("agy-fake-", ".exe");
+        try {
+            var def = AgentDefinition.ExternalAgentDefinition.builder(
+                            "agy-external", "测试用 agy", "built-in", "")
+                    .runtime("agy")
+                    .bin(fakeBin.toString())
+                    .build();
+            ExternalRuntimeEnvStore.replace(Map.of("agy", new ExternalRuntimeEnvStore.Overlay(
+                    null, null, Map.of(), fakeBin.toString(), null, null)));
+
+            ExternalRuntimeSpec.Resolution r =
+                    ExternalRuntimeSpec.tryResolve(def, "gemini-4-neon-high", Path.of("."));
+            assertThat(r.isAvailable()).isTrue();
+            assertThat(r.spec().argv()).contains("--model", "gemini-4-neon-high");
+        } finally {
+            Files.deleteIfExists(fakeBin);
+        }
+    }
+
+    @Test
     @DisplayName("代理配置两态：配了 ⇒ 四个代理变量；没配 ⇒ 空 map（不注入空串）")
     void proxyEnvTwoStates() {
         Map<String, String> on = ExternalRuntimeSpec.proxyEnvFrom("http://127.0.0.1:7897");

@@ -23,8 +23,10 @@ class ReasoningArgvSnapshotTest {
                 .isEmpty();
 
         assertThat(ExternalRuntimeCatalog.reasoningArgs(ExternalRuntimeCatalog.find("codex"), "high"))
-                .as("codex 的引号必须保留，否则静默无效")
-                .containsExactly("-c", "model_reasoning_effort=\"high\"");
+                .as("codex 的引号必须保留，否则静默无效；summary 必须同时开，否则思考流恒空")
+                .containsExactly(
+                        "-c", "model_reasoning_effort=\"high\"",
+                        "-c", "model_reasoning_summary=\"detailed\"");
 
         assertThat(ExternalRuntimeCatalog.reasoningArgs(ExternalRuntimeCatalog.find("pi"), "high"))
                 .containsExactly("--thinking", "high");

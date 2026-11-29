@@ -144,6 +144,35 @@ public final class AcpTransport implements AutoCloseable {
         }
     }
 
+    /**
+     * 等待「已读进 reader 的通知」全部处理完（有界）。
+     *
+     * <p>用途：{@code session/prompt} 的 result 与 {@code session/update} 走两条线程，
+     * 对端先发 update 再回 result，但 update 在本类的通知线程上处理 ⇒ 两者无先后保证。
+     * 多轮会话按轮次归属正文时，在 result 返回后落一个屏障，保证本轮 update 已入账。
+     *
+     * <p>屏障是排在通知线程尾部的空任务：它被执行 ⇒ 之前分发的通知都处理完了。
+     * ⛔ 有界等待：通知线程若被下游（STOMP 推送）拖住，不能让 prompt 无限挂起。
+     */
+    public void awaitNotifications(long timeoutMs) {
+        if (closed) {
+            return;
+        }
+        CompletableFuture<Void> barrier = new CompletableFuture<>();
+        try {
+            notifyExec.submit(() -> barrier.complete(null));
+        } catch (RuntimeException e) {
+            return; // 已 shutdown
+        }
+        try {
+            barrier.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException ignore) {
+            // 超时即放弃（尽力而为，不影响本轮结论文本的正确性上限）
+        }
+    }
+
     /** 发一个通知（无 id、不等待响应）。 */
     public void notify(String method, Object params) {
         ObjectNode frame = JSON.createObjectNode();

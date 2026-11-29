@@ -103,8 +103,18 @@ public class AgentTranscript {
          * {@code subagent_resume_cwd_refused}：记录里的目录已不可进入时拒绝恢复，而不是
          * 悄悄换到别的目录继续跑）。null = 旧 meta / 无法确定（resume 退回当前项目目录）。
          */
-        String cwd
-    ) {}
+        String cwd,
+        /**
+         * 外部 CLI 的会话 id（agy conversation_id / codex thread_id）。
+         * SendMessage 到已结束的子代理时用它 resume；null = 该 runtime 不支持/没拿到。
+         */
+        String conversationId
+    ) {
+        /** 旧 4 参构造（无 conversationId）。 */
+        public AgentMetadata(String agentType, String worktreePath, String description, String cwd) {
+            this(agentType, worktreePath, description, cwd, null);
+        }
+    }
 
     /**
      * 获取 Agent transcript 文件路径 · 对齐 CC getAgentTranscriptPath
@@ -313,6 +323,9 @@ public class AgentTranscript {
             putOrRemove(node, "worktreePath", metadata.worktreePath());
             putOrRemove(node, "description", metadata.description());
             putOrRemove(node, "cwd", metadata.cwd());
+            // 外部 CLI 的会话 id（agy conversation_id / codex thread_id）· resume 的唯一来源。
+            // ⛔ 旧实现手写字段时漏了它 ⇒ meta 里永远没有会话 id ⇒ SendMessage 无法续接。
+            putOrRemove(node, "conversationId", metadata.conversationId());
             // [#25] model 字段已删（对齐 CC sessionStorage.ts:264-272 AgentMetadata 无 model 字段）——不再写入。
             Files.writeString(path, JSON.writeValueAsString(node));
         }
@@ -735,7 +748,8 @@ public class AgentTranscript {
                 node.path("agentType").asText(),
                 node.path("worktreePath").isMissingNode() ? null : node.path("worktreePath").asText(),
                 node.path("description").isMissingNode() ? null : node.path("description").asText(),
-                node.path("cwd").isMissingNode() ? null : node.path("cwd").asText()
+                node.path("cwd").isMissingNode() ? null : node.path("cwd").asText(),
+                node.path("conversationId").isMissingNode() ? null : node.path("conversationId").asText()
             ));
         } catch (Exception e) {
             log.warn("读取 agent 元数据失败 {}: {}", path, e.getMessage());

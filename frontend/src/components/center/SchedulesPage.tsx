@@ -447,7 +447,13 @@ export function SchedulesPage({ schedulesApi, showToast, onOpenSession }: Schedu
                           >
                             <span className={`sd ${dot}`} />
                             <span className="sch-name" title={s.name}>{s.name}</span>
-                            <OwnCapsule mode={modeOf(s)} detail={capsuleDetail(s, sessionTitle)} />
+                            <OwnCapsule
+                              mode={modeOf(s)}
+                              detail={capsuleDetail(s, sessionTitle)}
+                              onClick={onOpenSession && s.sessionId && modeOf(s) !== 'NONE'
+                                ? () => onOpenSession(s.sessionId!)
+                                : undefined}
+                            />
                             <span className="sch-meta">
                               {orphanSession ? '⚠ 会话已删除 · 将每次新建' : frequencyLabel(s)}
                             </span>
@@ -542,6 +548,8 @@ export function SchedulesPage({ schedulesApi, showToast, onOpenSession }: Schedu
       {openRun && (
         <RunDetailModal
           run={openRun}
+          sessionName={openRun.sessionId ? sessionTitle(openRun.sessionId) : undefined}
+          sessionMissing={Boolean(openRun.sessionId && sessions.length > 0 && !sessionTitle(openRun.sessionId))}
           onClose={() => setOpenRun(null)}
           onOpenSession={onOpenSession}
         />
@@ -562,10 +570,16 @@ export function SchedulesPage({ schedulesApi, showToast, onOpenSession }: Schedu
  */
 function RunDetailModal({
   run,
+  sessionName,
+  sessionMissing,
   onClose,
   onOpenSession,
 }: {
   run: ScheduleRun
+  /** A 形态绑定的会话标题；拿不到时为 undefined */
+  sessionName?: string
+  /** 会话列表已加载但找不到该 id ⇒ 会话已被删 */
+  sessionMissing?: boolean
   onClose: () => void
   /** 稿子 ⑨ 8.2「去会话」· 宿主没给（设置页里的弹窗场景）就不渲染该按钮 */
   onOpenSession?: (sessionId: string) => void
@@ -620,7 +634,17 @@ function RunDetailModal({
           <div className="drow">
             <span className="k">归属</span>
             <span className="v">
-              <OwnCapsule mode={mode} detail={mode === 'NONE' ? null : (mode === 'REUSE' ? null : 'cron')} />
+              <OwnCapsule
+                mode={mode}
+                detail={
+                  mode === 'REUSE'
+                    ? (sessionName ?? (sessionMissing ? '会话已删除' : null))
+                    : mode === 'NONE' ? null : 'cron'
+                }
+                onClick={mode === 'REUSE' && sessionId && onOpenSession
+                  ? () => { onOpenSession(sessionId); onClose() }
+                  : undefined}
+              />
             </span>
           </div>
           <div className="drow">

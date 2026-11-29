@@ -80,8 +80,80 @@ public final class ExternalRuntimeCatalog {
              * tagline 是列表行里紧跟在名称后面的那半句 —— 太长会把名称挤掉。
              */
             String tagline,
-            String notes
+            String notes,
+            /**
+             * 会话续接参数模板（{@code {conversation}} 占位）· 空 = 不支持 resume。
+             *
+             * <p>2026-11-28 按各家 CLI 实测/文档：agy {@code --conversation <id>}；
+             * claude {@code --resume <id>}；codex {@code exec resume <thread_id>}；
+             * opencode {@code -s <id>}。null/空 ⇒ SendMessage 到已结束的子代理时明确报
+             * {@code runtime_unsupported}，不假装续上。
+             */
+            List<String> resumeArgs,
+            /**
+             * 从流事件里取会话 id 的路径（如 agy {@code init.conversation_id}、codex
+             * {@code thread.started.thread_id}）；null = 由我们用首轮自铸 id（claude 形态）。
+             */
+            String conversationFromInit,
+            /**
+             * 续接参数的插入锚点（argv 里的一个字面量，如 codex 的 {@code exec}）。
+             * resumeArgs 插到该 token 之后；null = 追加到 argv 末尾。
+             *
+             * <p>为什么需要：codex 的续接形态是 {@code codex exec resume <id> ...}，
+             * 必须紧跟 `exec`；追加末尾会变成 prompt 之后的多余参数。
+             */
+            String resumeAnchor,
+            /**
+             * prompt 走 stdin 的编码格式；null = 不走 stdin 常驻（一次性 spawn，行为不变）。
+             *
+             * <p>只有 claude 声明 {@code "stream-json"}：以
+             * {@code -p --input-format stream-json --output-format stream-json --verbose}
+             * 启动后，进程在 turn 之间保持存活，每一轮 prompt 以
+             * {@code {"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]}}}
+             * 帧逐行写入 stdin（2.1.332 真机两轮：第二轮答出第一轮暗号）。
+             * turn 结束事件 = {@code {"type":"result"}}（⛔ 不是进程退出）。
+             *
+             * <p>⛔ 其余 CLI 必须保持 null：codex/pi/opencode 没有可用的多轮 stdin 协议，
+             * 改成常驻会挂住等 stdin（真机踩过）。空值 ⇒ 老路径零变化。
+             */
+            String stdinInputFormat
     ) {
+        /** 旧 16 参构造（无 resume / stdin 能力）· 兼容既有预设与测试。 */
+        public RuntimePreset(String runtime, String displayName, String bin, List<String> fallbackBins,
+                             String binEnv, List<String> args, String streamFormat,
+                             String configDirEnv, String baseUrlEnv, List<String> apiKeyEnvs,
+                             List<String> fallbackModels, List<String> reasoningOptions,
+                             ReasoningStyle reasoningStyle, List<String> listModelsArgs,
+                             String tagline, String notes) {
+            this(runtime, displayName, bin, fallbackBins, binEnv, args, streamFormat,
+                    configDirEnv, baseUrlEnv, apiKeyEnvs, fallbackModels, reasoningOptions,
+                    reasoningStyle, listModelsArgs, tagline, notes, List.of(), null, null, null);
+        }
+
+        /** 19 参构造（有 resume、无 stdin 常驻）· 兼容已有四家的声明。 */
+        public RuntimePreset(String runtime, String displayName, String bin, List<String> fallbackBins,
+                             String binEnv, List<String> args, String streamFormat,
+                             String configDirEnv, String baseUrlEnv, List<String> apiKeyEnvs,
+                             List<String> fallbackModels, List<String> reasoningOptions,
+                             ReasoningStyle reasoningStyle, List<String> listModelsArgs,
+                             String tagline, String notes,
+                             List<String> resumeArgs, String conversationFromInit, String resumeAnchor) {
+            this(runtime, displayName, bin, fallbackBins, binEnv, args, streamFormat,
+                    configDirEnv, baseUrlEnv, apiKeyEnvs, fallbackModels, reasoningOptions,
+                    reasoningStyle, listModelsArgs, tagline, notes,
+                    resumeArgs, conversationFromInit, resumeAnchor, null);
+        }
+
+        /** 是否支持跨轮 resume。 */
+        public boolean supportsResume() {
+            return resumeArgs != null && !resumeArgs.isEmpty();
+        }
+
+        /** 是否支持 stdin 常驻多轮（目前只有 claude stream-json）。 */
+        public boolean supportsPersistentStdin() {
+            return stdinInputFormat != null && !stdinInputFormat.isBlank();
+        }
+
         /** 是否支持从页面覆盖连接信息。 */
         public boolean configurable() {
             return configDirEnv != null || baseUrlEnv != null
@@ -109,7 +181,12 @@ public final class ExternalRuntimeCatalog {
         //   同时决定旧单 key 列 {@code __default__} 映射到哪个变量 —— 取第一个）。
         new RuntimePreset("claude", "Claude Code", "claude", List.of("claude"),
                 "CLAUDE_BIN",
-                List.of("-p", "{prompt}", "--output-format", "stream-json", "--verbose"),
+                // stdin 常驻形态（2026-11-28 真机 2.1.332 两轮已验）：
+                //   `-p --input-format stream-json --output-format stream-json --verbose`
+                //   prompt 不再占 argv 位，改为逐轮写 stdin 帧；进程跨 turn 不退出。
+                // ⛔ 少了 --input-format，claude 会把第一帧当普通文本 prompt 读一次就退出。
+                List.of("-p", "--input-format", "stream-json",
+                        "--output-format", "stream-json", "--verbose"),
                 "claude-stream-json",
                 "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
                 List.of("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
@@ -119,7 +196,13 @@ public final class ExternalRuntimeCatalog {
                 ReasoningStyle.NONE,
                 List.of(),
                 "Anthropic 官方 CLI",
-                "Claude Code CLI；不配置时用你自己的 claude 登录态"),
+                "Claude Code CLI；不配置时用你自己的 claude 登录态",
+                // 续接：`claude --resume <session-id>`（追加末尾安全；prompt 走 stdin）
+                List.of("--resume", "{conversation}"),
+                "system.session_id",
+                null,
+                // 唯一声明 stdin 常驻的一家（见字段 javadoc）
+                "stream-json"),
         new RuntimePreset("codex", "Codex CLI", "codex", List.of("codex"),
                 "CODEX_BIN",
                 // --skip-git-repo-check：不在 git 仓库里会直接拒跑
@@ -144,7 +227,11 @@ public final class ExternalRuntimeCatalog {
                 ReasoningStyle.CODEX_CONFIG,
                 List.of("debug", "models"),
                 "OpenAI 官方 CLI",
-                "Codex CLI；不配置时模型/供应商读 ~/.codex/config.toml"),
+                "Codex CLI；不配置时模型/供应商读 ~/.codex/config.toml",
+                // 续接：`codex exec resume <thread_id> ...` —— 必须紧跟 exec（anchor）
+                List.of("resume", "{conversation}"),
+                "thread.started.thread_id",
+                "exec"),
         // opencode / pi：⛔ 不提供 API key 与 base URL（用户 2026-11-04 拍板）。
         // WHY：这两家的 key 变量名与接口地址都**随 provider 变**（pi 文档列了 20+ 家：
         //   Anthropic→ANTHROPIC_API_KEY、OpenAI→OPENAI_API_KEY、DeepSeek→DEEPSEEK_API_KEY…），
@@ -166,7 +253,11 @@ public final class ExternalRuntimeCatalog {
                 ReasoningStyle.OPENCODE_VARIANT,
                 List.of("models", "--verbose"),
                 "开源编码代理",
-                "opencode CLI；凭据与接口地址跟 provider 走，请在 opencode 内登录"),
+                "opencode CLI；凭据与接口地址跟 provider 走，请在 opencode 内登录",
+                // 续接：`opencode -s <sessionID>`（flag 追加末尾，位置待真机验证）
+                List.of("-s", "{conversation}"),
+                "step_start.sessionID",
+                null),
         new RuntimePreset("pi", "pi", "pi", List.of("pi"),
                 "PI_BIN",
                 List.of("-p", "--mode", "json", "--no-session", "{prompt}"),
@@ -214,7 +305,12 @@ public final class ExternalRuntimeCatalog {
                 ReasoningStyle.AGY_EFFORT,
                 List.of("models"),
                 "Google Antigravity 官方 CLI",
-                "未配置时用 agy 自身的登录态；需要能访问 Google（走应用设置里的出站代理）")
+                "未配置时用 agy 自身的登录态；需要能访问 Google（走应用设置里的出站代理）",
+                // 会话续接：`agy --conversation <id>`（`agy --help` 实测；--resume 是别名）；
+                // id 取 init 事件的 conversation_id（2026-11-27 真机输出）。
+                List.of("--conversation", "{conversation}"),
+                "init.conversation_id",
+                null)
     );
 
     public static List<RuntimePreset> presets() {
@@ -297,17 +393,23 @@ public final class ExternalRuntimeCatalog {
 
     /** 按预设直接生成一个可委派的 agent 定义（供「没写 md 也能用」）。 */
     public static AgentDefinition.ExternalAgentDefinition toAgentDefinition(RuntimePreset p) {
-        return AgentDefinition.ExternalAgentDefinition.builder(
-                        p.runtime(), p.displayName() + "（外部运行时）", "userSettings", "")
-                .runtime(p.runtime())
-                .bin(p.bin())
-                .fallbackBins(p.fallbackBins())
-                .args(p.args())
-                .promptVia("argv")
-                .streamFormat(p.streamFormat())
-                .capabilities(new AgentDefinition.ExternalAgentDefinition.Capabilities(
-                        true, false, false, 0))
-                .build();
+        AgentDefinition.ExternalAgentDefinition.Builder b =
+                AgentDefinition.ExternalAgentDefinition.builder(
+                                p.runtime(), p.displayName() + "（外部运行时）", "userSettings", "")
+                        .runtime(p.runtime())
+                        .bin(p.bin())
+                        .fallbackBins(p.fallbackBins())
+                        .streamFormat(p.streamFormat())
+                        .capabilities(new AgentDefinition.ExternalAgentDefinition.Capabilities(
+                                true, false, false, 0));
+        if (p.supportsPersistentStdin()) {
+            // stdin 常驻：prompt 逐轮写帧，不占 argv ⇒ args 留空由预设提供，
+            // promptVia=stdin 才不会被 builder 的「argv 必须含 {prompt}」校验拒绝。
+            b.promptVia("stdin");
+        } else {
+            b.args(p.args()).promptVia("argv");
+        }
+        return b.build();
     }
 
     // ─────────────────── 推理强度 → argv 的策略表 ───────────────────
@@ -332,7 +434,14 @@ public final class ExternalRuntimeCatalog {
     /** codex：{@code -c model_reasoning_effort="x"} —— ⛔ 引号是参数的一部分，必须逐字保留。 */
     private static final class CodexConfigStrategy implements ReasoningArgStrategy {
         @Override public List<String> args(String effort) {
-            return List.of("-c", "model_reasoning_effort=\"" + effort + "\"");
+            // ⭐ 2026-11-28 对齐 OpenDesign：只设 model_reasoning_effort 时 reasoning token
+            //   照计但 **流里不出 reasoning item**（思考恒空）。必须同时开 summary。
+            // ⚠️ OpenDesign 还有「按模型 clamp 档位」（5.2+ minimal→low / 5.1 xhigh→high /
+            //   codex-mini 固定 medium）—— 那依赖它自己的模型能力表；我们的模型目录
+            //   （gpt-6.x / gpt-5.6）与它不同，照抄版本号会错配，故未实现，待真实模型表验证。
+            return List.of(
+                    "-c", "model_reasoning_effort=\"" + effort + "\"",
+                    "-c", "model_reasoning_summary=\"detailed\"");
         }
     }
 

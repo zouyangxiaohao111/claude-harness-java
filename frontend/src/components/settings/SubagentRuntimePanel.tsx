@@ -8,6 +8,7 @@ import {
   type SubagentExternalAgent,
 } from '@/api/subagentRuntimes'
 import type { AppSettings, UpdateSettingsRequest } from '@/api/types'
+import { probeHttpProxy, type HttpProxyCandidate } from '@/api/settings'
 
 interface Props {
   settings: AppSettings | null
@@ -437,6 +438,9 @@ function RuntimeConfigPanel({
   const [configDir, setConfigDir] = useState(config.configDir ?? '')
   const [baseUrl, setBaseUrl] = useState(config.baseUrl ?? '')
   const [bin, setBin] = useState(config.bin ?? '')
+  const [proxy, setProxy] = useState(config.proxy ?? '')
+  const [proxyProbing, setProxyProbing] = useState(false)
+  const [proxyCandidates, setProxyCandidates] = useState<HttpProxyCandidate[]>([])
   const [secretDraft, setSecretDraft] = useState<Record<string, string>>({})
   const [touched, setTouched] = useState<Record<string, boolean>>({})
   const [busy, setBusy] = useState(false)
@@ -464,6 +468,16 @@ function RuntimeConfigPanel({
   // 预置的是内置目录里的 gpt-6.x，而 DeepSeek 只认 deepseek-flash）。
   // 判定 = 当前值非空且不在列表里 ⇒ 自动落到自定义态（已保存的自定义值重新打开时也能回显）。
   const [customMode, setCustomMode] = useState(false)
+
+  // ACP 适配器下拉当前值：按探测到的候选 path 精确匹配，退化到文件名判断
+  const acpAdapter = (() => {
+    if (!bin) return ''
+    const hit = (config.adapterCandidates ?? []).find((a) => a.path && a.path === bin)
+    if (hit) return hit.id
+    if (/agy/i.test(bin)) return 'agy'
+    if (/dsh/i.test(bin)) return 'dsh'
+    return 'custom'
+  })()
   const modelIsListed = model === '' || modelList.includes(model)
   const useCustomModel = customMode || !modelIsListed
   const customPlaceholder =
@@ -501,6 +515,7 @@ function RuntimeConfigPanel({
         bin?: string
         model?: string
         reasoning?: string
+        proxy?: string
         secrets?: Record<string, string>
       } = {}
       if (touched.configDir) req.configDir = configDir
@@ -508,6 +523,8 @@ function RuntimeConfigPanel({
       if (touched.bin) req.bin = bin
       if (touched.model) req.model = model
       if (touched.reasoning) req.reasoning = reasoning
+      // 三态：留空 = 显式直连（提交空串）；只有用户真的编辑过才带
+      if (touched.proxy) req.proxy = proxy
 
       // secrets 是**整体替换**语义 ⇒ 把「已保存的 + 新填的」一起提交；
       // 已保存的用掩码占位，后端识别到掩码即保留原明文。
@@ -532,6 +549,7 @@ function RuntimeConfigPanel({
         bin: touched.bin ? bin.trim() || null : config.bin,
         model: touched.model ? model.trim() || null : config.model,
         reasoning: touched.reasoning ? reasoning.trim() || null : config.reasoning,
+        proxy: touched.proxy ? proxy.trim() : config.proxy,
         secrets: res.secrets,
         apiKeySet: res.apiKeySet,
         configured: true,
@@ -684,6 +702,11 @@ function RuntimeConfigPanel({
             }}
           >
             <option value="">CLI 默认设置</option>
+            {/* 已保存但不在内置列表的模型（如 codex 配 DeepSeek 后存的是 deepseek-flash）
+                —— 直接显示当前值，否则下拉只显示「自定义」，用户会误以为没配置。 */}
+            {useCustomModel && model && (
+              <option value={CUSTOM_MODEL}>{model}（已保存 · 自定义）</option>
+            )}
             {modelList.map((m) => (
               <option key={m} value={m}>{m}</option>
             ))}
@@ -764,6 +787,61 @@ function RuntimeConfigPanel({
         </p>
 
         <div className="cli-advanced-grid">
+          {/* 出站代理（VPN）：该 runtime 单独覆盖；留空 = 回落全局 settings.http_proxy */}
+          <label className="cli-field">
+            <span className="cli-field-label">
+              出站代理（VPN）
+              <code className="cli-env-name">HTTPS_PROXY</code>
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                className="cli-input"
+                placeholder="http://127.0.0.1:7897（留空 = 用全局代理）"
+                disabled={busy}
+                value={proxy}
+                onChange={(e) => {
+                  setProxy(e.target.value)
+                  setTouched((t) => ({ ...t, proxy: true }))
+                }}
+              />
+              <button
+                type="button"
+                className="cli-link-btn"
+                disabled={busy || proxyProbing}
+                onClick={() => {
+                  setProxyProbing(true)
+                  void probeHttpProxy()
+                    .then((r) => {
+                      setProxyCandidates(r.candidates)
+                      if (r.candidates.length === 0) onError('未探测到本机可用代理')
+                    })
+                    .catch((e) => onError(e instanceof Error ? e.message : String(e)))
+                    .finally(() => setProxyProbing(false))
+                }}
+              >
+                {proxyProbing ? '探测中…' : '探测本机'}
+              </button>
+            </div>
+            {proxyCandidates.length > 0 && (
+              <span className="cli-hint">
+                探测到：
+                {proxyCandidates.map((c) => (
+                  <button
+                    key={c.port}
+                    type="button"
+                    className="cli-link-btn"
+                    onClick={() => {
+                      setProxy(`http://127.0.0.1:${c.port}`)
+                      setTouched((t) => ({ ...t, proxy: true }))
+                    }}
+                  >
+                    127.0.0.1:{c.port}（{c.latencyMs}ms）
+                  </button>
+                ))}
+              </span>
+            )}
+          </label>
+
           {config.configDirEnv && (
             <label className="cli-field">
               <span className="cli-field-label">
@@ -783,12 +861,43 @@ function RuntimeConfigPanel({
             </label>
           )}
 
-          {config.binEnv && (
+          {(config.binEnv || config.runtime === 'acp') && (
             <label className="cli-field">
               <span className="cli-field-label">
-                可执行文件路径
-                <code className="cli-env-name">{config.binEnv}</code>
+                {config.runtime === 'acp' ? 'ACP 适配器' : '可执行文件路径'}
+                {config.binEnv && <code className="cli-env-name">{config.binEnv}</code>}
               </span>
+              {config.runtime === 'acp' && (
+                <>
+                  <select
+                    className="cli-input"
+                    disabled={busy}
+                    value={acpAdapter}
+                    onChange={(e) => {
+                      const v = e.target.value
+                      if (v === 'custom') return
+                      const cand = (config.adapterCandidates ?? []).find((a) => a.id === v)
+                      setBin(cand?.path ?? v)
+                      setTouched((t) => ({ ...t, bin: true }))
+                    }}
+                  >
+                    {(config.adapterCandidates ?? []).length === 0 && (
+                      <option value="">（未探测到适配器，请手填路径）</option>
+                    )}
+                    {(config.adapterCandidates ?? []).map((a) => (
+                      <option key={a.id} value={a.id} disabled={!a.available}>
+                        {a.name}
+                        {a.available ? '' : '（未探测到）'}
+                      </option>
+                    ))}
+                    <option value="custom">自定义路径</option>
+                  </select>
+                  <span className="cli-hint">
+                    选 agy 后若本机不在 PATH，请在下方填绝对路径（如
+                    C:\Users\你\AppData\Local\agy\bin\agy.exe）。
+                  </span>
+                </>
+              )}
               <input
                 className="cli-input"
                 placeholder="/absolute/path/to/cli"

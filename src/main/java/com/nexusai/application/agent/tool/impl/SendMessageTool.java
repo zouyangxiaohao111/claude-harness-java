@@ -146,6 +146,15 @@ public class SendMessageTool implements Tool {
     @Autowired(required = false)
     private com.nexusai.application.agent.subagent.AgentNameRegistry agentNameRegistry;
 
+    /**
+     * 外部 CLI 子代理定义来源（2026-11-28）· SendMessage 到已结束的外部 agent 时，
+     * 按 agentType 找回 ExternalAgentDefinition，再用 runtime 的 resumeArgs 续接。
+     * 未注入（测试/直构）→ 外部 resume 分支跳过，交回原流程。
+     */
+    @Autowired(required = false)
+    private SubagentTool subagentTool;
+
+    
     /** [agent-resume-align] 已结束子代理的 resume 通道（CC：「a send resumes it from its transcript」）。 */
     @Autowired(required = false)
     private org.springframework.beans.factory.ObjectProvider<
@@ -879,6 +888,28 @@ public class SendMessageTool implements Tool {
             return selfAddressError(call, to);
         }
 
+        // ── 外部 CLI 子代理未入 AgentNameRegistry（2026-11-28）──
+        // resolver 会先判 UNRESOLVED；地址形如 raw agentId 时用 transcript meta 的
+        // conversationId 续接（等价 CC 的 auto-resume）。不支持则继续走原报错。
+        if (target.kind() == MessageRecipientResolver.Kind.UNRESOLVED
+                && to != null && to.matches("^a[0-9a-fA-F]{16}$")) {
+            // ① 常驻会话优先（claude stdin）：真 mid-turn，不重起进程、不丢上下文
+            try {
+                var live = com.nexusai.application.agent.subagent.external.ExternalAgentRunner
+                        .sendToLiveSession(to, content);
+                if (live != null) {
+                    return ToolResult.success(call.id(), live.summaryText());
+                }
+            } catch (RuntimeException e) {
+                log.debug("[SendMessageTool] 常驻会话注入失败，回落 resume: {}", e.getMessage());
+            }
+            // ② 已结束 ⇒ 用 conversationId 续接（agy --conversation / codex exec resume 等）
+            AgentToolResult ext = resumeExternalAgent(call, to, to, content, summary, ctx);
+            if (ext != null) {
+                return ext;
+            }
+        }
+
         switch (target.kind()) {
             case UNSUPPORTED_REMOTE:
                 return ToolResult.error(call.id(),
@@ -981,9 +1012,78 @@ public class SendMessageTool implements Tool {
      * "agent-stopped-by-user"||r.kind==="agent-evicted")&&pSa(r.agentId)) return Ns(...)}。
      * 本仓「受限模式」= in-process 名册路径恒受限（无跨会话放宽分支），故该门恒生效。
      */
+    /**
+     * 外部 CLI 子代理续接（2026-11-28）。
+     *
+     * <p>与 CC 对齐：CC 的 SendMessageTool 对 completed 子代理会 auto-resume
+     * （源码注释 "Stopped agents are auto-resumed."）。外部 CLI 子代理**未入
+     * AgentNameRegistry**，所以 resolver 先判 UNRESOLVED；这里用 transcript meta 里的
+     * {@code conversationId} + runtime 的 {@code resumeArgs} 重起一轮，等价于 CC 的 resume。
+     *
+     * @return null = 不是外部 agent / 无会话 id / runtime 不支持 ⇒ 调用方回落到原流程
+     */
+    private AgentToolResult resumeExternalAgent(ToolUseBlock call, String to, String agentId,
+                                                String content, String summary, ToolUseContext ctx) {
+        if (subagentTool == null) return null;
+        String sessionId = ctx != null ? ctx.sessionId() : null;
+        if (sessionId == null || sessionId.isBlank()) return null;
+        java.nio.file.Path dir = resolveSessionDirQuiet(sessionId);
+        if (dir == null) return null;
+        java.util.Optional<com.nexusai.application.agent.subagent.AgentTranscript.AgentMetadata> meta =
+                com.nexusai.application.agent.subagent.AgentTranscript.readMetadata(
+                        dir, sessionId, transcriptKey(agentId));
+        if (meta.isEmpty()) return null;
+        String conversationId = meta.get().conversationId();
+        if (conversationId == null || conversationId.isBlank()) return null;
+        String agentType = meta.get().agentType();
+        com.nexusai.application.agent.subagent.AgentDefinition def = null;
+        try {
+            var registry = subagentTool.agentRegistry(sessionId);
+            if (registry != null && agentType != null) {
+                def = registry.listAgents().stream()
+                        .filter(a -> agentType.equals(a.agentType()))
+                        .findFirst().orElse(null);
+            }
+        } catch (Exception e) {
+            log.debug("[SendMessageTool] 外部 agent 定义查找失败: {}", e.getMessage());
+        }
+        if (!(def instanceof com.nexusai.application.agent.subagent.AgentDefinition.ExternalAgentDefinition ext)) {
+            return null;
+        }
+        var preset = com.nexusai.application.agent.subagent.external.ExternalRuntimeCatalog
+                .find(ext.runtime());
+        if (preset == null || !preset.supportsResume()) return null;
+        java.nio.file.Path cwd = meta.get().cwd() == null
+                ? null : java.nio.file.Path.of(meta.get().cwd());
+        log.info("[SendMessageTool] 外部 CLI 续接: to={} agentId={} runtime={} conversation={}",
+                to, agentId, ext.runtime(), conversationId);
+        var result = com.nexusai.application.agent.subagent.external.ExternalAgentRunner.run(
+                ext, content, null, cwd, sessionId, agentId, summary, conversationId);
+        return ToolResult.success(call.id(),
+                "已续接外部 CLI 会话（runtime=" + ext.runtime()
+                        + ", conversation=" + conversationId + "）：\n" + result.summaryText());
+    }
+
     private AgentToolResult deliverToResolvedAgent(ToolUseBlock call, String to, String agentId,
                                                    String content, String summary,
                                                    ToolUseContext ctx) {
+        // ── 0. 外部 CLI 常驻会话（claude stream-json）：运行中也可插话 ──
+        //   2026-11-28：claude 以 --input-format stream-json 常驻，turn 结束后进程还在。
+        //   命中活会话 ⇒ 直接往同一 stdin 追加 user 帧（真 mid-turn），⛔ 不落 mailbox
+        //   （外部 CLI 不读邮箱，排队等于假成功）。
+        //   未命中 ⇒ null，交回下面的 task/roster 判定（其余运行时零变化）。
+        if (agentId != null) {
+            com.nexusai.application.agent.tool.impl.SubagentExecutor.SubagentResult live =
+                com.nexusai.application.agent.subagent.external.ExternalAgentRunner
+                    .sendToLiveSession(agentId, content);
+            if (live != null) {
+                if ("failed".equals(live.status())) {
+                    return ToolResult.error(call.id(), "Error: " + live.summaryText());
+                }
+                return ToolResult.success(call.id(), live.summaryText());
+            }
+        }
+
         com.nexusai.application.agent.tasks.BackgroundTask task = backgroundTaskRunner == null
             ? null : backgroundTaskRunner.getTask(agentId).orElse(null);
         boolean running = task != null
@@ -1029,6 +1129,14 @@ public class SendMessageTool implements Tool {
         //    ⛔ 不走 subagent transcript resume：teammate 的 agentId 是 name@team，不是 UUID。──
         if (teammate) {
             return resumeTeammate(call, to, agentId, content, ctx);
+        }
+        // ── 4c. 外部 CLI 子代理：meta 有 conversationId 且 runtime 支持 resume ⇒ 续接
+        //   （对齐 CC 对 completed 子代理 auto-resume 的行为）。返回 null 交回原流程。
+        if (!running) {
+            AgentToolResult external = resumeExternalAgent(call, to, agentId, content, summary, ctx);
+            if (external != null) {
+                return external;
+            }
         }
         if (task != null) {
             // 记录在、但不是 running（pending / 终态）：CC agent-live 分支走 resume，

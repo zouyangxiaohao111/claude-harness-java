@@ -33,29 +33,35 @@ public final class ExternalRuntimeEnvStore {
      * @param reasoning 推理强度 id；null/空 = CLI 默认
      */
     public record Overlay(String configDir, String baseUrl, Map<String, String> secrets,
-                          String bin, String model, String reasoning) {
+                          String bin, String model, String reasoning, String proxy) {
 
         public Overlay {
             secrets = secrets == null ? Map.of() : Map.copyOf(secrets);
+        }
+
+        /** 兼容旧构造：无 proxy（6 参）。 */
+        public Overlay(String configDir, String baseUrl, Map<String, String> secrets,
+                       String bin, String model, String reasoning) {
+            this(configDir, baseUrl, secrets, bin, model, reasoning, null);
         }
 
         /** 兼容旧构造：只有三项。 */
         public Overlay(String configDir, String baseUrl, String apiKey) {
             this(configDir, baseUrl,
                     apiKey == null || apiKey.isBlank() ? Map.of() : Map.of("__default__", apiKey),
-                    null, null, null);
+                    null, null, null, null);
         }
 
-        /** 全部为空 ⇒ 等价于没配。 */
+        /** 全部为空 ⇒ 等价于没配（proxy 空串是「显式直连」，也算已配置）。 */
         public boolean isEmpty() {
             return blank(configDir) && blank(baseUrl) && secrets.isEmpty()
-                    && blank(bin) && blank(model) && blank(reasoning);
+                    && blank(bin) && blank(model) && blank(reasoning) && proxy == null;
         }
 
         /** 除 secrets 外是否有值（用于「已配置」判断；secrets 单独有标志位）。 */
         public boolean hasNonSecret() {
             return !blank(configDir) || !blank(baseUrl) || !blank(bin)
-                    || !blank(model) || !blank(reasoning);
+                    || !blank(model) || !blank(reasoning) || proxy != null;
         }
 
         static boolean blank(String s) {
@@ -67,7 +73,7 @@ public final class ExternalRuntimeEnvStore {
         public String toString() {
             return "Overlay[configDir=" + configDir + ", baseUrl=" + baseUrl
                     + ", bin=" + bin + ", model=" + model + ", reasoning=" + reasoning
-                    + ", secrets=" + secrets.keySet() + "]";
+                    + ", proxy=" + proxy + ", secrets=" + secrets.keySet() + "]";
         }
     }
 
@@ -97,6 +103,18 @@ public final class ExternalRuntimeEnvStore {
     public static String modelFor(String runtime) {
         Overlay o = get(runtime);
         return o == null || Overlay.blank(o.model()) ? null : o.model().trim();
+    }
+
+    /**
+     * 该 runtime 的专属出站代理。
+     *
+     * <p>三态与 {@code settings.http_proxy} 一致：{@code null} = 未配置（回落全局），
+     * 空串 = 显式直连（压过全局），非空 = 用该代理。
+     * ⛔ 不在这里 trim 掉空串 —— 「显式直连」与「未配置」必须可区分。
+     */
+    public static String proxyFor(String runtime) {
+        Overlay o = get(runtime);
+        return o == null ? null : o.proxy();
     }
 
     /** 用户选定的推理强度（未配置 ⇒ null）。 */

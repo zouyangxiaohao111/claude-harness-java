@@ -142,6 +142,20 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
    */
   const resolvedAgentId = msgs?.[0]?.agentId ?? null
 
+  /**
+   * 运行中的**实时内容**（后端 {@code subagent_stream} → {@code subagentStore.liveBySession}）。
+   *
+   * <p>WHY 需要它：外部 CLI 的 transcript 只在**本轮结束时**整批落盘 ⇒ 运行中 REST 还是 404，
+   * 右栏此前是空的。实时缓冲按 {@code agentId} 累积正文/思考/工具，本视图把它渲染在历史之后。
+   *
+   * <p>键的取法：优先 transcript 里的真实键（a+16hex）；transcript 还没落盘时用调用方传的键
+   * （async 统一路径下 taskId === agentId，与后端的推送键一致）。
+   */
+  const liveContent = useSubagentStore((s) => {
+    const byAgent = s.liveBySession[sessionId ?? ''] ?? {}
+    return byAgent[agentId] ?? (resolvedAgentId ? byAgent[resolvedAgentId] ?? null : null)
+  })
+
   const appendLive = useCallback((incoming: AgentTranscriptMessage[]) => {
     if (incoming.length === 0) return
     setLive((prev) => {
@@ -194,6 +208,48 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
   }, [msgs, live])
 
   /**
+   * 实时内容 → 一条伪消息（追加在历史之后）。
+   *
+   * <p>只在**运行中**渲染：一旦结束就隐藏，以 transcript 为准（外部 CLI 结束时整批落盘，
+   * 同一段内容若两边都渲染会重复）。无内容（还没出字/还没调工具）→ null，不多画一个空气泡。
+   */
+  const liveMessage = useMemo<ChatMessageDto | null>(() => {
+    if (!running || !liveContent) return null
+    if (!liveContent.text && !liveContent.reasoning && liveContent.tools.length === 0) return null
+    return {
+      id: `live-${agentId}`,
+      sessionId: agentId,
+      role: 'assistant',
+      author: null,
+      isMeta: false,
+      subtype: null,
+      summary: null,
+      content: liveContent.text || null,
+      reasoning: liveContent.reasoning || null,
+      toolCalls: liveContent.tools.map((t, i) => ({
+        id: `live-tool-${i}`,
+        name: t.name,
+        arguments: t.args || null,
+        result: null,
+        isError: false,
+      })) as ChatMessageDto['toolCalls'],
+      finishReason: null,
+      inputTokens: null,
+      outputTokens: null,
+      reasoningDurationMs: null,
+      time: null,
+      createdAt: undefined,
+      toolCallId: null,
+      assistantMessageId: null,
+      isApiErrorMessage: false,
+      apiError: null,
+      error: null,
+      errorDetails: null,
+      matchedRule: null,
+    } as ChatMessageDto
+  }, [running, liveContent, agentId])
+
+  /**
    * transcript → 主对话消息（工具结果按 toolCallId 归到对应 tool_use，供 ToolCard 的 OUT 区）。
    * 缺失字段一律 null/undefined，让 `Message` 走「无数据不显示」分支，不编造。
    */
@@ -213,8 +269,10 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
       if (m.role === 'system') return
       out.push(toChatMessage(m, i, agentId, toolResults))
     })
+    // 运行中的实时内容排在历史之后（同一条 MessageList 渲染：思考块/工具卡/折叠规则一致）
+    if (liveMessage) out.push(liveMessage)
     return out
-  }, [merged, agentId])
+  }, [merged, agentId, liveMessage])
 
   const send = async () => {
     const prompt = draft.trim()
@@ -261,10 +319,9 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
       <div className="atv-body">
         {error ? (
           <div className="atv-empty">{error}</div>
-        ) : msgs === null ? (
-          <div className="atv-empty">加载中…</div>
         ) : chatMessages.length === 0 ? (
-          <div className="atv-empty">暂无执行记录</div>
+          // transcript 未落盘（运行中 404）时，实时内容照样要能显示 —— 只要它有内容就走下面的 MessageList
+          msgs === null ? <div className="atv-empty">加载中…</div> : <div className="atv-empty">暂无执行记录</div>
         ) : (
           // 与中间对话区**同一个**组件：轮次分组 / 一轮一个 nexus 头 / 工具组 / 中间过程折叠 /
           // 进行中状态行全部继承。sessionId 传 agentId —— 让 store 里主会话的流式块与裁剪标记

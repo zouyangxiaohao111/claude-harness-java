@@ -103,6 +103,11 @@ export interface CliRuntimeConfig {
   bin: string | null
   model: string | null
   reasoning: string | null
+  /**
+   * 该 runtime 单独的出站 HTTP 代理（VPN）。
+   * null = 未配置（回落全局 settings.http_proxy）；'' = 显式直连；非空 = 用该代理。
+   */
+  proxy: string | null
   /** 任一配置项有值 */
   configured: boolean
   updatedAt: string | null
@@ -120,6 +125,16 @@ export interface CliRuntimeConfig {
   /** 本机探测 */
   available: boolean
   resolvedPath: string | null
+  /**
+   * ACP 卡片专用：自动探测到的 ACP 适配器（dsh / agy）。
+   * 前端下拉直接选；全部不可用或都不合适时才让用户手填路径。
+   */
+  adapterCandidates?: Array<{
+    id: string
+    name: string
+    path: string | null
+    available: boolean
+  }>
 }
 
 /** 一个模型及其自己支持的推理档位 */
@@ -180,6 +195,8 @@ export interface SaveCliRuntimeConfigRequest {
   bin?: string | null
   model?: string | null
   reasoning?: string | null
+  /** 出站代理：缺省 = 不改；'' = 显式直连；非空 = 该代理 */
+  proxy?: string | null
   /** 变量名 → 明文 key。null = 不改；空对象 = 清空全部 */
   secrets?: Record<string, string> | null
 }

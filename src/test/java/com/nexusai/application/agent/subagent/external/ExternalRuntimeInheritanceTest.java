@@ -37,8 +37,11 @@ class ExternalRuntimeInheritanceTest {
 
         var spec = ExternalRuntimeSpec.of(def, null, null);
 
+        // 2026-11-28 起 claude 走 stdin 常驻：argv 里不再有 {prompt}，prompt 逐轮写 stdin 帧
         assertThat(spec.argv())
-                .containsExactly("-p", "{prompt}", "--output-format", "stream-json", "--verbose");
+                .containsExactly("-p", "--input-format", "stream-json",
+                        "--output-format", "stream-json", "--verbose");
+        assertThat(spec.argv()).noneMatch(a -> a.contains("{prompt}"));
         assertThat(spec.streamFormat()).isEqualTo("claude-stream-json");
     }
 
@@ -51,7 +54,8 @@ class ExternalRuntimeInheritanceTest {
 
         var spec = ExternalRuntimeSpec.of(def, null, null);
         assertThat(spec.argv())
-                .containsExactly("-p", "{prompt}", "--output-format", "stream-json", "--verbose");
+                .containsExactly("-p", "--input-format", "stream-json",
+                        "--output-format", "stream-json", "--verbose");
         assertThat(spec.streamFormat()).isEqualTo("claude-stream-json");
     }
 
@@ -73,7 +77,7 @@ class ExternalRuntimeInheritanceTest {
         var spec = ExternalRuntimeSpec.of(def, null, null);
 
         assertThat(spec.argv()).startsWith("--profile", "demo");
-        assertThat(spec.argv()).contains("-p", "{prompt}");
+        assertThat(spec.argv()).contains("-p", "--input-format", "stream-json");
     }
 
     @Test

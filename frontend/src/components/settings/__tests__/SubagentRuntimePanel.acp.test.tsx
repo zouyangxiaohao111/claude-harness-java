@@ -37,6 +37,7 @@ const ACP_CONFIG: CliRuntimeConfig = {
   bin: null,
   model: null,
   reasoning: null,
+  proxy: null,
   configured: false,
   updatedAt: null,
   supportsReasoning: false,

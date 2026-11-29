@@ -139,7 +139,7 @@ public class CliRuntimeConfigService {
         for (View v : list()) {
             if (v.runtime().equals(rt)) return v;
         }
-        return new View(rt, null, null, Map.of(), false, null, null, null, null);
+        return new View(rt, null, null, Map.of(), false, null, null, null, null, null);
     }
 
     private View toView(CliRuntimeConfigRecord row) {
@@ -165,7 +165,7 @@ public class CliRuntimeConfigService {
         }
         return new View(row.getRuntime(), row.getConfigDir(), row.getBaseUrl(), masked,
                 !masked.isEmpty(), row.getBin(), row.getModel(), row.getReasoning(),
-                row.getUpdatedAt());
+                row.getProxy(), row.getUpdatedAt());
     }
 
     /**
@@ -223,6 +223,8 @@ public class CliRuntimeConfigService {
         if (req.bin() != null) row.setBin(emptyToNull(req.bin()));
         if (req.model() != null) row.setModel(emptyToNull(req.model()));
         if (req.reasoning() != null) row.setReasoning(emptyToNull(req.reasoning()));
+        // 三态：null = 不改；空串 = 显式直连（存空串，压过全局代理）；非空 = 该代理
+        if (req.proxy() != null) row.setProxy(req.proxy().isBlank() ? "" : req.proxy().trim());
 
         // 该运行时认得的 secret 变量名（ACP 无预设 ⇒ 用统一常量，避免与执行侧漂移）
         java.util.List<String> allowedSecretEnvs = preset != null ? preset.apiKeyEnvs()
@@ -339,11 +341,18 @@ public class CliRuntimeConfigService {
      */
     public record View(String runtime, String configDir, String baseUrl,
                        Map<String, String> secrets, boolean apiKeySet,
-                       String bin, String model, String reasoning, String updatedAt) {
+                       String bin, String model, String reasoning, String proxy,
+                       String updatedAt) {
     }
 
     /** 保存请求 · 各项 null = 不改，空串 = 清空；{@code secrets} null = 不改。 */
     public record SaveRequest(String configDir, String baseUrl, String bin, String model,
-                              String reasoning, Map<String, String> secrets) {
+                              String reasoning, String proxy,
+                              Map<String, String> secrets) {
+        /** 旧 6 参构造（无 proxy）· 兼容既有调用点。 */
+        public SaveRequest(String configDir, String baseUrl, String bin, String model,
+                           String reasoning, Map<String, String> secrets) {
+            this(configDir, baseUrl, bin, model, reasoning, null, secrets);
+        }
     }
 }

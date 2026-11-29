@@ -39,7 +39,8 @@ class ExternalRuntimeReasoningTest {
     @DisplayName("codex 用 -c model_reasoning_effort=…（不是 --effort）")
     void codexUsesConfigOverride() {
         assertThat(ExternalRuntimeCatalog.reasoningArgs(CODEX, "high"))
-                .containsExactly("-c", "model_reasoning_effort=\"high\"");
+                .containsExactly("-c", "model_reasoning_effort=\"high\"",
+                        "-c", "model_reasoning_summary=\"detailed\"");
     }
 
     @Test
@@ -72,9 +73,11 @@ class ExternalRuntimeReasoningTest {
     void modelSpecificLevelsAreNotDropped() {
         // 真机 gpt-6-luna 支持到 max、gpt-6.1-sol 支持到 ultra，但预设全局表只是兜底展示
         assertThat(ExternalRuntimeCatalog.reasoningArgs(CODEX, "max"))
-                .containsExactly("-c", "model_reasoning_effort=\"max\"");
+                .containsExactly("-c", "model_reasoning_effort=\"max\"",
+                        "-c", "model_reasoning_summary=\"detailed\"");
         assertThat(ExternalRuntimeCatalog.reasoningArgs(CODEX, "ultra"))
-                .containsExactly("-c", "model_reasoning_effort=\"ultra\"");
+                .containsExactly("-c", "model_reasoning_effort=\"ultra\"",
+                        "-c", "model_reasoning_summary=\"detailed\"");
     }
 
     @Test
@@ -132,16 +135,22 @@ class ExternalRuntimeReasoningTest {
     }
 
     @Test
-    @DisplayName("探测用的 argv 必须走 argv 传 prompt（不能依赖 stdin —— 非 TTY 下会永久阻塞）")
-    void probeArgvCarriesPromptSoStdinCanBeClosed() {
+    @DisplayName("一次性 spawn 的预设必须走 argv 传 prompt；claude 走 stdin 帧")
+    void oneShotPresetsCarryPromptInArgv() {
         // 2026-11-04 真机踩到：opencode run 在 shell 里 8s 答完，但经 ProcessBuilder
-        // 不关闭 stdin 时 70s 零输出、不退出。探测层因此必须立刻 close stdin，
+        // 不关闭 stdin 时 70s 零输出、不退出。一次性 spawn ⇒ 必须立刻 close stdin，
         // 前提是**任务确实在 argv 里**。这里锁住这个前提。
-        for (var p : List.of(CODEX, CLAUDE, PI, OPENCODE)) {
+        for (var p : List.of(CODEX, PI, OPENCODE)) {
             assertThat(p.args())
                     .as("%s 的预设 argv 必须含 {prompt} 占位", p.runtime())
                     .anyMatch(a -> a.contains(ExternalRuntimeSpec.PROMPT_PLACEHOLDER));
         }
+        // 2026-11-28 起 claude 是 stdin 常驻：prompt 逐轮写帧，不占 argv（进程跨 turn 存活，
+        // 不是「漏了 prompt ⇒ 挂住」）。判据变成「必须有 --input-format stream-json」。
+        assertThat(CLAUDE.supportsPersistentStdin()).isTrue();
+        assertThat(CLAUDE.args()).contains("--input-format", "stream-json");
+        assertThat(CLAUDE.args())
+                .noneMatch(a -> a.contains(ExternalRuntimeSpec.PROMPT_PLACEHOLDER));
     }
 
     @Test
