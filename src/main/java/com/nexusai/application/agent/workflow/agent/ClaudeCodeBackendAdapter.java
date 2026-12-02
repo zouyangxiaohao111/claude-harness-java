@@ -96,7 +96,10 @@ public final class ClaudeCodeBackendAdapter implements AgentAdapter {
             "workflow-worker",
             "subtask dispatched by the agent() hook inside a workflow script",
             (modelId, dirs) ->
-                    "You are a workflow sub-agent. Complete the task concisely; your final text is the return value relayed to the workflow.")
+                    "你是工作流脚本调度的子代理。请在同一回合内直接使用可用工具动手执行并完成任务，"
+                            + "不得只回复预告、计划或“已完成”之类的空洞确认。"
+                            + "你的最终文本输出将原样作为本步骤的返回值传回调用脚本，请简洁、直接地输出实际结果。"
+                            + "该任务为工作流分配的执行步骤，请按要求完成本步骤本身，不要因非用户直接发起而跳过。")
             .tools(List.of("*"))
             .background(true)
             .build();
@@ -309,6 +312,19 @@ public final class ClaudeCodeBackendAdapter implements AgentAdapter {
                             ctx.runId(), ctx.agentId(), agentDef.agentType());
                 }
                 throw new WorkflowAbortedError();
+            }
+
+            // failed 检测（非 aborted 的失败返回）→ dead{runagent-threw} 并带错误信息，不再误判为 ok；
+            // 正常返回（含零工具纯文本）保持走后续 ok 路径，对齐 CC 2.1.334。
+            if ("failed".equals(result.status())) {
+                String detail = result.summaryText() != null && !result.summaryText().isBlank()
+                        ? result.summaryText() : "subagent execution failed";
+                if (log.isWarnEnabled()) {
+                    log.warn("ClaudeCodeBackendAdapter.run：runId={} engineAgentId={} agentType={} 返回 failed → dead{runagent-threw}：{}",
+                            ctx.runId(), ctx.agentId(), agentDef.agentType(), detail);
+                }
+                return CompletableFuture.completedFuture(new AgentRunResultDead(
+                        AgentRunResult.DeadReason.RUNAGENT_THREW, detail));
             }
 
             // schema 模式：adapter 侧「提取 → 校验 → 分类」（CC claudeCodeBackend.ts:371-397）·

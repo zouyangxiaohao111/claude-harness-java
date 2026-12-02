@@ -76,6 +76,7 @@ class WorkflowRunPersistenceTest {
                 .startedAt(1000L)
                 .description("run desc")
                 .updatedAt(2000L)
+                .ownerSessionId("sess-owner-1")
                 .build();
 
         persistence.writeRunState(tmpDir.toString(), terminal);
@@ -87,7 +88,24 @@ class WorkflowRunPersistenceTest {
         assertThat(loaded.status()).isEqualTo(RunProgress.Status.FAILED);
         assertThat(loaded.error()).isEqualTo("agent boom");
         assertThat(loaded.updatedAt()).isEqualTo(2000L);
+        assertThat(loaded.ownerSessionId()).isEqualTo("sess-owner-1");
         assertThat(loaded.phases()).containsExactly(new RunProgress.Phase("p1", RunProgress.PhaseState.DONE));
+    }
+
+    @Test
+    @DisplayName("readRunState 兼容旧 state.json（缺失 ownerSessionId → 反序列化为 null）")
+    void readRunState_legacyFileWithoutOwnerSessionId_deserializesNullOwner() throws Exception {
+        Path dir = Files.createDirectories(tmpDir.resolve("r-legacy"));
+        Files.writeString(dir.resolve("state.json"),
+                "{\"schemaVersion\":1,\"run\":{\"runId\":\"r-legacy\",\"workflowName\":\"wf\","
+                        + "\"status\":\"COMPLETED\",\"phases\":[],\"declaredPhases\":[],"
+                        + "\"agents\":[],\"agentCount\":0,\"startedAt\":100,\"updatedAt\":200}}",
+                StandardCharsets.UTF_8);
+
+        RunProgress loaded = newPersistence().readRunState(tmpDir.toString(), "r-legacy");
+        assertThat(loaded).isNotNull();
+        assertThat(loaded.runId()).isEqualTo("r-legacy");
+        assertThat(loaded.ownerSessionId()).isNull();
     }
 
     @Test
@@ -205,6 +223,31 @@ class WorkflowRunPersistenceTest {
             assertThat(loaded).isNotNull();
             assertThat(loaded.status()).isEqualTo(RunProgress.Status.COMPLETED);
             assertThat(loaded.returnValue()).isEqualTo("return-value");
+        } finally {
+            unsubscribe.run();
+        }
+    }
+
+    @Test
+    @DisplayName("attachRunStatePersistence 按 runId 路由到发起项目 runsDir 并补齐 ownerSessionId")
+    void attachRunStatePersistence_routesRunsDirAndStampsOwnerSessionId() {
+        ProgressBus bus = new ProgressBus();
+        ProgressStore store = new ProgressStore(bus);
+        Path sessionDir = tmpDir.resolve("proj-a-runs");
+        WorkflowRunPersistence persistence = new WorkflowRunPersistence(
+                runId -> "r-owned".equals(runId) ? sessionDir.toString() : tmpDir.toString(),
+                runId -> "r-owned".equals(runId) ? "sess-A" : null);
+        Runnable unsubscribe = persistence.attachRunStatePersistence(bus, store);
+
+        try {
+            bus.emit(new ProgressEvent.RunStarted("r-owned", "spec", null));
+            bus.emit(new ProgressEvent.RunDone("r-owned", ProgressEvent.RunStatus.COMPLETED, "ok", null));
+
+            assertThat(Files.isRegularFile(sessionDir.resolve("r-owned/state.json"))).isTrue();
+            assertThat(Files.exists(tmpDir.resolve("r-owned/state.json"))).isFalse();
+            RunProgress loaded = persistence.readRunState(sessionDir.toString(), "r-owned");
+            assertThat(loaded).isNotNull();
+            assertThat(loaded.ownerSessionId()).isEqualTo("sess-A");
         } finally {
             unsubscribe.run();
         }

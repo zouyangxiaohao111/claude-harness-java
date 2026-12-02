@@ -22,7 +22,6 @@ class LlmProviderFactoryGoogleTest {
     void setUp() throws Exception {
         factory = new LlmProviderFactory();
         google = mock(LlmProvider.class);
-        inject("mockLlmProvider", mock(LlmProvider.class));
         inject("openAiSdkProvider", mock(LlmProvider.class));
         inject("googleGeminiProvider", google);
     }
@@ -54,25 +53,17 @@ class LlmProviderFactoryGoogleTest {
     }
 
     @Test
-    @DisplayName("非 Google 路径保持既有语义：空配置 → mock")
-    void nonGoogleStillFallsBackToMock() {
-        assertThat(factory.getProvider(ProviderConfig.empty(), "openai_compatible"))
-            .isSameAs(getField("mockLlmProvider"));
+    @DisplayName("非 Google 路径：空配置 → 显式失败（[2026-12-02] 移除 Mock 兜底）")
+    void nonGoogleUnusableConfigFailsLoud() {
+        assertThatThrownBy(() -> factory.getProvider(ProviderConfig.empty(), "openai_compatible"))
+            .as("非 Google 路径空配置也必须显式失败，绝不静默回落 Mock")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("未配置可用模型凭据");
     }
 
     private void inject(String name, Object value) throws Exception {
         Field f = LlmProviderFactory.class.getDeclaredField(name);
         f.setAccessible(true);
         f.set(factory, value);
-    }
-
-    private Object getField(String name) {
-        try {
-            Field f = LlmProviderFactory.class.getDeclaredField(name);
-            f.setAccessible(true);
-            return f.get(factory);
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
     }
 }

@@ -427,9 +427,16 @@ class R32B7b2_ProductionWiringTest {
     @Configuration
     @Import({TestableLlmAgentLoop.class, com.nexusai.infra.llm.LlmProviderFactory.class})
     static class TestConfig {
+        // [2026-12-02 用户裁定] 移除 mockLlmProvider bean：LlmProviderFactory 已不持有 mock 兜底字段，
+        //   凭据缺失显式抛异常。TestConfig 仅提供真实 provider 类型的 mock 替身，供按类型/按名装配。
         @Bean
-        com.nexusai.infra.llm.LlmProvider mockLlmProvider() {
+        com.nexusai.infra.llm.LlmProvider googleGeminiProvider() {
             return mock(com.nexusai.infra.llm.LlmProvider.class);
+        }
+
+        @Bean
+        com.nexusai.infra.llm.ResponsesSdkProvider responsesSdkProvider() {
+            return mock(com.nexusai.infra.llm.ResponsesSdkProvider.class);
         }
 
         @Bean

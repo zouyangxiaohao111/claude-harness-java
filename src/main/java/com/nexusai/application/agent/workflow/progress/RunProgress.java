@@ -26,6 +26,7 @@ import java.util.List;
  * @param description    工作流描述（run_started.meta.description）· CC original: description?
  *                       (store.ts:36)，可选
  * @param updatedAt      最近一次事件时间戳 · CC original: updatedAt (store.ts:37)
+ * @param ownerSessionId 发起该 run 的会话 ID（跨会话隔离归属键；旧 state.json 缺失时为 null）
  */
 public record RunProgress(
         String runId,
@@ -40,7 +41,8 @@ public record RunProgress(
         @Nullable String error,
         long startedAt,
         @Nullable String description,
-        long updatedAt
+        long updatedAt,
+        @Nullable String ownerSessionId
 ) {
 
     /** 运行态 · CC original: 'running' | 'completed' | 'failed' | 'killed' (store.ts:24)。 */
@@ -92,7 +94,8 @@ public record RunProgress(
                 .error(error)
                 .startedAt(startedAt)
                 .description(description)
-                .updatedAt(updatedAt);
+                .updatedAt(updatedAt)
+                .ownerSessionId(ownerSessionId);
     }
 
     /** 可变构建器（ProgressStore 归约事件时 on-copy 更新，保持记录不可变 + 线程安全）。 */
@@ -110,6 +113,7 @@ public record RunProgress(
         private long startedAt;
         private String description;
         private long updatedAt;
+        private String ownerSessionId;
 
         public Builder runId(String runId) {
             this.runId = runId;
@@ -176,10 +180,16 @@ public record RunProgress(
             return this;
         }
 
+        public Builder ownerSessionId(@Nullable String ownerSessionId) {
+            this.ownerSessionId = ownerSessionId;
+            return this;
+        }
+
         public RunProgress build() {
             return new RunProgress(
                     runId, workflowName, status, phases, declaredPhases, currentPhase,
-                    agents, agentCount, returnValue, error, startedAt, description, updatedAt);
+                    agents, agentCount, returnValue, error, startedAt, description, updatedAt,
+                    ownerSessionId);
         }
     }
 }

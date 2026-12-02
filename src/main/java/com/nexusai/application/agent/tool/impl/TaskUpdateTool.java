@@ -721,9 +721,16 @@ public class TaskUpdateTool extends AbstractTaskTool {
                 log.debug("TaskUpdate owner 变更 → 写 teammate inbox: recipient={} from={} team={} path={}",
                     newOwner, senderName, listId, TeammateMailbox.getInboxPath(newOwner, listId));
             }
-            TeammateMailbox.writeToMailbox(newOwner,
+            // [批单 F1] task_assignment 属任务持久化后的 best-effort 通知：写盘失败显式忽略结果（writeToMailbox 已记 error），
+            // 仅记 warn，不回滚任务更新也不阻断工具返回。
+            boolean written = TeammateMailbox.writeToMailbox(newOwner,
                 TeammateMailbox.TeammateMessage.of(senderName, assignmentText, envelopeTimestamp, senderColor),
                 listId);
+            if (!written) {
+                log.warn("TaskUpdate owner 变更写 teammate inbox 失败（best-effort 忽略，不阻断任务更新）: "
+                        + "recipient={} taskId={} team={}",
+                    newOwner, taskId, listId);
+            }
         }
 
         // Step 8: addBlocks 处理（对齐 CC TaskUpdateTool.ts:301-312）

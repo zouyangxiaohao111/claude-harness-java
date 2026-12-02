@@ -130,6 +130,39 @@ public class SendMessageTool implements Tool {
         " If it finishes first, it is resumed with the message and notifies again, "
         + "so wait for that notification before resending.";
 
+    /** config.json 解析器（读成员 joinedAt 时序校验用，零新依赖）。 */
+    private static final com.fasterxml.jackson.databind.ObjectMapper CONFIG_JSON =
+        new com.fasterxml.jackson.databind.ObjectMapper();
+
+    /**
+     * pending shutdown_request 登记表（requestId → 归属/时间/一次性消费状态）·
+     * 对齐 CC {@code med/_xn}（2.1.334 exe 354,479,889 / 354,479,428）：
+     * approve 必须校验 addressee==本人、未消费（一次性）且请求时间不早于成员 joinedAt。
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, PendingShutdownRequest>
+        pendingShutdownRequests = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class PendingShutdownRequest {
+        final String requestId;
+        final String addresseeName;
+        final String addresseeAgentId;
+        final String teamName;
+        final String from;
+        final long createdAtMs;
+        final java.util.concurrent.atomic.AtomicBoolean used =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        PendingShutdownRequest(String requestId, String addresseeName, String addresseeAgentId,
+                               String teamName, String from, long createdAtMs) {
+            this.requestId = requestId;
+            this.addresseeName = addresseeName;
+            this.addresseeAgentId = addresseeAgentId;
+            this.teamName = teamName;
+            this.from = from;
+            this.createdAtMs = createdAtMs;
+        }
+    }
+
     private final TeamHelpers teamHelpers;
 
     /**
@@ -1236,12 +1269,12 @@ public class SendMessageTool implements Tool {
             }
         }
 
-        com.nexusai.application.agent.tasks.BackgroundTask task = backgroundTaskRunner == null
-            ? null : backgroundTaskRunner.getTask(agentId).orElse(null);
-        boolean running = task != null
-            && task.status() == com.nexusai.application.agent.tasks.BackgroundTaskStatus.RUNNING;
+        AutonomousAgentLoop teammateLoop = findTeammateLoopByAgentId(agentId);
+        com.nexusai.application.agent.tasks.BackgroundTask task =
+            resolveBackgroundTask(agentId, teammateLoop);
+        boolean running = isTaskRunning(task, teammateLoop);
         com.nexusai.application.agent.subagent.RetiredAgentRegistry.RetiredAgent retired =
-            agentNameRegistry.retiredEntryById(agentId);
+            agentNameRegistry != null ? agentNameRegistry.retiredEntryById(agentId) : null;
         // CC Qt() roster-first：名册非 lead 名字 = teammate（不先读 taskKind）。
         boolean teammate = isTeammateRecipient(to, agentId, ctx);
 
@@ -1271,8 +1304,9 @@ public class SendMessageTool implements Tool {
         // ── 4. agent-live ──
         if (running) {
             if (teammate) {
-                // teammate 消费点是自己的常驻 wait 循环（AutonomousAgentLoop.pendingUserMessages），
-                // ⛔ 不是 AgentNameRegistry 队列（那条只被 SubagentExecutor 子代理循环 drain）。
+                // teammate 消费点是自己的文件 inbox 500ms 轮询（AutonomousAgentLoop.waitForNextPromptOrShutdown），
+                // ⛔ 不是 AgentNameRegistry 队列（那条只被 SubagentExecutor 子代理循环 drain），
+                // 也不再走内存 pendingUserMessages，避免重启丢消息与双投。
                 return queueToTeammateNextToolRound(call, to, agentId, content, summary, ctx);
             }
             // 外部 CLI / ACP 后台续接中：没有 pending 队列消费点（queue 会永久滞留 = 假成功），
@@ -1287,7 +1321,7 @@ public class SendMessageTool implements Tool {
         // ── 4b. teammate 的 stopped/evicted 一律 in-process 重拉（CC resumeInProcessTeammate），
         //    ⛔ 不走 subagent transcript resume：teammate 的 agentId 是 name@team，不是 UUID。──
         if (teammate) {
-            return resumeTeammate(call, to, agentId, content, ctx);
+            return resumeTeammate(call, to, agentId, content, summary, ctx);
         }
         // ── 4c. 外部 CLI 子代理：meta 有 conversationId 且 runtime 支持 resume ⇒ 续接
         //   （对齐 CC 对 completed 子代理 auto-resume 的行为）。返回 null 交回原流程。
@@ -1314,7 +1348,7 @@ public class SendMessageTool implements Tool {
             // ⛔ 不走 subagent transcript resume。停止门 / 配额 / transcript 重放 / 成功双清
             // 都收在 resumeTeammate 单点实现里。
             if (teammate) {
-                return resumeTeammate(call, to, agentId, content, ctx);
+                return resumeTeammate(call, to, agentId, content, summary, ctx);
             }
             String sessionId = ctx != null ? ctx.sessionId() : null;
             String key = transcriptKey(agentId);
@@ -1332,7 +1366,7 @@ public class SendMessageTool implements Tool {
                 AgentTranscript.MetaExtras extras = AgentTranscript.readMetaExtras(dir, sessionId, key);
                 if (extras.teammate()) {
                     // sidecar 说它是 teammate（roster 未命中时的兜底）：同样走 in-process 重拉。
-                    return resumeTeammate(call, to, agentId, content, ctx);
+                    return resumeTeammate(call, to, agentId, content, summary, ctx);
                 }
             }
             // taskKind === undefined → subagent → 与 agent-stopped 同一条路（CC Qt() 分流）。
@@ -1349,18 +1383,14 @@ public class SendMessageTool implements Tool {
     }
 
     /**
-     * teammate 投递 · 对齐 CC「Teammate "&lt;x&gt;" is already running; queued your message for its
-     * next turn.」/「Message queued for delivery to &lt;x&gt; at its next tool round.」
-     * （claude.exe 2.1.328 偏移 176785314 / 176801104）。
+     * teammate 运行中投递 · 对齐 CC {@code ws()}（2.1.334 exe 390,755,203）：
+     * 直接落盘到收件 teammate 的文件 inbox（{@link TeammateMailbox#writeToMailbox}），由
+     * {@link AutonomousAgentLoop#waitForNextPromptOrShutdown()} 的 500ms 轮询消费并包裹
+     * {@code <teammate-message>}。
      *
-     * <p><b>单一来源</b>：teammate 的唯一消费点是 {@link AutonomousAgentLoop#waitForNextPromptOrShutdown()}
-     * 的第 1 优先级队列 {@code pendingUserMessages}（公共入口 {@link AutonomousAgentLoop#injectUserMessage}）。
-     * ⛔ 不同时写 {@link com.nexusai.application.agent.subagent.AgentNameRegistry} 的待办队列
-     * （那条只被子代理 query loop drain，对 teammate 永远没有读者 = 静默滞留）。
-     *
-     * <p>正文按 {@link AutonomousAgentLoop#formatAsTeammateMessage} 包裹：pendingUserMessages 被
-     * 当作「user 消息纯文本」消费（不二次包裹），故发送侧必须自己带上同一份
-     * {@code <teammate-message>} 形态，使 teammate 看到的 prompt 与文件 mailbox 时代一致。
+     * <p>写原始 {@code content}（消费侧 {@link AutonomousAgentLoop#nextPromptForWaitResult} 自行包裹）；
+     * 写盘失败返回可重试错误（语义 {@code nothing was queued}），绝不谎报成功；不写内存
+     * {@code pendingUserMessages}，避免重复投递。
      */
     private AgentToolResult queueToTeammateNextToolRound(ToolUseBlock call, String to, String agentId,
                                                          String content, String summary,
@@ -1372,19 +1402,121 @@ public class SendMessageTool implements Tool {
                 to, "the teammate is running but its in-process execution loop is not reachable."),
                 "resume_failed");
         }
+        String recipientName = null;
+        String teamName = null;
+        if (loop.taskState() != null && loop.taskState().identity() != null) {
+            recipientName = loop.taskState().identity().agentName();
+            teamName = loop.taskState().identity().teamName();
+        }
+        AgentIdFormatter.AgentId parsed = !blank(agentId) ? AgentIdFormatter.parseAgentId(agentId) : null;
+        if (blank(recipientName) && parsed != null) {
+            recipientName = parsed.agentName();
+        }
+        if (blank(recipientName)) {
+            recipientName = to;
+        }
+        if (blank(teamName) && parsed != null) {
+            teamName = parsed.teamName();
+        }
+        if (blank(teamName)) {
+            teamName = resolveTeamName(ctx);
+        }
+
         String sender = resolveSenderName(ctx);
         String color = Teammate.getTeammateColor(identityOf(ctx));
-        loop.injectUserMessage(AutonomousAgentLoop.formatAsTeammateMessage(
-            sender, content, color, summary));
-        log.info("[SendMessageTool] teammate 按名入队（下一 tool 轮消费）: to='{}' agentId={} from={} "
-            + "消息长度={} (CC queue for next tool round)", to, agentId, sender,
-            content == null ? 0 : content.length());
+        boolean written;
+        try {
+            written = TeammateMailbox.writeToMailbox(
+                recipientName,
+                new TeammateMailbox.TeammateMessage(
+                    sender, content, TeammateMailbox.isoNow(), false, color, summary),
+                teamName);
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            log.warn("[SendMessageTool] teammate inbox 写入异常: to='{}' name='{}' agentId={} team={}: {}",
+                to, recipientName, agentId, teamName, e.getMessage());
+            return failure(call, "Teammate \"" + to
+                + "\" is running, but writing to its inbox failed — nothing was queued. Please retry.",
+                null);
+        }
+        if (!written) {
+            log.warn("[SendMessageTool] teammate inbox 写入失败: to='{}' name='{}' agentId={} team={}",
+                to, recipientName, agentId, teamName);
+            return failure(call, "Teammate \"" + to
+                + "\" is running, but writing to its inbox failed — nothing was queued. Please retry.",
+                null);
+        }
+
+        publishTeammateMessage(teamName, sender, recipientName, content, summary, color);
+
+        log.info("[SendMessageTool] teammate 消息落 inbox（下一轮 500ms 轮询消费）: to='{}' name='{}' "
+            + "agentId={} team={} from={} 消息长度={} (CC ws -> writeToMailbox)",
+            to, recipientName, agentId, teamName, sender, content == null ? 0 : content.length());
         ObjectNode out = JsonNodeFactory.instance.objectNode();
         out.put("success", true);
         out.put("agentId", agentId);
         out.put("delivery", "queued");
         out.put("message", "Message queued for delivery to " + to + " at its next tool round.");
         return ToolResult.success(call.id(), out);
+    }
+
+    /**
+     * 按 agentId 在 {@link InProcessTeammateTaskRegistry} 精确查找 teammate loop（不降级裸名）。
+     */
+    private AutonomousAgentLoop findTeammateLoopByAgentId(String agentId) {
+        if (spawnInProcess == null || blank(agentId)) {
+            return null;
+        }
+        InProcessTeammateTaskRegistry registry = spawnInProcess.registry();
+        if (registry == null) {
+            return null;
+        }
+        return registry.findByAgentId(agentId).orElse(null);
+    }
+
+    /**
+     * 按注册表真实键解析 {@link com.nexusai.application.agent.tasks.BackgroundTask}：
+     * teammate 在 {@code TaskFrameworkService} 以 {@code taskId}（{@code t+8位}）注册，
+     * 先经 {@code teammateLoop.taskState().taskId()} 查 {@code findTask(taskId)}，
+     * 未命中再回退 {@code agentId}（覆盖普通子代理 taskId===agentId 及旧单测 stub）。
+     */
+    private com.nexusai.application.agent.tasks.BackgroundTask resolveBackgroundTask(
+            String agentId, AutonomousAgentLoop teammateLoop) {
+        if (backgroundTaskRunner == null) {
+            return null;
+        }
+        String taskId = teammateLoop != null && teammateLoop.taskState() != null
+            ? teammateLoop.taskState().taskId() : null;
+        if (!blank(taskId)) {
+            com.nexusai.application.agent.tasks.BackgroundTask byTaskId =
+                backgroundTaskRunner.findTask(taskId).orElse(null);
+            if (byTaskId == null) {
+                byTaskId = backgroundTaskRunner.getTask(taskId).orElse(null);
+            }
+            if (byTaskId != null) {
+                return byTaskId;
+            }
+        }
+        if (blank(agentId)) {
+            return null;
+        }
+        com.nexusai.application.agent.tasks.BackgroundTask byAgentId =
+            backgroundTaskRunner.findTask(agentId).orElse(null);
+        if (byAgentId == null) {
+            byAgentId = backgroundTaskRunner.getTask(agentId).orElse(null);
+        }
+        return byAgentId;
+    }
+
+    /**
+     * 结合真实 {@link com.nexusai.application.agent.tasks.BackgroundTask} 状态与 teammate loop
+     * 自身的 {@code TaskFrameworkService} 查询判断存活；确认非 RUNNING 才允许进入 resume。
+     */
+    private static boolean isTaskRunning(com.nexusai.application.agent.tasks.BackgroundTask task,
+                                         AutonomousAgentLoop teammateLoop) {
+        if (task != null) {
+            return task.status() == com.nexusai.application.agent.tasks.BackgroundTaskStatus.RUNNING;
+        }
+        return teammateLoop != null && teammateLoop.isRunningInProcessTeammate();
     }
 
     /**
@@ -1401,25 +1533,93 @@ public class SendMessageTool implements Tool {
      * （正文条数 N 的文案也在那一批）；未接线/失败 → resume_failed 分档，⛔ 不谎报成功。
      */
     private AgentToolResult resumeTeammate(ToolUseBlock call, String to, String agentId,
-                                           String content, ToolUseContext ctx) {
+                                           String content, String summary, ToolUseContext ctx) {
         String sessionId = ctx != null ? ctx.sessionId() : null;
         String name = to;
         String teamName = resolveTeamName(ctx);
+        AgentIdFormatter.AgentId parsedId = !blank(agentId)
+            ? AgentIdFormatter.parseAgentId(agentId) : null;
+        if (parsedId != null) {
+            if (!blank(parsedId.agentName())) {
+                name = parsedId.agentName();
+            }
+            if (!blank(parsedId.teamName())) {
+                teamName = parsedId.teamName();
+            }
+        }
         String agentType = null;
         java.nio.file.Path dir = resolveSessionDirQuiet(sessionId);
         if (dir != null && sessionId != null) {
             AgentTranscript.MetaExtras extras =
                 AgentTranscript.readMetaExtras(dir, sessionId, transcriptKey(agentId));
             if (extras != null) {
-                if (!blank(extras.name())) {
+                if (parsedId == null && !blank(extras.name())) {
                     name = extras.name();
                 }
-                if (!blank(extras.teamName())) {
+                if (parsedId == null && !blank(extras.teamName())) {
                     teamName = extras.teamName();
                 }
                 agentType = extras.agentType();
             }
         }
+        String targetAgentId = !blank(agentId) && agentId.contains("@")
+            ? agentId
+            : (!blank(name) && !blank(teamName) ? SpawnInProcess.formatAgentId(name, teamName) : agentId);
+
+        // ── [A1 活体防御] 确认目标 teammate 若仍在运行，只入队唤醒，绝不重拉/造副本 ──
+        AutonomousAgentLoop existingLoop = findTeammateLoopByAgentId(targetAgentId);
+        if (existingLoop == null && !blank(agentId) && !agentId.equalsIgnoreCase(targetAgentId)) {
+            existingLoop = findTeammateLoopByAgentId(agentId);
+        }
+        if (existingLoop != null) {
+            com.nexusai.application.agent.tasks.BackgroundTask existingTask =
+                resolveBackgroundTask(targetAgentId, existingLoop);
+            if (isTaskRunning(existingTask, existingLoop)) {
+                String liveAgentId = existingLoop.taskState() != null
+                        && existingLoop.taskState().identity() != null
+                        && !blank(existingLoop.taskState().identity().agentId())
+                    ? existingLoop.taskState().identity().agentId() : targetAgentId;
+                log.warn("[SendMessageTool] resumeTeammate 检测到活体 teammate，改为按 agentId 入队不重拉: "
+                    + "to='{}' agentId={}", to, liveAgentId);
+                return queueToTeammateNextToolRound(call, to, liveAgentId, content, summary, ctx);
+            }
+        }
+
+        // ── [A1 名字占用防御] 名字已被活跃实例占用：活体→按 agentId 路由到原实例；
+        //    已确认终止的同一 agentId（30s 逐出窗内）→ 先完成终态逐出/退役释放原名；
+        //    其他占用→直接报错，绝不走 SpawnInProcess 自动改名造 -2 副本。──
+        if (agentNameRegistry != null && !blank(name)) {
+            com.nexusai.application.agent.subagent.AgentNameRegistry.AgentNameEntry activeEntry =
+                agentNameRegistry.resolveActiveEntry(sessionId, name);
+            if (activeEntry != null) {
+                AutonomousAgentLoop occupiedLoop = findTeammateLoopByAgentId(activeEntry.agentId());
+                com.nexusai.application.agent.tasks.BackgroundTask occupiedTask =
+                    resolveBackgroundTask(activeEntry.agentId(), occupiedLoop);
+                if (occupiedLoop != null && isTaskRunning(occupiedTask, occupiedLoop)) {
+                    log.warn("[SendMessageTool] resumeTeammate 名字 '{}' 已被活体实例 {} 占用，路由到原实例不新建",
+                        name, activeEntry.agentId());
+                    return queueToTeammateNextToolRound(call, to, activeEntry.agentId(), content, summary, ctx);
+                }
+                if (!blank(targetAgentId) && targetAgentId.equalsIgnoreCase(activeEntry.agentId())) {
+                    if (occupiedLoop != null && occupiedLoop.taskState() != null
+                            && !blank(occupiedLoop.taskState().taskId())
+                            && spawnInProcess != null && spawnInProcess.registry() != null) {
+                        spawnInProcess.registry().evictTerminalTask(occupiedLoop.taskState().taskId());
+                    }
+                    if (agentNameRegistry.resolveActiveEntry(sessionId, name) != null) {
+                        agentNameRegistry.retireAgent(sessionId, name, activeEntry.agentId(), null, null);
+                    }
+                } else {
+                    log.warn("[SendMessageTool] resumeTeammate 名字 '{}' 已被其他实例 {} 占用，拒绝改名造副本",
+                        name, activeEntry.agentId());
+                    return failure(call, com.nexusai.application.agent.subagent.ResumeErrorCode
+                        .notResumedText(to, "teammate name \"" + name + "\" is already occupied by \""
+                            + activeEntry.agentId() + "\"; refusing to spawn a renamed duplicate."),
+                        "resume_failed");
+                }
+            }
+        }
+
         // ── [B3] 用户 Stop 门（k9）· 对齐 CC 偏移 333967189 / 356171000：
         //   (meta.stoppedByUser ‖ 伴生文件 ‖ 内存 stoppedByUser) && !userInitiated && !lineage → 拒。
         //   本入口 = 模型经 SendMessage 自动恢复 ⇒ userInitiated=false。
@@ -1444,6 +1644,13 @@ public class SendMessageTool implements Tool {
                 .notResumedText(to, "the teammate has no team saved, so it cannot be started again."),
                 "resume_failed");
         }
+        if (agentNameRegistry != null && !blank(name)
+                && agentNameRegistry.resolveActiveEntry(sessionId, name) != null) {
+            return failure(call, com.nexusai.application.agent.subagent.ResumeErrorCode
+                .notResumedText(to, "teammate name \"" + name
+                    + "\" is still occupied; refusing to spawn a renamed duplicate."),
+                "resume_failed");
+        }
         // ── [B3 配额] 会话满 → session_full（CC uSa 原文），⛔ 不排队、不发起重拉 ──
         if (resumeQuota != null && !resumeQuota.hasRoom(sessionId)) {
             log.info("[SendMessageTool] teammate 恢复被并发槽拒绝: to='{}' session={} occupied={}/{} "
@@ -1456,9 +1663,30 @@ public class SendMessageTool implements Tool {
         java.util.List<com.nexusai.application.agent.subagent.AgentMessage> resumeMessages =
             com.nexusai.application.agent.subagent.ResumeService.loadTeammateResumeMessages(
                 dir, sessionId, transcriptKey(agentId));
+        // ── [S3] relaunch 前清理该 teammate inbox 中残留的结构化协议帧（对齐 CC pBo）──
+        pruneStaleProtocolFramesBeforeResume(name, teamName);
         com.nexusai.application.agent.subagent.TeammateRelauncher.TeammateRelaunchResult result =
             teammateRelauncher.relaunch(name, teamName, sessionId, agentType, content, resumeMessages);
         if (result != null && result.success()) {
+            // ── [A1 禁止改名造副本] relaunch 必须恢复原 agentId，若发生 -2 等改名立即中止并报错 ──
+            if (!blank(targetAgentId) && !blank(result.agentId())
+                    && !targetAgentId.equalsIgnoreCase(result.agentId())) {
+                log.warn("[SendMessageTool] teammate resume 产出了改名副本 expected={} actual={}，中止并拒绝",
+                    targetAgentId, result.agentId());
+                AutonomousAgentLoop stray = findTeammateLoopByAgentId(result.agentId());
+                if (stray != null && stray.taskState() != null) {
+                    if (spawnInProcess != null && spawnInProcess.registry() != null
+                            && !blank(stray.taskState().taskId())) {
+                        spawnInProcess.registry().kill(stray.taskState().taskId());
+                    } else if (stray.taskState().abortController() != null) {
+                        stray.taskState().abortController().abort();
+                    }
+                }
+                return failure(call, com.nexusai.application.agent.subagent.ResumeErrorCode
+                    .notResumedText(to, "teammate resume refused: name conflict produced renamed copy \""
+                        + result.agentId() + "\" instead of \"" + targetAgentId + "\"."),
+                    "resume_failed");
+            }
             // 恢复成功 → 双清（内存标记 + 磁盘伴生/meta；CC eKt）
             com.nexusai.application.agent.subagent.TeammateResumeGate.clearAfterResume(
                 dir, sessionId, agentId, stopMarkers);
@@ -1481,6 +1709,51 @@ public class SendMessageTool implements Tool {
         }
         return failure(call, com.nexusai.application.agent.subagent.ResumeErrorCode
             .notResumedText(to, errorMessage), "resume_failed");
+    }
+
+    /**
+     * [S3] resume/relaunch 前将 teammate inbox 中未读的 stale 结构化协议帧标为已读（对齐 CC {@code pBo}），
+     * 保留未读普通消息供恢复后的 runner 轮询消费；失败仅 warn，不阻断 resume。
+     */
+    private static void pruneStaleProtocolFramesBeforeResume(String agentName, String teamName) {
+        if (blank(agentName) || blank(teamName)) {
+            return;
+        }
+        try {
+            TeammateMailbox.markMessagesAsReadByPredicate(
+                agentName,
+                msg -> msg != null && isStaleProtocolFrame(msg.text()),
+                teamName);
+        } catch (Exception e) {
+            log.warn("[SendMessageTool] resume 前清理 stale 协议帧失败（不阻断 resume）: "
+                + "agent={} team={} err={}", agentName, teamName, e.toString());
+        }
+    }
+
+    private static boolean isStaleProtocolFrame(String messageText) {
+        if (messageText == null || messageText.isBlank()) {
+            return false;
+        }
+        if (TeammateMailbox.isStructuredProtocolMessage(messageText)
+                || TeammateMailbox.isShutdownRejected(messageText) != null) {
+            return true;
+        }
+        String trimmed = messageText.trim();
+        if (!trimmed.startsWith("{")) {
+            return false;
+        }
+        try {
+            JsonNode parsed = CONFIG_JSON.readTree(trimmed);
+            if (parsed == null || !parsed.isObject() || !parsed.has("type")) {
+                return false;
+            }
+            String type = parsed.path("type").asText();
+            return "shutdown_rejected".equals(type)
+                || "teammate_terminated".equals(type)
+                || type.startsWith("plan_approval_");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**
@@ -1583,12 +1856,12 @@ public class SendMessageTool implements Tool {
         if (agentId == null) {
             return false;
         }
-        if (findTeammateLoop(agentId, null) != null) {
+        if (findTeammateLoopByAgentId(agentId) != null) {
             return true;
         }
-        return backgroundTaskRunner != null && backgroundTaskRunner.getTask(agentId)
-            .map(t -> t.type() == com.nexusai.application.agent.tasks.TaskType.IN_PROCESS_TEAMMATE)
-            .orElse(false);
+        com.nexusai.application.agent.tasks.BackgroundTask task = resolveBackgroundTask(agentId, null);
+        return task != null
+            && task.type() == com.nexusai.application.agent.tasks.TaskType.IN_PROCESS_TEAMMATE;
     }
 
     private AgentToolResult queueForNextToolRound(ToolUseBlock call, String to, String agentId,
@@ -1870,15 +2143,21 @@ public class SendMessageTool implements Tool {
         return null;
     }
 
-    /** agent 是否仍在运行（taskId === agentId）。无法判定 → 视为运行中（保持旧的入队行为）。 */
+    /** agent 是否仍在运行（teammate 走真实 taskId/registry 映射，子代理走 taskId === agentId）。 */
     private boolean isAgentRunning(String agentId) {
-        if (backgroundTaskRunner == null || agentId == null) {
+        if (agentId == null) {
             return true;
         }
-        return backgroundTaskRunner.getTask(agentId)
-            .map(t -> t.status()
-                == com.nexusai.application.agent.tasks.BackgroundTaskStatus.RUNNING)
-            .orElse(false);
+        AutonomousAgentLoop teammateLoop = findTeammateLoopByAgentId(agentId);
+        com.nexusai.application.agent.tasks.BackgroundTask task =
+            resolveBackgroundTask(agentId, teammateLoop);
+        if (task != null) {
+            return task.status() == com.nexusai.application.agent.tasks.BackgroundTaskStatus.RUNNING;
+        }
+        if (teammateLoop != null) {
+            return teammateLoop.isRunningInProcessTeammate();
+        }
+        return backgroundTaskRunner == null;
     }
 
     /**
@@ -2017,10 +2296,16 @@ public class SendMessageTool implements Tool {
         String senderColor = Teammate.getTeammateColor(identityOf(ctx));
 
         try {
-            TeammateMailbox.writeToMailbox(recipientName,
+            boolean written = TeammateMailbox.writeToMailbox(recipientName,
                     new TeammateMailbox.TeammateMessage(senderName, content,
                             TeammateMailbox.isoNow(), false, senderColor, summary),
                     teamName);
+            if (!written) {
+                log.warn("[SendMessageTool] send failed: writeToMailbox returned false to={} team={}",
+                        recipientName, teamName);
+                return ToolResult.error(call.id(),
+                        "Failed to write message to " + recipientName + "'s inbox (retryable).");
+            }
             log.info("[SendMessageTool] sent message from={} to={} team={}", senderName, recipientName, teamName);
         } catch (IllegalStateException | IllegalArgumentException e) {
             log.warn("[SendMessageTool] send failed: {}", e.getMessage());
@@ -2106,25 +2391,46 @@ public class SendMessageTool implements Tool {
     private AgentToolResult handleShutdownRequest(ToolUseBlock call, String targetName, String reason,
                                                   ToolUseContext ctx) {
         String teamName = resolveTeamName(ctx);
+        // [A2-1] CC 2.1.334 exe 390,757,911：shutdown_request 仅 team lead 可发，非 lead 拒绝且不写 mailbox。
+        if (!isTeamLead(ctx, teamName)) {
+            log.warn("[SendMessageTool] shutdown_request 被非 team-lead 拒绝 target={} sender={} team={} "
+                    + "(shutdown_refused)", targetName, resolveSenderName(ctx), teamName);
+            return ToolResult.error(call.id(),
+                    "Only the team lead can ask a teammate to shut down. Nothing was sent to "
+                            + targetName + ". Ask the team lead to do it.");
+        }
         String senderName = Teammate.getAgentName(identityOf(ctx)) != null
                 ? Teammate.getAgentName(identityOf(ctx))
                 : SwarmConstants.TEAM_LEAD_NAME;
-        String requestId = "shutdown-" + System.currentTimeMillis() + "@" + targetName;
+        long createdAtMs = System.currentTimeMillis();
+        String requestId = "shutdown-" + createdAtMs + "@" + targetName;
 
         TeammateMailbox.ShutdownRequestMessage shutdownMsg =
                 TeammateMailbox.createShutdownRequestMessage(requestId, senderName, reason);
+        // [批单 F2] 先写盘成功才注册 pending；写盘失败（返回 false 或抛错）返回可重试错误，不挂进 pending 表。
         try {
-            TeammateMailbox.writeToMailbox(targetName,
+            boolean written = TeammateMailbox.writeToMailbox(targetName,
                     new TeammateMailbox.TeammateMessage(senderName,
                             TeammateMailbox.toCompactJson(shutdownMsg),
                             TeammateMailbox.isoNow(), false,
                             Teammate.getTeammateColor(identityOf(ctx)), null),
                     teamName);
+            if (!written) {
+                log.warn("[SendMessageTool] shutdown_request 写盘失败（未注册 pending，可重试）target={} requestId={}",
+                        targetName, requestId);
+                return ToolResult.error(call.id(),
+                        "Failed to deliver shutdown_request to " + targetName
+                                + " (retryable); request was not registered.");
+            }
+            registerPendingShutdownRequest(requestId, targetName, teamName, senderName, createdAtMs);
             log.info("[SendMessageTool] shutdown_request 写入 mailbox target={} requestId={} from={}",
                     targetName, requestId, senderName);
         } catch (IllegalStateException | IllegalArgumentException e) {
-            log.warn("[SendMessageTool] shutdown_request 写入失败 target={}: {}", targetName, e.getMessage());
-            return ToolResult.error(call.id(), e.getMessage());
+            log.warn("[SendMessageTool] shutdown_request 写入失败（未注册 pending，可重试）target={}: {}",
+                    targetName, e.getMessage());
+            return ToolResult.error(call.id(),
+                    "Failed to deliver shutdown_request to " + targetName
+                            + " (retryable): " + e.getMessage());
         }
 
         ObjectNode out = JsonNodeFactory.instance.objectNode();
@@ -2136,42 +2442,105 @@ public class SendMessageTool implements Tool {
     }
 
     /**
-     * shutdown 批准 · 对齐 CC handleShutdownApproval（SendMessageTool.ts:305-399）。
+     * shutdown 批准 · 对齐 CC handleShutdownApproval（SendMessageTool.ts:305-399 + 2.1.334 med/_xn）。
      *
-     * <p>顺序（CC :330-366）：先写 shutdown_approved 到 team-lead mailbox（:330-346），再经
-     * findTeammateTaskByAgentId 找本 in-process teammate 任务 → task.abortController.abort()
-     *（:356-357，生命周期级——审批即退出整个 teammate）；找不到任务 → :362-364 warning 但仍返回
-     * success（:392-398，不失败）。
+     * <p>双守卫（A2-2）：
+     * <ol>
+     *   <li>仅收件本人（ctx 显式 teammate 身份 == pending.addressee）可批准，非本人/无身份一律拒绝；</li>
+     *   <li>一次性消费（{@code pending.used} 原子置位），防重复 approve；</li>
+     *   <li>若可从 team config / teamContext 取到成员 {@code joinedAt}，校验请求时间不早于 {@code joinedAt}。</li>
+     * </ol>
      *
-     * <p><b>[P0-6 · D1①] 身份来源改显式 ctx</b>：CC 用 {@code getAgentId()/getAgentName()}
-     *（SendMessageTool.ts:338-343,388），**不解析 request_id**。原实现只解析 request_id，而本仓
-     * request_id 由 TeamDeleteTool 生成为 {@code "shutdown-{member}-{ts}"}（**无 `@`**）⇒
-     * {@link AgentIdFormatter#parseRequestId} 必返回 null ⇒ 回落字面量 "teammate" ⇒
-     * {@code findByAgentName("teammate")} 必落空 ⇒ <b>永不 abort</b>（「关机」只是封信）。
-     * request_id 反解<b>降级为 ctx 无身份时的兜底并保留</b>（测试/无身份路径仍可定位）。
-     *
-     * @param requestId shutdown_response 回显的 request_id（ctx 无身份时的兜底线索）
+     * @param requestId shutdown_response 回显的 request_id
      */
     private AgentToolResult handleShutdownApproval(ToolUseBlock call, String requestId, ToolUseContext ctx) {
-        // [P0-6 · D1①] 主用显式身份（ctx.teammateIdentity()）；反解仅作兜底。
-        ShutdownActor actor = resolveShutdownActor(ctx, requestId);
-        String agentName = actor.agentName();
-        String agentId = actor.agentId();
+        TeammateIdentity self = identityOf(ctx);
+        if (self == null || blank(self.agentName())) {
+            log.warn("[SendMessageTool] shutdown approve 拒绝：缺少 teammate 身份 requestId={}", requestId);
+            return ToolResult.error(call.id(),
+                    "Only the addressed teammate can approve a shutdown request (missing teammate identity).");
+        }
+        String agentName = self.agentName();
         String teamName = resolveTeamName(ctx);
-        // 1. 先写确认到 team-lead mailbox（CC :330-346 createShutdownApprovedMessage + writeToMailbox）
-        try {
-            TeammateMailbox.ShutdownApprovedMessage approved =
-                    TeammateMailbox.createShutdownApprovedMessage(requestId, agentName, null, null);
-            TeammateMailbox.writeToMailbox(SwarmConstants.TEAM_LEAD_NAME,
-                    new TeammateMailbox.TeammateMessage(agentName,
-                            TeammateMailbox.toCompactJson(approved),
-                            TeammateMailbox.isoNow(), false,
-                            Teammate.getTeammateColor(identityOf(ctx)), null),
-                    teamName);
+        String agentId = !blank(self.agentId())
+                ? self.agentId()
+                : (!blank(teamName) ? SpawnInProcess.formatAgentId(agentName, teamName) : null);
+
+        // [A2-2] 校验 pending request 归属（addressee == 当前 agent）、时序（>= joinedAt）且一次性消费
+        PendingShutdownRequest pending =
+                resolvePendingShutdownRequest(requestId, agentName, agentId, teamName);
+        if (pending == null) {
+            log.warn("[SendMessageTool] shutdown approve 拒绝：未找到 pending 请求 requestId={} actor={}",
+                    requestId, agentName);
+            return ToolResult.error(call.id(),
+                    "No pending shutdown request found for request_id \"" + requestId + "\".");
+        }
+        if (!matchesShutdownAddressee(pending, agentName, agentId, teamName)) {
+            log.warn("[SendMessageTool] shutdown approve 拒绝：非收件本人 requestId={} addressee={}({}) actor={}({})",
+                    requestId, pending.addresseeName, pending.addresseeAgentId, agentName, agentId);
+            return ToolResult.error(call.id(),
+                    "Shutdown request \"" + requestId + "\" is addressed to \"" + pending.addresseeName
+                            + "\", not \"" + agentName + "\".");
+        }
+        if (pending.used.get()) {
+            log.warn("[SendMessageTool] shutdown approve 拒绝：请求已消费 requestId={} actor={}",
+                    requestId, agentName);
+            return ToolResult.error(call.id(),
+                    "Shutdown request \"" + requestId + "\" has already been used.");
+        }
+        Long memberJoinedAt = resolveMemberJoinedAt(teamName, agentId, agentName, ctx);
+        if (memberJoinedAt != null && memberJoinedAt > 0 && pending.createdAtMs > 0
+                && pending.createdAtMs < memberJoinedAt) {
+            log.warn("[SendMessageTool] shutdown approve 拒绝：请求时间早于成员加入时间 requestId={} "
+                    + "requestCreatedAt={} memberJoinedAt={} actor={}",
+                    requestId, pending.createdAtMs, memberJoinedAt, agentName);
+            return ToolResult.error(call.id(),
+                    "Shutdown request \"" + requestId + "\" predates teammate \"" + agentName
+                            + "\" joining the team and cannot be approved.");
+        }
+        // [批单 D2/F2] 调整一次性消费顺序：先 writeToMailbox 返回 true 才 CAS 置 used=true；
+        // 写失败（返回 false 或抛错）不消费（used 保持 false）并返回可重试错误，不得返回 success；
+        // synchronized(pending) 保证并发下同一条 pending 只能成功消费一次且不重复写信箱。
+        synchronized (pending) {
+            if (pending.used.get()) {
+                log.warn("[SendMessageTool] shutdown approve 拒绝：请求已消费（并发）requestId={} actor={}",
+                        requestId, agentName);
+                return ToolResult.error(call.id(),
+                        "Shutdown request \"" + requestId + "\" has already been used.");
+            }
+            // 1. 先写确认到 team-lead mailbox（CC :330-346 createShutdownApprovedMessage + writeToMailbox）
+            boolean written;
+            try {
+                TeammateMailbox.ShutdownApprovedMessage approved =
+                        TeammateMailbox.createShutdownApprovedMessage(requestId, agentName, null, null);
+                written = TeammateMailbox.writeToMailbox(SwarmConstants.TEAM_LEAD_NAME,
+                        new TeammateMailbox.TeammateMessage(agentName,
+                                TeammateMailbox.toCompactJson(approved),
+                                TeammateMailbox.isoNow(), false,
+                                Teammate.getTeammateColor(identityOf(ctx)), null),
+                        teamName);
+            } catch (RuntimeException e) {
+                log.warn("[SendMessageTool] shutdown_approved 写入失败（未消费，可重试）requestId={}: {}",
+                        requestId, e.getMessage());
+                return ToolResult.error(call.id(),
+                        "Failed to deliver shutdown_approved notification for request_id \"" + requestId
+                                + "\" (retryable): " + e.getMessage());
+            }
+            if (!written) {
+                log.warn("[SendMessageTool] shutdown_approved 写盘失败（未消费，可重试）requestId={} from={}",
+                        requestId, agentName);
+                return ToolResult.error(call.id(),
+                        "Failed to deliver shutdown_approved notification for request_id \"" + requestId
+                                + "\" (retryable).");
+            }
+            if (!pending.used.compareAndSet(false, true)) {
+                log.warn("[SendMessageTool] shutdown approve 拒绝：请求已消费（并发）requestId={} actor={}",
+                        requestId, agentName);
+                return ToolResult.error(call.id(),
+                        "Shutdown request \"" + requestId + "\" has already been used.");
+            }
             log.info("[SendMessageTool] shutdown_approved 写入 team-lead mailbox requestId={} from={}",
                     requestId, agentName);
-        } catch (IllegalStateException | IllegalArgumentException e) {
-            log.warn("[SendMessageTool] shutdown_approved 写入失败 requestId={}: {}", requestId, e.getMessage());
         }
         // 2. 找 in-process teammate 任务并 abort 生命周期控制器（CC :353-365）
         // [P0-6 · D1①] 定位主用 registry.findByAgentId(agentId)（与 CC
@@ -2194,7 +2563,12 @@ public class SendMessageTool implements Tool {
         if (teamName != null && teamHelpers != null) {
             try {
                 String teammateAgentId = SpawnInProcess.formatAgentId(agentName, teamName);
-                boolean removed = teamHelpers.removeMemberByAgentId(teamName, teammateAgentId);
+                // [批单 D1] 以本次 shutdown 请求创建时间（pending.createdAtMs，无效时回退当前时间）作为
+                // onlyIfJoinedBefore 快照：joinedAt >= 快照说明成员在请求发出之后新加入/resume，跳过删除。
+                long onlyIfJoinedBefore = pending.createdAtMs > 0
+                        ? pending.createdAtMs
+                        : System.currentTimeMillis();
+                boolean removed = teamHelpers.removeMemberByAgentId(teamName, teammateAgentId, onlyIfJoinedBefore);
                 if (removed && teamStatusPublisher != null) {
                     teamStatusPublisher.publish(teamName, "member_left");
                 }
@@ -2217,6 +2591,161 @@ public class SendMessageTool implements Tool {
         return ToolResult.success(call.id(), out.toString());
     }
 
+    /** 登记 pending shutdown_request（带超容量 24h 过期淘汰防内存无限增长）。 */
+    private void registerPendingShutdownRequest(String requestId, String targetName, String teamName,
+                                                String senderName, long createdAtMs) {
+        if (pendingShutdownRequests.size() > 2048) {
+            long cutoff = System.currentTimeMillis() - 86_400_000L;
+            pendingShutdownRequests.entrySet().removeIf(e -> e.getValue().createdAtMs < cutoff);
+        }
+        String targetAgentId = !blank(teamName)
+                ? SpawnInProcess.formatAgentId(targetName, teamName) : null;
+        pendingShutdownRequests.put(requestId,
+                new PendingShutdownRequest(requestId, targetName, targetAgentId, teamName,
+                        senderName, createdAtMs));
+    }
+
+    /**
+     * 解析 pending shutdown_request：先查内存登记表；未命中时仅回查当前 agent 自己信箱中
+     * 来自 {@code team-lead} 的同 requestId 请求（兼容 TeamDeleteTool 直接写 mailbox 路径），
+     * 并原子落入内存表保证一次性消费语义。
+     */
+    private PendingShutdownRequest resolvePendingShutdownRequest(String requestId, String actorName,
+                                                                 String actorAgentId, String teamName) {
+        if (blank(requestId)) {
+            return null;
+        }
+        PendingShutdownRequest existing = pendingShutdownRequests.get(requestId);
+        if (existing != null) {
+            return existing;
+        }
+        if (blank(actorName)) {
+            return null;
+        }
+        List<TeammateMailbox.TeammateMessage> inbox = TeammateMailbox.readMailbox(actorName, teamName);
+        for (int i = inbox.size() - 1; i >= 0; i--) {
+            TeammateMailbox.TeammateMessage msg = inbox.get(i);
+            if (msg == null || !SwarmConstants.TEAM_LEAD_NAME.equals(msg.from())) {
+                continue;
+            }
+            TeammateMailbox.ShutdownRequestMessage req = TeammateMailbox.isShutdownRequest(msg.text());
+            if (req != null && requestId.equals(req.requestId())
+                    && SwarmConstants.TEAM_LEAD_NAME.equals(req.from())) {
+                long createdAtMs = parseShutdownRequestTimestampMs(req.timestamp(), msg.timestamp(), requestId);
+                PendingShutdownRequest discovered = new PendingShutdownRequest(
+                        requestId, actorName, actorAgentId, teamName, req.from(), createdAtMs);
+                PendingShutdownRequest prior = pendingShutdownRequests.putIfAbsent(requestId, discovered);
+                return prior != null ? prior : discovered;
+            }
+        }
+        return null;
+    }
+
+    /** 校验 pending shutdown_request 归属：team 与 addressee 必须匹配当前 agent。 */
+    private static boolean matchesShutdownAddressee(PendingShutdownRequest pending, String actorName,
+                                                    String actorAgentId, String teamName) {
+        if (!blank(pending.teamName) && !blank(teamName)
+                && !pending.teamName.equalsIgnoreCase(teamName)) {
+            return false;
+        }
+        if (!blank(pending.addresseeAgentId) && !blank(actorAgentId)) {
+            return pending.addresseeAgentId.equalsIgnoreCase(actorAgentId);
+        }
+        return !blank(pending.addresseeName) && pending.addresseeName.equalsIgnoreCase(actorName);
+    }
+
+    /**
+     * 读取成员 joinedAt（epoch ms）：优先 team config.json {@code members[].joinedAt}
+     * （同 agentId 存在多条时取最大即最近一次加入时间），回退 {@code teamContext.teammates[].spawnedAt}。
+     */
+    private Long resolveMemberJoinedAt(String teamName, String agentId, String agentName,
+                                       ToolUseContext ctx) {
+        Long latest = null;
+        if (!blank(teamName) && teamHelpers != null) {
+            try {
+                String config = teamHelpers.readConfig(teamName);
+                if (config != null) {
+                    JsonNode root = CONFIG_JSON.readTree(config);
+                    JsonNode members = root != null ? root.path("members") : null;
+                    if (members != null && members.isArray()) {
+                        for (JsonNode m : members) {
+                            if (m == null || !m.isObject()) {
+                                continue;
+                            }
+                            String mId = m.path("agentId").asText(null);
+                            String mName = m.path("name").asText(null);
+                            boolean matched = (!blank(agentId) && !blank(mId) && agentId.equalsIgnoreCase(mId))
+                                    || (!blank(agentName) && !blank(mName) && agentName.equalsIgnoreCase(mName));
+                            if (matched && m.has("joinedAt") && m.get("joinedAt").isNumber()) {
+                                long j = m.get("joinedAt").asLong();
+                                if (j > 0 && (latest == null || j > latest)) {
+                                    latest = j;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("[SendMessageTool] 读取成员 joinedAt 失败 team={} agent={}: {}",
+                        teamName, agentName, e.getMessage());
+            }
+        }
+        if (latest != null) {
+            return latest;
+        }
+        Map<String, Object> teamContext = readTeamContext(ctx);
+        if (teamContext != null && teamContext.get("teammates") instanceof Map<?, ?> mates) {
+            for (Map.Entry<?, ?> entry : mates.entrySet()) {
+                if (!(entry.getValue() instanceof Map<?, ?> member)) {
+                    continue;
+                }
+                String key = entry.getKey() instanceof String s ? s : null;
+                String nm = member.get("name") instanceof String s ? s : null;
+                boolean matched = (!blank(agentId) && !blank(key) && agentId.equalsIgnoreCase(key))
+                        || (!blank(agentName) && !blank(nm) && agentName.equalsIgnoreCase(nm));
+                if (matched && member.get("spawnedAt") instanceof Number n && n.longValue() > 0) {
+                    long j = n.longValue();
+                    if (latest == null || j > latest) {
+                        latest = j;
+                    }
+                }
+            }
+        }
+        return latest;
+    }
+
+    /** 解析 mailbox 中 shutdown_request 的时间戳（ISO-8601 优先，失败回退 requestId 内嵌毫秒）。 */
+    private static long parseShutdownRequestTimestampMs(String reqTimestamp, String envelopeTimestamp,
+                                                        String requestId) {
+        for (String ts : new String[]{reqTimestamp, envelopeTimestamp}) {
+            if (!blank(ts)) {
+                try {
+                    return java.time.Instant.parse(ts).toEpochMilli();
+                } catch (Exception ignored) {
+                    // 尝试下一个来源
+                }
+            }
+        }
+        if (!blank(requestId)) {
+            AgentIdFormatter.RequestId parsed = AgentIdFormatter.parseRequestId(requestId);
+            if (parsed != null && parsed.timestampMs() > 0) {
+                return parsed.timestampMs();
+            }
+            int lastDash = requestId.lastIndexOf('-');
+            if (lastDash > 0 && lastDash + 1 < requestId.length()) {
+                try {
+                    long ts = Long.parseLong(requestId.substring(lastDash + 1));
+                    if (ts > 0) {
+                        return ts;
+                    }
+                } catch (NumberFormatException ignored) {
+                    // 忽略无法解析的尾部
+                }
+            }
+        }
+        return -1L;
+    }
+
     /**
      * shutdown 拒绝 · 对齐 CC handleShutdownRejection（SendMessageTool.ts:401-432）。
      *
@@ -2234,16 +2763,28 @@ public class SendMessageTool implements Tool {
         try {
             TeammateMailbox.ShutdownRejectedMessage rejected =
                     TeammateMailbox.createShutdownRejectedMessage(requestId, agentName, reason);
-            TeammateMailbox.writeToMailbox(SwarmConstants.TEAM_LEAD_NAME,
+            // [批单 H2] 写盘失败返回可重试错误，不得伪报 success；本路径不消费 pending、不 abort，重试幂等。
+            boolean written = TeammateMailbox.writeToMailbox(SwarmConstants.TEAM_LEAD_NAME,
                     new TeammateMailbox.TeammateMessage(agentName,
                             TeammateMailbox.toCompactJson(rejected),
                             TeammateMailbox.isoNow(), false,
                             Teammate.getTeammateColor(identityOf(ctx)), null),
                     teamName);
+            if (!written) {
+                log.warn("[SendMessageTool] shutdown_rejected 写盘失败（可重试）requestId={} from={}",
+                        requestId, agentName);
+                return ToolResult.error(call.id(),
+                        "Failed to deliver shutdown_rejected notification for request_id \"" + requestId
+                                + "\" (retryable).");
+            }
             log.info("[SendMessageTool] shutdown_rejected 写入 team-lead mailbox requestId={} from={} reason={}",
                     requestId, agentName, reason);
-        } catch (IllegalStateException | IllegalArgumentException e) {
-            log.warn("[SendMessageTool] shutdown_rejected 写入失败 requestId={}: {}", requestId, e.getMessage());
+        } catch (RuntimeException e) {
+            log.warn("[SendMessageTool] shutdown_rejected 写入失败（可重试）requestId={}: {}",
+                    requestId, e.getMessage());
+            return ToolResult.error(call.id(),
+                    "Failed to deliver shutdown_rejected notification for request_id \"" + requestId
+                            + "\" (retryable): " + e.getMessage());
         }
         ObjectNode out = JsonNodeFactory.instance.objectNode();
         out.put("success", true);
@@ -2275,11 +2816,17 @@ public class SendMessageTool implements Tool {
         String permissionModeCc = modeToInherit != null
                 ? ToolPermissionGate.modeToCcString(modeToInherit) : "default";
         try {
-            TeammateMailbox.writeToMailbox(recipient,
+            boolean written = TeammateMailbox.writeToMailbox(recipient,
                     new TeammateMailbox.TeammateMessage(SwarmConstants.TEAM_LEAD_NAME,
                             planApprovalMessage(requestId, true, null, permissionModeCc),
                             TeammateMailbox.isoNow(), false, null, null),
                     resolveTeamName(ctx));
+            if (!written) {
+                log.warn("[SendMessageTool] plan_approval_response 写盘失败 requestId={} recipient={}",
+                        requestId, recipient);
+                return ToolResult.error(call.id(),
+                        "Failed to deliver plan_approval_response to " + recipient + " (retryable).");
+            }
             log.info("[SendMessageTool] plan_approval_response approved=true 写入 mailbox "
                     + "requestId={} recipient={} permissionMode={}", requestId, recipient, permissionModeCc);
             ObjectNode out = JsonNodeFactory.instance.objectNode();
@@ -2309,11 +2856,17 @@ public class SendMessageTool implements Tool {
                     "Only the team lead can reject plans. Teammates cannot reject their own or other plans.");
         }
         try {
-            TeammateMailbox.writeToMailbox(recipient,
+            boolean written = TeammateMailbox.writeToMailbox(recipient,
                     new TeammateMailbox.TeammateMessage(SwarmConstants.TEAM_LEAD_NAME,
                             planApprovalMessage(requestId, false, feedback, null),
                             TeammateMailbox.isoNow(), false, null, null),
                     resolveTeamName(ctx));
+            if (!written) {
+                log.warn("[SendMessageTool] plan_approval_response(rejected) 写盘失败 requestId={} recipient={}",
+                        requestId, recipient);
+                return ToolResult.error(call.id(),
+                        "Failed to deliver plan_approval_response to " + recipient + " (retryable).");
+            }
             log.info("[SendMessageTool] plan_approval_response approved=false 写入 mailbox "
                     + "requestId={} recipient={} feedback={}", requestId, recipient, feedback);
             ObjectNode out = JsonNodeFactory.instance.objectNode();
@@ -2342,8 +2895,15 @@ public class SendMessageTool implements Tool {
             // CC :178-180 !teamContext?.leadAgentId → false（无 team context 恒非 lead）
             return false;
         }
+        String leadAgentId = teamHelpers != null ? teamHelpers.leadAgentId(teamName) : null;
+        if (leadAgentId == null || leadAgentId.isBlank()) {
+            Map<String, Object> tc = readTeamContext(ctx);
+            if (tc != null && tc.get("leadAgentId") instanceof String s && !s.isBlank()) {
+                leadAgentId = s;
+            }
+        }
         // [S1-T6] 身份改读显式 TUC 载体（原读 ThreadLocal）。
-        return Teammate.isTeamLead(identityOf(ctx), teamHelpers.leadAgentId(teamName));
+        return Teammate.isTeamLead(identityOf(ctx), leadAgentId);
     }
 
     /**

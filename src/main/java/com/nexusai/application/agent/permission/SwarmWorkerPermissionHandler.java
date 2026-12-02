@@ -104,7 +104,11 @@ public final class SwarmWorkerPermissionHandler {
                 SwarmPermissionSync.SwarmPermissionRequest full = SwarmPermissionSync.createPermissionRequest(
                     request.id(), request.toolName(), request.toolUseId(), request.input(),
                     request.description(), List.of());
-                SwarmPermissionSync.sendPermissionRequestViaMailbox(full);
+                if (!SwarmPermissionSync.sendPermissionRequestViaMailbox(full)) {
+                    throw new IllegalStateException(
+                        "Failed to send permission request via mailbox: requestId=" + full.id()
+                            + ", tool=" + full.toolName() + ", team=" + full.teamName());
+                }
             },
             (requestId, toolUseId, onAllow, onReject) ->
                     SwarmPermissionPoller.registerPermissionCallback(requestId, toolUseId, onAllow, onReject),
@@ -207,6 +211,7 @@ public final class SwarmWorkerPermissionHandler {
         // CC createResolveOnce.claim()（PermissionContext.ts:88-92）：false=未 claim，compareAndSet(false,true)
         AtomicBoolean claimed = new AtomicBoolean(false);
 
+        String registeredRequestId = null;
         try {
             // 轻量请求：id 由 generateRequestId 生成，身份派生交生产 MailboxSender（CC :71-77 createPermissionRequest）
             PermissionRequest request = new PermissionRequest(
@@ -230,6 +235,7 @@ public final class SwarmWorkerPermissionHandler {
                     pendingClearer.clear();
                     decisionFuture.complete(PermissionDecision.reject());
                 });
+            registeredRequestId = request.id();
 
             // Now that callback is registered, send request（CC :123）
             mailboxSender.send(request);
@@ -237,6 +243,9 @@ public final class SwarmWorkerPermissionHandler {
             // pending 指示器（CC :126-133）
             pendingSetter.set(new PendingRequest(params.toolName(), params.toolUseId(), params.description()));
         } catch (Exception e) {
+            if (registeredRequestId != null) {
+                SwarmPermissionPoller.unregisterPermissionCallback(registeredRequestId);
+            }
             // CC :150-155 — mailbox 发送失败 fall through 到本地 UI
             log.warn("[SwarmWorker] mailbox send failed, fall through to local: {}", e.getMessage());
             return null;

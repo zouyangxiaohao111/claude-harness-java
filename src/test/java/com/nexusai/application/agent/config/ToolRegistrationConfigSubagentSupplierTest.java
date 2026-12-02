@@ -56,7 +56,7 @@ class ToolRegistrationConfigSubagentSupplierTest {
         // [prompt-align UP-01] 第 17 参 promptAlignSettingsResolver（null → setter 回落 coordinatorMode.isCoordinatorMode()）
         // [A5-2] 第 18/19 参 modelMapper+providerMapper（null-safe；null → 回落 anthropic 语义）
         ToolRegistrationConfig config = new ToolRegistrationConfig();
-        SubagentExecutor executor = config.subagentExecutor(null, null, null, null, null, supplier, null, null, null, null, null, false, null, null, null, null, null, null, null);
+        SubagentExecutor executor = config.subagentExecutor(null, null, null, null, null, null, supplier, null, null, null, null, null, false, null, null, null, null, null, null, null);
 
         // THEN: executor 的 pluginOnlySettingsSupplier 字段必须指向注入的 supplier（非默认 Map::of）
         Field f = SubagentExecutor.class.getDeclaredField("pluginOnlySettingsSupplier");

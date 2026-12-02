@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <ul>
  *   <li>spawn 后 {@code resolveEntry(lead, name)} 命中且 agentId = name@team；</li>
  *   <li>owner 维度 = Lead 会话（别的会话解析不到）；</li>
- *   <li>同名（活子代理 / 活 teammate）⇒ 按 CC 自动改名 name-2…，先注册者保号；</li>
+ *   <li>同名（活子代理 / 活 teammate）⇒ 拒绝 spawn 并返回 already in use 错误，先注册者保号且不生成 -2；</li>
  *   <li>保留名 / agent id 形 / session id 形 ⇒ spawn 失败且无残留任务（CC 双重拒绝）。</li>
  * </ul>
  */
@@ -100,38 +100,53 @@ class TeammateLifecycleRegistrationTest {
     }
 
     @Test
-    @DisplayName("同名活子代理在册 ⇒ spawn 成功并自动改名 alice-2（CC 不拒，@357747471）")
+    @DisplayName("同名活子代理在册 ⇒ 拒绝 spawn 并返回 already in use，且不生成 alice-2")
     void spawn_conflictWithLiveSubagent_usesAutoName() {
         String subagentId = "11111111-1111-1111-1111-111111111111";
         assertThat(names.register("session-1", "alice", subagentId).registered()).isTrue();
 
         SpawnInProcess.InProcessSpawnOutput out = spawn("alice", "team-a");
 
-        // CC 原文：[spawnInProcessTeammate] name "X" already routes to live ...;
-        //   registry entry uses "X" instead ⇒ spawn 不失败，注册表改用自动名。
-        assertThat(out.success()).as("同名活代理在册不得阻断 spawn（CC 自动改名）").isTrue();
-        assertThat(out.agentId()).as("自动名参与 agentId = 真名@team").isEqualTo("alice-2@team-a");
-        assertThat(framework.listAll()).as("spawn 成功 ⇒ 留下 1 个 BackgroundTask").hasSize(1);
-        assertThat(spawner.registry().size()).as("spawn 成功 ⇒ 留下 1 个 loop 条目").isEqualTo(1);
+        // 新契约（D4/F3）：同名活代理在册直接拒绝 spawn，返回 already in use 错误，不得自动改名 alice-2。
+        assertThat(out.success()).as("同名活代理在册必须拒绝 spawn").isFalse();
+        assertThat(out.error()).as("错误信息必须明确包含名字与 already in use")
+            .isNotNull()
+            .contains("alice")
+            .contains("already in use");
+        assertThat(out.taskId()).as("拒绝 spawn 不应返回 taskId").isNull();
+        assertThat(framework.listAll()).as("拒绝 spawn ⇒ 不得残留 BackgroundTask").isEmpty();
+        assertThat(spawner.registry().size()).as("拒绝 spawn ⇒ 不得残留 loop 条目").isZero();
         assertThat(names.resolveActiveEntry("session-1", "alice").agentId())
             .as("⛔ 先注册者保号：原活子代理映射不得被覆盖").isEqualTo(subagentId);
-        assertThat(names.resolveActiveEntry("session-1", "alice-2").agentId())
-            .as("后者以 name-2 注册").isEqualTo("alice-2@team-a");
+        assertThat(names.resolveActiveEntry("session-1", "alice-2"))
+            .as("不得自动生成 alice-2 活跃注册名").isNull();
+        assertThat(names.resolveEntry("session-1", "alice-2"))
+            .as("不得生成任何 alice-2 成员/映射").isNull();
     }
 
     @Test
-    @DisplayName("同名 teammate 仍在运行 ⇒ 第二次 spawn 成功并改名 bob-2（取第一个可用后缀）")
+    @DisplayName("同名 teammate 仍在运行 ⇒ 第二次 spawn 被拒绝并返回 already in use，且不生成 bob-2")
     void spawn_sameNameLiveTeammate_usesAutoName() {
         SpawnInProcess.InProcessSpawnOutput first = spawn("bob", "team-a");
         assertThat(first.success()).isTrue();
 
         SpawnInProcess.InProcessSpawnOutput second = spawn("bob", "team-a");
 
-        assertThat(second.success()).as("CC 撞名不失败，改用自动名").isTrue();
-        assertThat(second.agentId()).as("第一个可用后缀 = -2").isEqualTo("bob-2@team-a");
+        // 新契约（D4/F3）：同名活 teammate 仍在运行时直接拒绝，返回 already in use，不得生成 bob-2。
+        assertThat(second.success()).as("同名 teammate 存活时第二次 spawn 必须被拒绝").isFalse();
+        assertThat(second.error()).as("错误信息必须明确包含名字与 already in use")
+            .isNotNull()
+            .contains("bob")
+            .contains("already in use");
+        assertThat(second.taskId()).as("拒绝 spawn 不应返回 taskId").isNull();
         assertThat(names.resolveActiveEntry("session-1", "bob").agentId())
             .as("先注册者（bob）保号").isEqualTo("bob@team-a");
-        assertThat(framework.listAll()).as("两个 teammate 各有任务").hasSize(2);
+        assertThat(names.resolveActiveEntry("session-1", "bob-2"))
+            .as("不得自动生成 bob-2 活跃注册名").isNull();
+        assertThat(names.resolveEntry("session-1", "bob-2"))
+            .as("不得生成任何 bob-2 成员/映射").isNull();
+        assertThat(framework.listAll()).as("仅保留第一次 spawn 的 1 个任务，不生成第二个").hasSize(1);
+        assertThat(spawner.registry().size()).as("仅保留 1 个存活 loop，不生成 bob-2").isEqualTo(1);
     }
 
     @Test

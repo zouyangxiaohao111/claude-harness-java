@@ -280,6 +280,26 @@ class TeamToolsFileMailboxTest {
         return spawner;
     }
 
+    /** 带 mate teammate 身份的 ToolUseContext（满足 shutdown approve 显式身份与归属校验）。 */
+    private ToolUseContext mateCtx() {
+        return teamCtx().withTeammateIdentity(
+            new TeammateIdentity("mate@" + TEAM, "mate", TEAM, null, false, "parent-session"));
+    }
+
+    /** lead 发送 shutdown_request 建立 pending 记录，返回生成的 request_id。 */
+    private String sendShutdownRequestAsLead(SendMessageTool tool, String target) throws Exception {
+        ObjectNode reqInput = json.createObjectNode();
+        reqInput.put("to", target);
+        ObjectNode reqMsg = reqInput.putObject("message");
+        reqMsg.put("type", "shutdown_request");
+        reqMsg.put("reason", "wrap up");
+        AgentToolResult<?> reqResult = tool.execute(block("SendMessage", reqInput), teamCtx());
+        assertThat(LlmAgentLoop.isToolErrorData(reqResult.data())).isFalse();
+        String requestId = json.readTree(String.valueOf(reqResult.data())).get("request_id").asText();
+        assertThat(requestId).isNotBlank();
+        return requestId;
+    }
+
     @Test
     void shutdownResponse_approve_writesShutdownApprovedAndAbortsTeammate() throws Exception {
         // WHY: CC handleShutdownApproval（SendMessageTool.ts:330-366）——批准必须①先写 shutdown_approved
@@ -290,20 +310,21 @@ class TeamToolsFileMailboxTest {
         AbortControllerFactory.AbortControllerRef abort = AbortControllerFactory.create();
         SendMessageTool tool = newSendMessageTool();
         tool.setSpawnInProcess(spawnMateLoop("t00000001", abort));
+        String requestId = sendShutdownRequestAsLead(tool, "mate");
 
         ObjectNode input = json.createObjectNode();
         input.put("to", "team-lead");
         ObjectNode msg = input.putObject("message");
         msg.put("type", "shutdown_response");
         msg.put("approve", true);
-        msg.put("request_id", "shutdown-1700000000000@mate");
-        AgentToolResult<?> result = tool.execute(block("SendMessage", input), teamCtx());
+        msg.put("request_id", requestId);
+        AgentToolResult<?> result = tool.execute(block("SendMessage", input), mateCtx());
 
         assertThat(LlmAgentLoop.isToolErrorData(result.data())).isFalse();
         JsonNode text = json.readTree(
             json.readTree(Files.readString(inboxPath("team-lead"))).get(0).get("text").asText());
         assertThat(text.get("type").asText()).isEqualTo("shutdown_approved");
-        assertThat(text.get("requestId").asText()).isEqualTo("shutdown-1700000000000@mate");
+        assertThat(text.get("requestId").asText()).isEqualTo(requestId);
         assertThat(text.get("from").asText()).isEqualTo("mate");
         assertThat(abort.aborted().get()).isTrue();
     }
@@ -313,14 +334,15 @@ class TeamToolsFileMailboxTest {
         // WHY: CC :362-364（找不到 task/abortController 仅 warning）+ :392-398（仍返回 success）——
         //      审批确认必须送达 leader（mailbox 写成功即不可失败），任务定位失败不允许吞掉确认。
         SendMessageTool tool = newSendMessageTool(); // 未注入 spawnInProcess
+        String requestId = sendShutdownRequestAsLead(tool, "mate");
 
         ObjectNode input = json.createObjectNode();
         input.put("to", "team-lead");
         ObjectNode msg = input.putObject("message");
         msg.put("type", "shutdown_response");
         msg.put("approve", true);
-        msg.put("request_id", "shutdown-1700000000000@mate");
-        AgentToolResult<?> result = tool.execute(block("SendMessage", input), teamCtx());
+        msg.put("request_id", requestId);
+        AgentToolResult<?> result = tool.execute(block("SendMessage", input), mateCtx());
 
         assertThat(LlmAgentLoop.isToolErrorData(result.data())).isFalse();
         JsonNode text = json.readTree(

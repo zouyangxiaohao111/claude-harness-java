@@ -66,6 +66,11 @@ import java.util.concurrent.ExecutionException;
  * <p><b>依赖接线</b>（W-2d 接 P0）：{@link WorkflowService}（经 {@link WorkflowServiceImpl#getWorkflowService()}
  * 进程单例）、{@link WorkflowScriptParser}（parseScript 快速校验）、{@link WorkflowPorts}
  * （经 {@code service.ports()} 透传引擎，本工具不直接触碰）。</p>
+ *
+ * <p><b>进度与 journal 口径（对齐 CC 2.1.334）</b>：journal（{@code resumeFromRunId} 重放的
+ * {@code journal.jsonl}）仅是 resume 记录，不是进度出口；CC 2.1.334 运行中进度走
+ * {@code task_progress.workflow_progress}（{@code /workflows} 为用户命令）。不新增 HTTP 端点、
+ * 不新增 WorkflowStatus 工具、不改当前工具行为。</p>
  */
 public class WorkflowTool implements Tool {
 
@@ -370,6 +375,8 @@ public class WorkflowTool implements Tool {
                     : (launchInput.title() != null ? launchInput.title() : "workflow");
             String scriptPath = src.workflowFile() != null ? src.workflowFile()
                     : (result.scriptPath() != null ? result.scriptPath() : "<inline run " + result.runId() + ">");
+            // 注（对齐 CC 2.1.334）：/workflows 为用户命令；journal 仅用于 resume 重放而非进度出口，
+            // 运行中进度走 task_progress.workflow_progress；此处保持原输出契约与行为不变。
             String output = "Workflow started (running in the background).\n"
                     + "run_id: " + result.runId() + "\n"
                     + "workflow: " + workflowName + "\n"

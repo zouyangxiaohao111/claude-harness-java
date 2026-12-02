@@ -694,17 +694,24 @@ public class ToolPermissionGate {
     private PermissionResult applyDontAskTransform(
             PermissionResult result, Tool tool, ToolUseBlock call,
             ToolPermissionContext permCtx) {
-        if (!(result instanceof PermissionResult.Ask)
+        if (!(result instanceof PermissionResult.Ask ask)
                 || permCtx == null || permCtx.mode() != PermissionMode.DONT_ASK) {
             return result;
         }
         // CC DONT_ASK_REJECT_MESSAGE 全文 (utils/messages.ts:237-239 首句 + :238 指南后缀)
+        // [批 C / P5] 工作目录外 / 存在 blockedPath 时追加定位信息，不改判定与归因
+        String blockedContext = formatBlockedContext(ask);
         String message = "Permission to use " + tool.name()
-            + " has been denied because NexusAI is running in don't ask mode. "
+            + " has been denied because NexusAI is running in don't ask mode"
+            + (blockedContext.isEmpty() ? ". " : " (" + blockedContext + "). ")
             + DONT_ASK_REJECT_GUIDANCE;
         if (log.isInfoEnabled()) {
-            log.info("PERMISSION gate DONT_ASK transform: ask → deny: tool={} callId={}",
-                tool.name(), call.id());
+            boolean outsideWorkingDir = ask.reason() instanceof PermissionDecisionReason.WorkingDir;
+            String blockedPath = ask.blockedPath();
+            log.info("PERMISSION gate DONT_ASK transform: ask → deny: tool={} callId={} outsideWorkingDir={} blockedPath={} askReason={}",
+                tool.name(), call.id(), outsideWorkingDir,
+                blockedPath != null && !blockedPath.isBlank() ? blockedPath : "-",
+                ask.reason());
         }
         return new PermissionResult.Deny(
             message,
@@ -713,7 +720,8 @@ public class ToolPermissionGate {
     }
 
     /**
-     * [Session WF3-02 A4] headless 决策链 · 对齐 CC permissions.ts:932-951
+     * [Session WF3-02 A4] headless 决策链 · 对齐 CC 2.1.334（permissions.ts:932-951 /
+     * abs=343590570 {@code Kir="no approval surface in this session; permission request denied automatically"}）
      * {@code if (appState.toolPermissionContext.shouldAvoidPermissionPrompts)}.
      *
      * <p>仅当管线结果仍为 Ask 且 {@code permCtx.shouldAvoidPermissionPrompts()} 为 true
@@ -722,9 +730,10 @@ public class ToolPermissionGate {
      * <ol>
      *   <li>先跑 PermissionRequest hooks（CC {@code runPermissionRequestHooksForHeadlessAgent}
      *       permissions.ts:400-471）—— hook allow/deny 优先采纳；</li>
-     *   <li>无 hook 决策 → auto-deny {@code {type:'asyncAgent', reason:'Permission prompts
-     *       are not available in this context'}} + {@code AUTO_REJECT_MESSAGE(tool.name)}
-     *       （CC permissions.ts:944-951 + messages.ts:234-235）。</li>
+     *   <li>无 hook 决策 → 确定性 auto-deny {@code {type:'asyncAgent', reason:'no approval surface
+     *       in this session; permission request denied automatically'}} +
+     *       {@code AUTO_REJECT_MESSAGE(tool.name)}（不转批 leader、不新增审批路由；工作区外目录
+     *       需在启动前通过 {@code /add-dir} 或 {@code permissions.additionalDirectories} 授权）。</li>
      * </ol>
      *
      * <p>Allow/Deny 原样透传（CC A4 块仅在 result.behavior === 'ask' 分支内）。
@@ -741,12 +750,18 @@ public class ToolPermissionGate {
             return hookDecision;
         }
         if (log.isInfoEnabled()) {
-            log.info("PERMISSION gate A4 headless auto-deny: tool={} callId={} (无 PermissionRequest hook 决策, asyncAgent)",
-                tool.name(), call.id());
+            boolean outsideWorkingDir = ask.reason() instanceof PermissionDecisionReason.WorkingDir;
+            String blockedPath = ask.blockedPath();
+            log.info("PERMISSION gate A4 headless auto-deny (no approval surface): "
+                    + "tool={} callId={} outsideWorkingDir={} blockedPath={} askReason={}",
+                tool.name(), call.id(), outsideWorkingDir,
+                blockedPath != null && !blockedPath.isBlank() ? blockedPath : "-",
+                ask.reason());
         }
         return new PermissionResult.Deny(
-            buildAutoRejectMessage(tool.name()),
-            new PermissionDecisionReason.AsyncAgent("Permission prompts are not available in this context"),
+            buildAutoRejectMessage(tool.name(), ask),
+            new PermissionDecisionReason.AsyncAgent(
+                "no approval surface in this session; permission request denied automatically"),
             call.id());
     }
 
@@ -829,13 +844,49 @@ public class ToolPermissionGate {
     }
 
     /**
-     * [Session WF3-02 A4] AUTO_REJECT_MESSAGE · 对齐 CC utils/messages.ts:234-235:
-     * {@code `Permission to use ${toolName} has been denied. ${DENIAL_WORKAROUND_GUIDANCE}`}.
-     *
-     * <p>复用 {@link #DONT_ASK_REJECT_GUIDANCE}（即 CC DENIAL_WORKAROUND_GUIDANCE 全文）。
+     * [Session WF3-02 A4 / 批 C P5] AUTO_REJECT_MESSAGE · 对齐 CC 2.1.334（utils/messages.ts:234-235 +
+     * abs=343590570 {@code Kir="no approval surface in this session; permission request denied automatically"}）：
+     * 保留 {@code Permission to use <toolName> has been denied.} 前缀与 {@link #DONT_ASK_REJECT_GUIDANCE}，
+     * 追加确定性无审批面原因及工作目录外 / {@code ask.blockedPath()} 定位信息，不改判定与权限模型。
      */
-    private static String buildAutoRejectMessage(String toolName) {
-        return "Permission to use " + toolName + " has been denied. " + DONT_ASK_REJECT_GUIDANCE;
+    private static String buildAutoRejectMessage(String toolName, PermissionResult.Ask ask) {
+        String blockedContext = formatBlockedContext(ask);
+        StringBuilder sb = new StringBuilder();
+        sb.append("Permission to use ").append(toolName).append(" has been denied. ")
+            .append("Reason: no approval surface in this session; permission request denied automatically")
+            .append("（当前异步/无交互会话无审批面，权限请求已自动拒绝）");
+        if (!blockedContext.isEmpty()) {
+            sb.append(" — ").append(blockedContext);
+        }
+        sb.append(". ").append(DONT_ASK_REJECT_GUIDANCE);
+        return sb.toString();
+    }
+
+    /**
+     * [批 C / P5] 从既有 {@link PermissionResult.Ask} 提取工作目录外与 {@code blockedPath} 定位上下文
+     * （仅使用现有 {@code ask.reason()} / {@code ask.blockedPath()}，不新增字段）。
+     */
+    private static String formatBlockedContext(PermissionResult.Ask ask) {
+        if (ask == null) {
+            return "";
+        }
+        boolean outsideWorkingDir = ask.reason() instanceof PermissionDecisionReason.WorkingDir;
+        String blockedPath = ask.blockedPath();
+        boolean hasBlockedPath = blockedPath != null && !blockedPath.isBlank();
+        if (!outsideWorkingDir && !hasBlockedPath) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (outsideWorkingDir) {
+            sb.append("路径在允许的工作目录外（Path is outside allowed working directories）");
+            if (hasBlockedPath) {
+                sb.append(", blockedPath=").append(blockedPath);
+            }
+            sb.append("；可通过 /add-dir 或 permissions.additionalDirectories 添加允许目录");
+        } else {
+            sb.append("blockedPath=").append(blockedPath);
+        }
+        return sb.toString();
     }
 
     /**

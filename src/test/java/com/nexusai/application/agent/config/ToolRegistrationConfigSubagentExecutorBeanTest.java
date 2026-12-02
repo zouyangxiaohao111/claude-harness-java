@@ -41,7 +41,7 @@ class ToolRegistrationConfigSubagentExecutorBeanTest {
         // [循环依赖修复] 第 16 参 agentMemoryDirectory（null-safe 参数注入；null → 回落 productionDefault()）
         // [prompt-align UP-01] 第 17 参 promptAlignSettingsResolver（null → setter 回落 coordinatorMode.isCoordinatorMode()）
         // [A5-2] 第 18/19 参 modelMapper+providerMapper（null-safe；null → SubagentExecutor 回落 anthropic 语义）
-        SubagentExecutor executor = config.subagentExecutor(null, null, null, null, null, null, null, null, null, null, null, false, null, null, null, null, null, null, null);
+        SubagentExecutor executor = config.subagentExecutor(null, null, null, null, null, null, null, null, null, null, null, null, false, null, null, null, null, null, null, null);
 
         // WHEN: 反射读私有 final 字段 fallbackSystemPrompt
         Field f = SubagentExecutor.class.getDeclaredField("fallbackSystemPrompt");
@@ -78,7 +78,7 @@ class ToolRegistrationConfigSubagentExecutorBeanTest {
                 // [循环依赖修复] 第 16 参 agentMemoryDirectory（null-safe 参数注入；null → 回落 productionDefault()）
                 // [prompt-align UP-01] 第 17 参 promptAlignSettingsResolver（null → setter 回落 coordinatorMode.isCoordinatorMode()）
                 // [A5-2] 第 18/19 参 modelMapper+providerMapper（null-safe；null → 回落 anthropic 语义）
-                null, null, null, null, null, null, null, summaryService, coordinatorMode, null, null, true, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, summaryService, coordinatorMode, null, null, true, null, null, null, null, null, null, null);
 
             Field sf = SubagentExecutor.class.getDeclaredField("summaryService");
             sf.setAccessible(true);
@@ -117,7 +117,7 @@ class ToolRegistrationConfigSubagentExecutorBeanTest {
             // [循环依赖修复] 第 16 参 agentMemoryDirectory（null-safe 参数注入；null → 回落 productionDefault()）
             // [prompt-align UP-01] 第 17 参 promptAlignSettingsResolver（null → setter 回落 coordinatorMode.isCoordinatorMode()）
             // [A5-2] 第 18/19 参 modelMapper+providerMapper（null-safe；null → 回落 anthropic 语义）
-            null, null, null, null, null, null, null, null, null, null, sdkEventQueue, false, null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null, null, null, null, sdkEventQueue, false, null, null, null, null, null, null, null);
 
         Field sdkq = SubagentExecutor.class.getDeclaredField("sdkEventQueue");
         sdkq.setAccessible(true);
@@ -139,7 +139,7 @@ class ToolRegistrationConfigSubagentExecutorBeanTest {
         //   ⚠️ 若将来 @Bean 改为传入真实 providerConfig，本断言应随之更新（那是装配侧的改进，不是回归）。
         ToolRegistrationConfig config = new ToolRegistrationConfig();
         SubagentExecutor executor = config.subagentExecutor(
-            null, null, null, null, null, null, null, null, null, null, null, false, null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null, null, null, null, null, false, null, null, null, null, null, null, null);
 
         Field pc = SubagentExecutor.class.getDeclaredField("providerConfig");
         pc.setAccessible(true);

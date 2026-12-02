@@ -2,6 +2,12 @@
 
 All notable changes to NexusAI will be documented in this file.
 
+## [0.1.94] - 2026-12-02
+
+### Added
+
+- 修复子代理实时流错挂主气泡、后台续接卡死与首轮工具池残缺的 bug
+
 ## [0.1.93] - 2026-11-29
 
 ### Added

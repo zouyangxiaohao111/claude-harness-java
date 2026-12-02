@@ -1543,7 +1543,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                         requirePredicate(a, "map");
                         List<Object> out = new ArrayList<>();
                         for (int x = 0; x < list.size(); x++) {
-                            out.add(invokeCallable(a.get(0), List.of(list.get(x), x, list)));
+                            out.add(invokeCallable(a.get(0), jsArgs(list.get(x), x, list)));
                         }
                         return out;
                     });
@@ -1552,7 +1552,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                         requirePredicate(a, "filter");
                         List<Object> out = new ArrayList<>();
                         for (int x = 0; x < list.size(); x++) {
-                            if (truthy(invokeCallable(a.get(0), List.of(list.get(x), x, list)))) {
+                            if (truthy(invokeCallable(a.get(0), jsArgs(list.get(x), x, list)))) {
                                 out.add(list.get(x));
                             }
                         }
@@ -1587,7 +1587,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                     return new JsNative("Array.find", (a, i) -> {
                         requirePredicate(a, "find");
                         for (int x = 0; x < list.size(); x++) {
-                            if (truthy(invokeCallable(a.get(0), List.of(list.get(x), x, list)))) {
+                            if (truthy(invokeCallable(a.get(0), jsArgs(list.get(x), x, list)))) {
                                 return list.get(x);
                             }
                         }
@@ -1597,7 +1597,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                     return new JsNative("Array.forEach", (a, i) -> {
                         requirePredicate(a, "forEach");
                         for (int x = 0; x < list.size(); x++) {
-                            invokeCallable(a.get(0), List.of(list.get(x), x, list));
+                            invokeCallable(a.get(0), jsArgs(list.get(x), x, list));
                         }
                         return null;
                     });
@@ -1628,7 +1628,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                 case "entries":
                     return new JsNative("Object.entries", (a, i) -> {
                         List<Object> out = new ArrayList<>();
-                        map.forEach((k, v) -> out.add(List.of(k, v)));
+                        map.forEach((k, v) -> out.add(jsArgs(k, v)));
                         return out;
                     });
                 default:
@@ -1678,7 +1678,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                         CompletableFuture<Object> f0 = (CompletableFuture<Object>) f;
                         return f0.thenCompose(v -> {
                             try {
-                                return toFuture(invokeCallable(a.get(0), List.of(v)));
+                                return toFuture(invokeCallable(a.get(0), jsArgs(v)));
                             } catch (Throwable t) {
                                 return failedFuture(t);
                             }
@@ -1694,7 +1694,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                                 return CompletableFuture.completedFuture(v);
                             }
                             try {
-                                return toFuture(invokeCallable(a.get(0), List.of(unwrap(e))));
+                                return toFuture(invokeCallable(a.get(0), jsArgs(unwrap(e))));
                             } catch (Throwable t) {
                                 return failedFuture(t);
                             }
@@ -1719,6 +1719,28 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                 return jc.apply(args, this);
             }
             throw new ScriptError("'" + callee + "' is not a function (" + typeOf(callee) + ")");
+        }
+
+        /** 构造允许 null 的参数列表（List.of 拒绝 null，会导致含 null 数组/Promise/pipeline 抛 NPE）。 */
+        private static List<Object> jsArgs(Object a) {
+            List<Object> out = new ArrayList<>(1);
+            out.add(a);
+            return out;
+        }
+
+        private static List<Object> jsArgs(Object a, Object b) {
+            List<Object> out = new ArrayList<>(2);
+            out.add(a);
+            out.add(b);
+            return out;
+        }
+
+        private static List<Object> jsArgs(Object a, Object b, Object c) {
+            List<Object> out = new ArrayList<>(3);
+            out.add(a);
+            out.add(b);
+            out.add(c);
+            return out;
         }
 
         private List<Object> evalArgs(List<Expr> argExprs, Env env) {
@@ -1820,7 +1842,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
                     final Object stageFn = a.get(s);
                     stages.add((prev, item, index) -> {
                         try {
-                            return toFuture(invokeCallable(stageFn, List.of(prev, item, index)));
+                            return toFuture(invokeCallable(stageFn, jsArgs(prev, item, index)));
                         } catch (Throwable t) {
                             return failedFuture(t);
                         }
@@ -1945,7 +1967,7 @@ public final class RestrictedScriptExecutor implements WorkflowScriptExecutor {
             obj.put("entries", new JsNative("Object.entries", (a, i) -> {
                 Map<?, ?> m = asMap(first(a), "Object.entries");
                 List<Object> out = new ArrayList<>();
-                m.forEach((k, v) -> out.add(List.of(k, v)));
+                m.forEach((k, v) -> out.add(jsArgs(k, v)));
                 return out;
             }));
             obj.put("assign", new JsNative("Object.assign", (a, i) -> {

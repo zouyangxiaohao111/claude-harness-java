@@ -11,6 +11,7 @@ import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -68,10 +69,12 @@ public class LeaderPermissionConfirmBridge {
      * 响应分流结论（[C批 · 会话归属]）。
      */
     public enum ResponseResult {
-        /** 命中本桥且归属匹配 → entry 已消费（回调已触发）。 */
+        /** 命中本桥且归属匹配 → 写盘/回调成功，entry 已消费移除。 */
         CONSUMED,
         /** 命中本桥但响应会话与发起时的 leader 会话不一致（或归属未知）→ 拒绝，entry 保留。 */
         REJECTED_WRONG_SESSION,
+        /** 命中本桥且归属匹配，但写盘/回调失败 → 保留 entry 并已向前端推送可见错误，允许重试。 */
+        DELIVERY_FAILED,
         /** 非本桥请求（不在 map 中）→ 交 prompter 既有容错路径。 */
         NOT_FOUND
     }
@@ -191,24 +194,7 @@ public class LeaderPermissionConfirmBridge {
             return;
         }
         try {
-            JsonNode toolInput = entry.input() != null
-                ? JSON.valueToTree(entry.input()) : JSON.createObjectNode();
-            MessagePermissionRequestEvent event = MessagePermissionRequestEvent.of(
-                leaderSessionId,
-                entry.toolUseId(),        // requestId（前端响应关联 = worker toolUseId）
-                entry.toolUseId(),        // toolUseId
-                entry.toolName(),
-                toolInput,
-                new PermissionDecisionReason.Other("leader_inbox"),
-                entry.description(),
-                List.of(),                // suggestions（leader inbox 无授权建议）
-                null,                     // blockedPath
-                null,                     // warning
-                entry.workerBadgeColor(), // workerBadgeColor（前端渲染彩色徽标，WorkerBadge.tsx:8）
-                // [Phase 1b · D] computer-use 审批面板数据（非 CU 请求 ⇒ null ⇒ 前端走普通分支）
-                com.nexusai.application.agent.computeruse.ComputerUseApprovalPayload.fromToolInput(
-                    entry.toolName(), toolInput),
-                false);                   // classifierFeatureEnabled
+            MessagePermissionRequestEvent event = buildPermissionRequestEvent(leaderSessionId, entry, null);
             ws.convertAndSend("/topic/sessions/" + leaderSessionId + "/permission-requests", event);
             log.info("[LeaderPermissionConfirmBridge] 已推送权限请求到 leader 会话 {}: tool={} worker={} color={}",
                 leaderSessionId, entry.toolName(), entry.workerBadgeName(), entry.workerBadgeColor());
@@ -217,6 +203,66 @@ public class LeaderPermissionConfirmBridge {
             leaderSessionOf.remove(entry.toolUseId());
             log.warn("[LeaderPermissionConfirmBridge] STOMP 推送失败，移除 entry tool={}: {}",
                 entry.toolName(), e.toString());
+        }
+    }
+
+    private MessagePermissionRequestEvent buildPermissionRequestEvent(
+            String leaderSessionId, LeaderPermissionBridge.ToolUseConfirmEntry entry, String warning) {
+        JsonNode toolInput = entry.input() != null
+            ? JSON.valueToTree(entry.input()) : JSON.createObjectNode();
+        return MessagePermissionRequestEvent.of(
+            leaderSessionId,
+            entry.toolUseId(),        // requestId（前端响应关联 = worker toolUseId）
+            entry.toolUseId(),        // toolUseId
+            entry.toolName(),
+            toolInput,
+            new PermissionDecisionReason.Other("leader_inbox"),
+            entry.description(),
+            List.of(),                // suggestions（leader inbox 无授权建议）
+            null,                     // blockedPath
+            warning,                  // warning（写失败重试提示；首次推送为 null）
+            entry.workerBadgeColor(), // workerBadgeColor（前端渲染彩色徽标，WorkerBadge.tsx:8）
+            // [Phase 1b · D] computer-use 审批面板数据（非 CU 请求 ⇒ null ⇒ 前端走普通分支）
+            com.nexusai.application.agent.computeruse.ComputerUseApprovalPayload.fromToolInput(
+                entry.toolName(), toolInput),
+            false);                   // classifierFeatureEnabled
+    }
+
+    /**
+     * 写盘/回调失败时向 leader 前端推送可见错误并恢复权限卡以允许重试（复用既有 STOMP
+     * {@code /permission-requests} 与 {@code /permission-delivery} 通道，不触碰流终态事件）。
+     */
+    private void pushDeliveryFailureToStomp(String ownerSession,
+                                            LeaderPermissionBridge.ToolUseConfirmEntry entry,
+                                            String requestId,
+                                            String errorMessage) {
+        if (ws == null || ownerSession == null || ownerSession.isBlank()) {
+            return;
+        }
+        try {
+            // 1. 先重推带 warning 的权限请求卡，确保前端即使在点击后先关闭了卡片也能重新展示并允许重试
+            String warning = "权限响应发送失败，请重试: " + errorMessage;
+            MessagePermissionRequestEvent retryEvent = buildPermissionRequestEvent(ownerSession, entry, warning);
+            ws.convertAndSend("/topic/sessions/" + ownerSession + "/permission-requests", retryEvent);
+        } catch (Exception e) {
+            log.warn("[LeaderPermissionConfirmBridge] 重推失败权限卡异常 session={} toolUseId={}: {}",
+                ownerSession, requestId, e.toString());
+        }
+        try {
+            // 2. 再推 permission-delivery 失败明细，挂载到已存在的权限卡片上供前端明确标红展示
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("channel", "swarm_mailbox");
+            item.put("peerName", entry.workerBadgeName());
+            item.put("reasonCode", "permission_response_write_failed");
+            item.put("reason", errorMessage);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("requestId", requestId);
+            payload.put("toolUseId", entry.toolUseId());
+            payload.put("failures", List.of(item));
+            ws.convertAndSend("/topic/sessions/" + ownerSession + "/permission-delivery", payload);
+        } catch (Exception e) {
+            log.warn("[LeaderPermissionConfirmBridge] 推送 permission-delivery 失败 session={} toolUseId={}: {}",
+                ownerSession, requestId, e.toString());
         }
     }
 
@@ -238,10 +284,14 @@ public class LeaderPermissionConfirmBridge {
                                      List<JsonNode> updatedPermissions,
                                      String acceptFeedback, List<JsonNode> contentBlocks,
                                      JsonNode answers, JsonNode annotations) {
-        if (requestId == null || !confirmEntries.containsKey(requestId)) {
+        if (requestId == null) {
             return ResponseResult.NOT_FOUND;
         }
-        // [C批 · 会话归属] 必须在 remove 之前比对；不匹配 / 归属未知 → 不 remove、拒绝。
+        LeaderPermissionBridge.ToolUseConfirmEntry entry = confirmEntries.get(requestId);
+        if (entry == null) {
+            return ResponseResult.NOT_FOUND;
+        }
+        // [C批 · 会话归属] 必须在抢占/remove 之前比对；不匹配 / 归属未知 → 不 remove、拒绝。
         //   ⚠️ 用「先查后删」而非 remove 后判断，否则错会话的响应会把合法 entry 消费掉。
         String ownerSession = leaderSessionOf.get(requestId);
         if (ownerSession == null || responseSessionId == null
@@ -251,14 +301,18 @@ public class LeaderPermissionConfirmBridge {
                 requestId, ownerSession, responseSessionId);
             return ResponseResult.REJECTED_WRONG_SESSION;
         }
-        LeaderPermissionBridge.ToolUseConfirmEntry entry = confirmEntries.remove(requestId);
-        leaderSessionOf.remove(requestId);
-        if (entry == null) {
+        // [G3 并发抢占] 原子条件删除：仅首个抢占成功的线程执行回调，其余并发响应直接返回
+        if (!confirmEntries.remove(requestId, entry)) {
+            if (log.isDebugEnabled()) {
+                log.debug("[LeaderPermissionConfirmBridge] 权限响应已被其他线程抢占处理，跳过回调 toolUseId={}",
+                    requestId);
+            }
             return ResponseResult.NOT_FOUND;
         }
         boolean isAllow = "allow".equalsIgnoreCase(decision);
         boolean isAbort = "abort".equalsIgnoreCase(decision)
             || "cancel".equalsIgnoreCase(decision) || "interrupt".equalsIgnoreCase(decision);
+        String decisionLabel = isAllow ? "allow" : (isAbort ? "abort" : "deny");
         try {
             if (isAllow) {
                 List<PermissionUpdate> updates =
@@ -271,12 +325,21 @@ public class LeaderPermissionConfirmBridge {
                     ? acceptFeedback : null;
                 entry.onReject().accept(feedback);
             }
-            log.info("[LeaderPermissionConfirmBridge] 已响应权限请求 toolUseId={} decision={} worker={}",
-                requestId, isAllow ? "allow" : (isAbort ? "abort" : "deny"), entry.workerBadgeName());
         } catch (Exception e) {
-            log.warn("[LeaderPermissionConfirmBridge] 权限响应回调执行失败 toolUseId={}: {}",
-                requestId, e.toString());
+            // 写盘/回调失败：先放回 entry 并保留 leaderSessionOf，再向前端推送可见错误以允许重试
+            confirmEntries.putIfAbsent(requestId, entry);
+            String errMsg = e.getMessage() != null && !e.getMessage().isBlank()
+                ? e.getMessage() : e.toString();
+            log.error("[LeaderPermissionConfirmBridge] 权限响应回调执行失败，保留 entry 等待重试 "
+                    + "toolUseId={} decision={} worker={} err={}",
+                requestId, decisionLabel, entry.workerBadgeName(), errMsg);
+            pushDeliveryFailureToStomp(ownerSession, entry, requestId, errMsg);
+            return ResponseResult.DELIVERY_FAILED;
         }
+        // 仅在写盘/回调成功后清理归属映射
+        leaderSessionOf.remove(requestId, ownerSession);
+        log.info("[LeaderPermissionConfirmBridge] 已响应权限请求 toolUseId={} decision={} worker={}",
+            requestId, decisionLabel, entry.workerBadgeName());
         return ResponseResult.CONSUMED;
     }
 

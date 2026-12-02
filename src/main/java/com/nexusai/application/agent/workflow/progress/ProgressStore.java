@@ -256,8 +256,29 @@ public final class ProgressStore {
             case FAILED -> RunProgress.Status.FAILED;
             case KILLED -> RunProgress.Status.KILLED;
         };
+        // P4（对齐 CC 2.1.334 U() abs=365,783,292）：run 终态收敛所有仍为 RUNNING 的 agent 为 DONE + dead
+        List<AgentProgress> agents = p.agents();
+        if (agents != null && !agents.isEmpty()) {
+            List<AgentProgress> nextAgents = null;
+            for (int i = 0; i < agents.size(); i++) {
+                AgentProgress a = agents.get(i);
+                if (a.status() == AgentProgress.Status.RUNNING) {
+                    if (nextAgents == null) {
+                        nextAgents = new ArrayList<>(agents);
+                    }
+                    nextAgents.set(i, new AgentProgress(a.id(), a.label(), a.phase(),
+                            AgentProgress.Status.DONE, "dead", a.outputShape(), a.model(),
+                            a.tokenCount(), a.toolCount()));
+                }
+            }
+            if (nextAgents != null) {
+                agents = nextAgents;
+            }
+        }
         return p.toBuilder()
                 .status(status)
+                .currentPhase(null)
+                .agents(agents)
                 .returnValue(e.returnValue())
                 .error(e.error())
                 .updatedAt(now)

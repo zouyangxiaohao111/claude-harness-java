@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -260,7 +261,17 @@ public class TeamHelpers {
      * 模型工具报错。CC teamHelpers.ts:661-669 从不外抛。
      */
     public void deleteTeam(String teamName) {
-        deleteRecursivelyQuietly(teamDir(teamName), "team 目录");
+        Path dir = teamDir(teamName);
+        deleteRecursivelyQuietly(dir, "team 目录");
+        // 残留兜底：若遍历目录阶段失败导致 config.json 未被尝试删除，单独 best-effort 清理团队文件
+        Path config = configPath(teamName);
+        if (Files.exists(config)) {
+            try {
+                Files.deleteIfExists(config);
+            } catch (IOException e) {
+                log.warn("[TeamHelpers] 兜底删除 team 配置文件失败 {}: {}", config, e.toString());
+            }
+        }
     }
 
     /**
@@ -351,6 +362,20 @@ public class TeamHelpers {
      * @return true 找到并移除；false 无该成员
      */
     public boolean removeMemberByAgentId(String teamName, String agentId) {
+        return removeMemberByAgentId(teamName, agentId, null);
+    }
+
+    /**
+     * 带 {@code onlyIfJoinedBefore} 守卫的成员移除（对齐 CC {@code tBo(..., {onlyIfJoinedBefore})}）：
+     * 当 {@code onlyIfJoinedBefore != null} 且目标成员的 {@code joinedAt >= onlyIfJoinedBefore} 时
+     * 跳过删除，避免误删删除发起后刚刚 resume 重新加入的成员。
+     *
+     * @param teamName           目标 team
+     * @param agentId            目标 agentId（name@team）
+     * @param onlyIfJoinedBefore 时间快照（epoch millis）；null 表示无时间守卫
+     * @return true 至少移除 1 条；false 无该成员或因守卫跳过
+     */
+    public boolean removeMemberByAgentId(String teamName, String agentId, Long onlyIfJoinedBefore) {
         if (teamName == null || agentId == null) {
             return false;
         }
@@ -360,19 +385,25 @@ public class TeamHelpers {
             String config = readConfig(teamName);
             if (config != null) {
                 try {
-                    JsonNode root = new ObjectMapper().readTree(config);
+                    ObjectMapper mapper = new ObjectMapper();
+                    JsonNode root = mapper.readTree(config);
                     if (root != null && root.isObject() && root.has("members") && root.get("members").isArray()) {
                         ObjectNode obj = (ObjectNode) root;
                         ArrayNode members = (ArrayNode) obj.get("members");
                         for (int i = members.size() - 1; i >= 0; i--) {
                             JsonNode m = members.get(i);
                             if (m != null && m.isObject() && agentId.equals(m.path("agentId").asText())) {
+                                if (shouldSkipByJoinedAtGuard(m, onlyIfJoinedBefore)) {
+                                    log.info("[TeamHelpers] removeMemberByAgentId 跳过删除（joinedAt={} >= onlyIfJoinedBefore={}）team={} agentId={}",
+                                        m.path("joinedAt").asLong(), onlyIfJoinedBefore, teamName, agentId);
+                                    continue;
+                                }
                                 members.remove(i);
                                 removed = true;
                             }
                         }
                         if (removed) {
-                            writeConfig(teamName, new ObjectMapper().writeValueAsString(obj));
+                            writeConfig(teamName, mapper.writeValueAsString(obj));
                             if (log.isInfoEnabled()) {
                                 log.info("[TeamHelpers] 已从 team={} 移除成员 agentId={}", teamName, agentId);
                             }
@@ -386,6 +417,16 @@ public class TeamHelpers {
             }
             return removed;
         });
+    }
+
+    /** B3 onlyIfJoinedBefore 守卫：joinedAt >= onlyIfJoinedBefore 时跳过删除。 */
+    private static boolean shouldSkipByJoinedAtGuard(JsonNode member, Long onlyIfJoinedBefore) {
+        if (onlyIfJoinedBefore == null || member == null || !member.isObject()) {
+            return false;
+        }
+        JsonNode joinedAtNode = member.get("joinedAt");
+        return joinedAtNode != null && joinedAtNode.isNumber()
+            && joinedAtNode.asLong() >= onlyIfJoinedBefore;
     }
 
     /** 验证 team name (合法字符: a-zA-Z0-9_-). */
@@ -432,6 +473,15 @@ public class TeamHelpers {
      * @return true 实际移除；false 无 identifier / 读失败 / 成员未找到
      */
     public boolean removeTeammateFromTeamFile(String teamName, String agentId, String name) {
+        return removeTeammateFromTeamFile(teamName, agentId, name, null);
+    }
+
+    /**
+     * 按 agentId 或 name 从 team 文件移除成员（支持 B3 {@code onlyIfJoinedBefore} 守卫）：
+     * 当 {@code onlyIfJoinedBefore != null} 且成员 {@code joinedAt >= onlyIfJoinedBefore} 时跳过删除。
+     */
+    public boolean removeTeammateFromTeamFile(String teamName, String agentId, String name,
+                                              Long onlyIfJoinedBefore) {
         String identifier = (agentId != null && !agentId.isBlank()) ? agentId : name;
         if (identifier == null || identifier.isBlank()) {
             if (log.isDebugEnabled()) {
@@ -458,6 +508,11 @@ public class TeamHelpers {
                 boolean drop = (agentId != null && !agentId.isBlank()
                         && agentId.equals(m.path("agentId").asText()))
                     || (name != null && !name.isBlank() && name.equals(m.path("name").asText()));
+                if (drop && shouldSkipByJoinedAtGuard(m, onlyIfJoinedBefore)) {
+                    log.info("[TeamHelpers] removeTeammateFromTeamFile 跳过删除（joinedAt={} >= onlyIfJoinedBefore={}）team={} identifier={}",
+                        m.path("joinedAt").asLong(), onlyIfJoinedBefore, teamName, identifier);
+                    drop = false;
+                }
                 if (!drop) {
                     kept.add(m);
                 }
@@ -614,20 +669,31 @@ public class TeamHelpers {
     }
 
     /**
-     * 追加 team 成员 · 对齐 CC spawnMultiAgent.ts:495-509 appendTeamMember
-     * {@code teamFile.members.push({agentId, name, agentType, model, prompt, color,
-     * planModeRequired, joinedAt, tmuxPaneId, cwd, subscriptions, backendType})}。
+     * B2 spawn 占位写入结果。
      *
-     * <p>teammate spawn 成功后由 {@link SpawnInProcess} 调用，使 teammate 对 TeamDiscovery
-     * （读 members）/ SendMessage 名册校验（listMemberNames）/ TeamDelete（活跃成员守卫）可见。
-     * CC 写失败抛错（team 消失，spawnMultiAgent.ts:490-493）；Java 放宽为 log.warn 返回 false
-     * （append 失败不阻断 spawn，Batch2 S1 设计决策记录差异）。
+     * @param written       true = 已在 config.json 写入占位（或刷新已有成员并标记 pending）
+     * @param existedBefore true = 该 agentId 原本已在 members 中（resume 场景）
+     * @param joinedAt      本次写入的 joinedAt 时间戳（供失败回滚构造 onlyIfJoinedBefore）
+     */
+    public record PlaceholderReservation(boolean written, boolean existedBefore, long joinedAt) {
+        public static PlaceholderReservation failed() {
+            return new PlaceholderReservation(false, false, -1L);
+        }
+    }
+
+    /**
+     * 追加 team 成员 · 对齐 CC spawnMultiAgent.ts:495-509 appendTeamMember + resume 去重（B1）：
+     * 按 {@code agentId} 查 {@code members}；已存在只刷新 {@code joinedAt}，不重复 push；
+     * 不存在才追加，保持现有字段不硬造新字段。
      *
      * @param teamName 目标 team
      * @param member   追加成员引用（agentType/model/prompt/color/cwd/backendType 可空，省略键）
-     * @return true 追加成功；team 不存在 / 无 members 数组 → false（不抛）
+     * @return true 追加或刷新成功；team 不存在 / 无 members 数组 → false（不抛）
      */
     public boolean appendTeamMember(String teamName, TeamMemberRef member) {
+        if (member == null || member.agentId() == null || member.agentId().isBlank()) {
+            return false;
+        }
         return withConfigLock(teamName, Boolean.FALSE, () -> {
             ObjectNode root = readConfigNode(teamName);
             if (root == null || !root.has("members") || !root.get("members").isArray()) {
@@ -635,36 +701,120 @@ public class TeamHelpers {
                 return false;
             }
             ArrayNode members = (ArrayNode) root.get("members");
-            ObjectNode m = members.addObject();
-            m.put("agentId", member.agentId());
-            m.put("name", member.name());
-            if (member.agentType() != null) {
-                m.put("agentType", member.agentType());
+            long now = System.currentTimeMillis();
+            ObjectNode existing = findMemberNodeByAgentId(members, member.agentId());
+            if (existing != null) {
+                existing.put("joinedAt", now);
+                writeConfig(teamName, root.toString());
+                log.info("[TeamHelpers] 成员已存在，仅刷新 joinedAt（不重复追加）agentId={} team={} joinedAt={}",
+                    member.agentId(), teamName, now);
+                return true;
             }
-            if (member.model() != null) {
-                m.put("model", member.model());
-            }
-            if (member.prompt() != null) {
-                m.put("prompt", member.prompt());
-            }
-            if (member.color() != null) {
-                m.put("color", member.color());
-            }
-            m.put("planModeRequired", member.planModeRequired());
-            m.put("joinedAt", System.currentTimeMillis());
-            m.put("tmuxPaneId", member.tmuxPaneId() != null ? member.tmuxPaneId() : "");
-            if (member.cwd() != null) {
-                m.put("cwd", member.cwd());
-            }
-            m.putArray("subscriptions");
-            if (member.backendType() != null) {
-                m.put("backendType", member.backendType());
-            }
+            writeMemberFields(members.addObject(), member, now);
             writeConfig(teamName, root.toString());
             log.info("[TeamHelpers] 已追加成员 agentId={} name={} 到 team={} members（CC spawnMultiAgent.ts:495-509）",
                 member.agentId(), member.name(), teamName);
             return true;
         });
+    }
+
+    /**
+     * B2 spawn 前占位写入（文件锁内读-改-写）：
+     * 按 {@code agentId} 查重（B1），已存在只刷新 {@code joinedAt} 并标记 {@code pending=true}，
+     * 不存在则追加成员并标记 {@code pending=true}（状态可辨识）。spawn 成功后由
+     * {@link #commitTeamMember} 转正移除 {@code pending}；失败则由调用方回滚移除。
+     */
+    public PlaceholderReservation appendTeamMemberPlaceholder(String teamName, TeamMemberRef member) {
+        if (member == null || member.agentId() == null || member.agentId().isBlank()) {
+            return PlaceholderReservation.failed();
+        }
+        return withConfigLock(teamName, PlaceholderReservation.failed(), () -> {
+            ObjectNode root = readConfigNode(teamName);
+            if (root == null || !root.has("members") || !root.get("members").isArray()) {
+                log.warn("[TeamHelpers] appendTeamMemberPlaceholder 失败: team={} 不存在或无 members 数组", teamName);
+                return PlaceholderReservation.failed();
+            }
+            ArrayNode members = (ArrayNode) root.get("members");
+            long now = System.currentTimeMillis();
+            ObjectNode existing = findMemberNodeByAgentId(members, member.agentId());
+            boolean existedBefore = existing != null;
+            if (existedBefore) {
+                existing.put("joinedAt", now);
+                existing.put("pending", true);
+            } else {
+                ObjectNode m = members.addObject();
+                writeMemberFields(m, member, now);
+                m.put("pending", true);
+            }
+            writeConfig(teamName, root.toString());
+            log.info("[TeamHelpers] 已写入占位成员（pending=true）agentId={} name={} team={} existedBefore={}",
+                member.agentId(), member.name(), teamName, existedBefore);
+            return new PlaceholderReservation(true, existedBefore, now);
+        });
+    }
+
+    /**
+     * B2 spawn 成功转正（文件锁内读-改-写）：移除占位标记 {@code pending}，恢复标准成员字段集。
+     *
+     * @return true 找到该成员并已转正（或本已非 pending）；false team/成员不存在或加锁失败
+     */
+    public boolean commitTeamMember(String teamName, String agentId) {
+        if (teamName == null || agentId == null || agentId.isBlank()) {
+            return false;
+        }
+        return withConfigLock(teamName, Boolean.FALSE, () -> {
+            ObjectNode root = readConfigNode(teamName);
+            if (root == null || !root.has("members") || !root.get("members").isArray()) {
+                return false;
+            }
+            ArrayNode members = (ArrayNode) root.get("members");
+            ObjectNode existing = findMemberNodeByAgentId(members, agentId);
+            if (existing == null) {
+                return false;
+            }
+            if (existing.has("pending")) {
+                existing.remove("pending");
+                writeConfig(teamName, root.toString());
+            }
+            log.info("[TeamHelpers] 已转正占位成员 agentId={} team={}", agentId, teamName);
+            return true;
+        });
+    }
+
+    private static ObjectNode findMemberNodeByAgentId(ArrayNode members, String agentId) {
+        for (JsonNode node : members) {
+            if (node != null && node.isObject() && agentId.equals(node.path("agentId").asText(null))) {
+                return (ObjectNode) node;
+            }
+        }
+        return null;
+    }
+
+    private static void writeMemberFields(ObjectNode m, TeamMemberRef member, long joinedAt) {
+        m.put("agentId", member.agentId());
+        m.put("name", member.name());
+        if (member.agentType() != null) {
+            m.put("agentType", member.agentType());
+        }
+        if (member.model() != null) {
+            m.put("model", member.model());
+        }
+        if (member.prompt() != null) {
+            m.put("prompt", member.prompt());
+        }
+        if (member.color() != null) {
+            m.put("color", member.color());
+        }
+        m.put("planModeRequired", member.planModeRequired());
+        m.put("joinedAt", joinedAt);
+        m.put("tmuxPaneId", member.tmuxPaneId() != null ? member.tmuxPaneId() : "");
+        if (member.cwd() != null) {
+            m.put("cwd", member.cwd());
+        }
+        m.putArray("subscriptions");
+        if (member.backendType() != null) {
+            m.put("backendType", member.backendType());
+        }
     }
 
     /**
@@ -709,7 +859,7 @@ public class TeamHelpers {
             JsonNode arr = root.path("members");
             if (arr.isArray()) {
                 for (JsonNode m : arr) {
-                    if (m == null || !m.isObject()) {
+                    if (m == null || !m.isObject() || m.path("pending").asBoolean(false)) {
                         continue;
                     }
                     String name = m.path("name").asText(null);
@@ -948,25 +1098,131 @@ public class TeamHelpers {
         if (sessionId == null || sessionId.isBlank()) {
             return;
         }
-        // [session-id-short] 桶键 short 直键（与 registerTeamForSessionCleanup 同键）
-        String key = sessionId;
-        Set<String> teams = sessionCreatedTeams.remove(key);
-        if (teams == null || teams.isEmpty()) {
+        // 汇总本会话待清理的 team：内存登记 + 会话 teamContext + 磁盘 config.json(leadSessionId 匹配，覆盖重启残留)
+        Set<String> teams = new LinkedHashSet<>();
+        Set<String> registered = sessionCreatedTeams.remove(sessionId);
+        if (registered != null) {
+            teams.addAll(registered);
+        }
+        boolean hasTeamContext = false;
+        if (sessionService != null) {
+            try {
+                Map<String, Object> teamContext = sessionService.getTeamContext(sessionId);
+                if (teamContext != null) {
+                    hasTeamContext = true;
+                    Object ctxTeam = teamContext.get("teamName");
+                    if (ctxTeam instanceof String s && !s.isBlank()) {
+                        teams.add(s);
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("[TeamHelpers] cleanupSessionTeams 读取 teamContext 失败 session={}: {}",
+                    sessionId, e.toString());
+            }
+        }
+        collectDiskTeamsForSession(sessionId, teams);
+
+        if (teams.isEmpty() && !hasTeamContext) {
             return;
         }
-        log.info("[TeamHelpers] cleanupSessionTeams: 清理会话 {} 创建的 {} 个孤儿 team 目录: {}",
-            sessionId, teams.size(), String.join(", ", teams));
+
+        if (!teams.isEmpty()) {
+            log.info("[TeamHelpers] cleanupSessionTeams: 清理会话 {} 的 {} 个 team: {}",
+                sessionId, teams.size(), String.join(", ", teams));
+        }
         for (String name : teams) {
+            // 1) 删除成员（带 B3 时间快照守卫，任一步失败只记 warn 不抛出）
+            removeAllMembersBestEffort(name);
+            // 2) 删除团队目录/团队文件 + 任务目录
             try {
                 cleanupTeamDirectories(name);
             } catch (Exception e) {
-                log.warn("[TeamHelpers] cleanupSessionTeams 清理 team {} 失败: {}", name, e.getMessage());
+                log.warn("[TeamHelpers] cleanupSessionTeams 清理 team {} 失败: {}", name, e.toString());
             }
         }
-        // [P0-2 · B1] 与 TeamDeleteTool 对称：会话删除路径同样要解除本会话的 leader→team 绑定
-        //   （taskListId 解析优先级 4 的键），否则会话已删而 leaderTeamNames 仍留着该会话的键
-        //   （JVM 级 static map，无其它清零点）。sessionId 非空已在方法入口校验。
-        com.nexusai.application.agent.tasks.TaskService.clearLeaderTeamName(sessionId);
+        // 3) 清理会话 teamContext
+        if (sessionService != null && (hasTeamContext || !teams.isEmpty())) {
+            try {
+                sessionService.clearTeamContext(sessionId);
+            } catch (Exception e) {
+                log.warn("[TeamHelpers] cleanupSessionTeams 清理 teamContext 失败 session={}: {}",
+                    sessionId, e.toString());
+            }
+        }
+        // 4) 解除本会话的 leader→team 绑定（best-effort 不抛出）
+        try {
+            com.nexusai.application.agent.tasks.TaskService.clearLeaderTeamName(sessionId);
+        } catch (Exception e) {
+            log.warn("[TeamHelpers] cleanupSessionTeams 清理 leaderTeamName 失败 session={}: {}",
+                sessionId, e.toString());
+        }
+    }
+
+    /** B4 磁盘兜底扫描：找出 config.json 中 leadSessionId 属于本会话的残留 team（重启后内存桶丢失时补齐）。 */
+    private void collectDiskTeamsForSession(String sessionId, Set<String> out) {
+        try {
+            Path teamsRoot = TeammateMailbox.getTeamsDir();
+            if (teamsRoot == null || !Files.isDirectory(teamsRoot)) {
+                return;
+            }
+            List<Path> dirs;
+            try (Stream<Path> list = Files.list(teamsRoot)) {
+                dirs = list.filter(Files::isDirectory).toList();
+            }
+            ObjectMapper mapper = new ObjectMapper();
+            for (Path dir : dirs) {
+                Path cfg = dir.resolve(CONFIG_FILE);
+                if (!Files.isRegularFile(cfg)) {
+                    continue;
+                }
+                try {
+                    JsonNode root = mapper.readTree(Files.readString(cfg));
+                    if (root != null && root.isObject()
+                            && sessionId.equals(root.path("leadSessionId").asText(null))) {
+                        String teamName = root.path("name").asText(null);
+                        out.add(teamName != null && !teamName.isBlank()
+                            ? teamName : dir.getFileName().toString());
+                    }
+                } catch (Exception e) {
+                    log.warn("[TeamHelpers] cleanupSessionTeams 扫描残留 config 失败 {}: {}",
+                        cfg, e.toString());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[TeamHelpers] cleanupSessionTeams 扫描 teams 目录失败 session={}: {}",
+                sessionId, e.toString());
+        }
+    }
+
+    /** B4 退出清理：best-effort 按 B3 时间快照守卫移除成员，任一步失败只记 warn 不抛出。 */
+    private void removeAllMembersBestEffort(String teamName) {
+        try {
+            ObjectNode root = readConfigNode(teamName);
+            if (root == null || !root.has("members") || !root.get("members").isArray()) {
+                return;
+            }
+            List<String> agentIds = new ArrayList<>();
+            for (JsonNode m : root.get("members")) {
+                if (m != null && m.isObject()) {
+                    String id = m.path("agentId").asText(null);
+                    if (id != null && !id.isBlank()) {
+                        agentIds.add(id);
+                    }
+                }
+            }
+            long snapshot = System.currentTimeMillis();
+            for (String memberAgentId : agentIds) {
+                try {
+                    removeMemberByAgentId(teamName, memberAgentId, snapshot);
+                } catch (Exception e) {
+                    log.warn("[TeamHelpers] cleanupSessionTeams 移除成员失败 team={} agentId={}: {}",
+                        teamName, memberAgentId, e.toString());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[TeamHelpers] cleanupSessionTeams 读取成员列表失败 team={}: {}",
+                teamName, e.toString());
+        }
     }
 
     /**
@@ -977,19 +1233,29 @@ public class TeamHelpers {
      */
     public void cleanupTeamDirectories(String teamName) {
         // team 目录（含 config.json + inboxes/）
-        deleteTeam(teamName);
+        try {
+            deleteTeam(teamName);
+        } catch (Exception e) {
+            log.warn("[TeamHelpers] cleanupTeamDirectories 删除 team 目录失败 team={}: {}",
+                teamName, e.toString());
+        }
         // 任务目录（{configHome}/tasks/{sanitizedName}）· [IMP-G] G26① XT-01：对齐 CC
         //   cleanupTeamDirectories（teamHelpers.ts:641-683）{@code sanitizedName = sanitizeName(teamName)}
         //   + getTasksDir(sanitizedName)（:673）；旧 sanitizePathComponent 不转小写断链。
-        Path tasksDir = com.nexusai.application.agent.tasks.TaskSystemConfig.getClaudeConfigHomeDir()
-            .resolve("tasks").resolve(sanitizeName(teamName));
-        // [P0-7 · D6] 与 deleteTeam 走**同一个** helper（"删一处、两处行为同时变"）。
-        boolean existed = Files.isDirectory(tasksDir);
-        deleteRecursivelyQuietly(tasksDir, "任务目录");
-        // 对齐 CC teamHelpers.ts:677：**只在目录确实被清掉之后**通知任务已更新（失败残留时通知
-        // 会让前端面板刷新出一个已经不存在的列表）。
-        if (existed && !Files.exists(tasksDir)) {
-            com.nexusai.application.agent.tasks.TaskService.notifyTasksUpdated();
+        try {
+            Path tasksDir = com.nexusai.application.agent.tasks.TaskSystemConfig.getClaudeConfigHomeDir()
+                .resolve("tasks").resolve(sanitizeName(teamName));
+            // [P0-7 · D6] 与 deleteTeam 走**同一个** helper（"删一处、两处行为同时变"）。
+            boolean existed = Files.isDirectory(tasksDir);
+            deleteRecursivelyQuietly(tasksDir, "任务目录");
+            // 对齐 CC teamHelpers.ts:677：**只在目录确实被清掉之后**通知任务已更新（失败残留时通知
+            // 会让前端面板刷新出一个已经不存在的列表）。
+            if (existed && !Files.exists(tasksDir)) {
+                com.nexusai.application.agent.tasks.TaskService.notifyTasksUpdated();
+            }
+        } catch (Exception e) {
+            log.warn("[TeamHelpers] cleanupTeamDirectories 清理任务目录失败 team={}: {}",
+                teamName, e.toString());
         }
     }
 

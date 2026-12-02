@@ -22,7 +22,6 @@ import com.nexusai.application.agent.workflow.worktree.AgentWorktreeManager;
 import com.nexusai.infra.llm.AnthropicSdkProvider;
 import com.nexusai.infra.llm.LlmProvider;
 import com.nexusai.infra.llm.LlmProviderFactory;
-import com.nexusai.infra.llm.MockLlmProvider;
 import com.nexusai.infra.llm.OpenAiSdkProvider;
 import com.nexusai.infra.llm.ProviderConfig;
 import org.junit.jupiter.api.DisplayName;
@@ -224,7 +223,6 @@ class WorkflowE2EDeepseekTest {
     private static LlmProviderFactory realFactory() {
         LlmProviderFactory factory = new LlmProviderFactory();
         try {
-            setField(factory, "mockLlmProvider", new MockLlmProvider());
             OpenAiSdkProvider openAi = new OpenAiSdkProvider();
             // 生产为 Spring @Resource 注入；非 Spring 测试手动注入（openai-reasoning-field 配置，缺则
             // chatWithRaw 提取 reasoning 字段时 NPE）。NexusProperties 有默认值，无需 yml。

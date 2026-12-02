@@ -320,4 +320,134 @@ class SubagentToolTest {
             .as("async plan-mode agent 必须保留 ExitPlanMode（CC :88-93 优先于 async 过滤）")
             .contains(ToolNameConstants.EXIT_PLAN_MODE_TOOL_NAME);
     }
+
+    // ─────────────────────────── CC 2.1.334 c9t/u9t 入口侧全工具被禁拒启 ───────────────────────────
+
+    @Test
+    @DisplayName("CC c9t/u9t: 声明工具全被 whole-tool deny → 返回逐字错误且从 Available agents 列表隐藏")
+    void entryReject_allDeclaredToolsDenied_returnsExactErrorAndHidesFromAvailableAgents() throws Exception {
+        SubagentTool tool = new SubagentTool(
+            List.of(new StubTool("Bash"), new StubTool("Read")),
+            null, null, null, "gpt-4", "", null,
+            java.nio.file.Files.createTempDirectory("cc-entry-reject"), List.of());
+        tool.setJsonAgents(Map.of(
+            "only-bash", Map.of("description", "bash only", "prompt", "p", "tools", List.of("Bash")),
+            "partial-deny", Map.of("description", "bash and read", "prompt", "p", "tools", List.of("Bash", "Read")),
+            "empty-tools", Map.of("description", "empty", "prompt", "p", "tools", List.of()),
+            "all-tools", Map.of("description", "wildcard", "prompt", "p", "tools", List.of("*"))));
+
+        com.nexusai.application.agent.permission.PermissionRule denyBash =
+            new com.nexusai.application.agent.permission.PermissionRule(
+                com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS,
+                com.nexusai.application.agent.permission.PermissionBehavior.DENY,
+                com.nexusai.application.agent.permission.PermissionRuleValue.wholeTool("Bash"));
+        com.nexusai.application.agent.permission.PermissionRule askRead =
+            new com.nexusai.application.agent.permission.PermissionRule(
+                com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS,
+                com.nexusai.application.agent.permission.PermissionBehavior.ASK,
+                com.nexusai.application.agent.permission.PermissionRuleValue.wholeTool("Read"));
+        com.nexusai.application.agent.permission.ToolPermissionContext permCtx =
+            com.nexusai.application.agent.permission.ToolPermissionContext.of(
+                com.nexusai.application.agent.permission.PermissionMode.DEFAULT,
+                Map.of(),
+                Map.of(com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS, java.util.Set.of(denyBash)),
+                Map.of(com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS, java.util.Set.of(askRead)),
+                Map.of());
+        com.nexusai.application.agent.tool.ToolUseContext ctx =
+            com.nexusai.application.agent.tool.ToolUseContext.of(null, "sess-entry-reject")
+                .withPermissionContext(permCtx, com.nexusai.application.agent.permission.PermissionMode.DEFAULT)
+                .withAvailableTools(List.of(new StubTool("Bash"), new StubTool("Read")));
+
+        com.fasterxml.jackson.databind.node.ObjectNode denyCallInput =
+            com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("description", "run bash")
+                .put("prompt", "do work")
+                .put("subagent_type", "only-bash");
+        com.nexusai.application.agent.tool.ToolResult<?> rejected = tool.execute(
+            new com.nexusai.application.agent.tool.ToolUseBlock("call-1", "Agent", denyCallInput), ctx);
+
+        assertThat(com.nexusai.application.agent.tool.ToolResult.isErrorData(rejected.data())).isTrue();
+        assertThat(String.valueOf(rejected.data()))
+            .isEqualTo("Agent type 'only-bash' is unavailable because every tool it may use is denied by the current permission settings.");
+
+        com.fasterxml.jackson.databind.node.ObjectNode missingInput =
+            com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("description", "missing")
+                .put("prompt", "do work")
+                .put("subagent_type", "no-such-agent");
+        com.nexusai.application.agent.tool.ToolResult<?> notFound = tool.execute(
+            new com.nexusai.application.agent.tool.ToolUseBlock("call-2", "Agent", missingInput), ctx);
+
+        assertThat(String.valueOf(notFound.data()))
+            .doesNotContain("only-bash")
+            .contains("partial-deny", "empty-tools", "all-tools");
+    }
+
+    @Test
+    @DisplayName("CC c9t/oDt: 部分 deny / wildcard / 空列表 / built-in / plugin / content-only deny 均放行")
+    void everyDeclaredToolDenied_coversPartialWildcardEmptyBuiltInPluginAndContentRule() throws Exception {
+        SubagentTool tool = newTool(java.nio.file.Files.createTempDirectory("cc-entry-branches"));
+        java.lang.reflect.Method m = SubagentTool.class.getDeclaredMethod(
+            "everyDeclaredToolDenied",
+            AgentDefinition.class,
+            com.nexusai.application.agent.permission.ToolPermissionContext.class,
+            List.class);
+        m.setAccessible(true);
+
+        List<Tool> pool = List.of(new StubTool("Bash"), new StubTool("Read"));
+        com.nexusai.application.agent.permission.PermissionRule denyBashWhole =
+            new com.nexusai.application.agent.permission.PermissionRule(
+                com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS,
+                com.nexusai.application.agent.permission.PermissionBehavior.DENY,
+                com.nexusai.application.agent.permission.PermissionRuleValue.wholeTool("Bash"));
+        com.nexusai.application.agent.permission.PermissionRule askReadWhole =
+            new com.nexusai.application.agent.permission.PermissionRule(
+                com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS,
+                com.nexusai.application.agent.permission.PermissionBehavior.ASK,
+                com.nexusai.application.agent.permission.PermissionRuleValue.wholeTool("Read"));
+        com.nexusai.application.agent.permission.ToolPermissionContext permCtx =
+            com.nexusai.application.agent.permission.ToolPermissionContext.of(
+                com.nexusai.application.agent.permission.PermissionMode.DEFAULT,
+                Map.of(),
+                Map.of(com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS, java.util.Set.of(denyBashWhole)),
+                Map.of(com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS, java.util.Set.of(askReadWhole)),
+                Map.of());
+
+        AgentDefinition allDenied = AgentDefinition.CustomAgentDefinition
+            .builder("all-denied", "d", "userSettings", "p").tools(List.of("Bash")).build();
+        AgentDefinition partialDenied = AgentDefinition.CustomAgentDefinition
+            .builder("partial", "d", "userSettings", "p").tools(List.of("Bash", "Read")).build();
+        AgentDefinition wildcard = AgentDefinition.CustomAgentDefinition
+            .builder("wild", "d", "userSettings", "p").tools(List.of("*")).build();
+        AgentDefinition emptyList = AgentDefinition.CustomAgentDefinition
+            .builder("empty", "d", "userSettings", "p").tools(List.of()).build();
+        AgentDefinition omitted = AgentDefinition.CustomAgentDefinition
+            .builder("omitted", "d", "userSettings", "p").build();
+        AgentDefinition builtIn = AgentDefinition.BuiltInAgentDefinition
+            .builder("built", "d", (a, b) -> "p").tools(List.of("Bash")).build();
+        AgentDefinition plugin = AgentDefinition.PluginAgentDefinition
+            .builder("plug:helper", "d", "plug", "p").tools(List.of("Bash")).build();
+
+        assertThat((boolean) m.invoke(tool, allDenied, permCtx, pool)).isTrue();
+        assertThat((boolean) m.invoke(tool, partialDenied, permCtx, pool)).isFalse();
+        assertThat((boolean) m.invoke(tool, wildcard, permCtx, pool)).isFalse();
+        assertThat((boolean) m.invoke(tool, emptyList, permCtx, pool)).isFalse();
+        assertThat((boolean) m.invoke(tool, omitted, permCtx, pool)).isFalse();
+        assertThat((boolean) m.invoke(tool, builtIn, permCtx, pool)).isFalse();
+        assertThat((boolean) m.invoke(tool, plugin, permCtx, pool)).isFalse();
+
+        com.nexusai.application.agent.permission.PermissionRule denyBashContentOnly =
+            new com.nexusai.application.agent.permission.PermissionRule(
+                com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS,
+                com.nexusai.application.agent.permission.PermissionBehavior.DENY,
+                com.nexusai.application.agent.permission.PermissionRuleValue.withContent("Bash", "rm:*"));
+        com.nexusai.application.agent.permission.ToolPermissionContext contentOnlyCtx =
+            com.nexusai.application.agent.permission.ToolPermissionContext.of(
+                com.nexusai.application.agent.permission.PermissionMode.DEFAULT,
+                Map.of(),
+                Map.of(com.nexusai.application.agent.permission.PermissionRuleSource.USER_SETTINGS, java.util.Set.of(denyBashContentOnly)),
+                Map.of(),
+                Map.of());
+        assertThat((boolean) m.invoke(tool, allDenied, contentOnlyCtx, pool)).isFalse();
+    }
 }

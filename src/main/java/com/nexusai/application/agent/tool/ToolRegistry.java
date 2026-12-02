@@ -38,6 +38,13 @@ public class ToolRegistry {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final Map<String, Tool> tools = new LinkedHashMap<>();
+    /**
+     * [2026-12-02 用户裁定 D·启动竞态] 就绪闸 · Spring 生产实例在 {@link #init()}（ApplicationReadyEvent）
+     * 完成后 countDown；无 Spring 的测试实例（无参构造）立即就绪。首个请求在注册表未就绪时进 loop
+     * 会看到残缺工具池（首轮 15、1s 后 81），且人格 SubagentTool 静态桥断裂 ⇒ 白名单回落默认池。
+     * loop 首轮解析工具池前 {@link #awaitReady(long)} 等待本闸，保证「首轮即全量池 + 人格白名单生效」。
+     */
+    private final java.util.concurrent.CountDownLatch readyLatch = new java.util.concurrent.CountDownLatch(1);
     // 早期工具
     private List<Tool> earlyTools;
 
@@ -320,10 +327,33 @@ public class ToolRegistry {
         if (!tools.isEmpty()) {
             log.info("ToolRegistry: {} tools registered: {}", tools.size(), tools.keySet());
         }
+        // [D·启动竞态] 注册完成 → 放行首个请求的 awaitReady。
+        readyLatch.countDown();
     }
 
-    /** 无 Spring 场景用（测试）—— 后续手动 {@link #register}。 */
+    /** 无 Spring 场景用（测试）—— 后续手动 {@link #register}。测试实例无 init 流程，直接视为就绪。 */
     public ToolRegistry() {
+        readyLatch.countDown();
+    }
+
+    /**
+     * [2026-12-02 用户裁定 D·启动竞态] 等待注册表就绪（ApplicationReadyEvent 的 {@link #init()} 完成）。
+     *
+     * @param timeoutMs 最长等待毫秒
+     * @return true = 已就绪；false = 超时（调用方显式告警，不得静默）
+     */
+    public boolean awaitReady(long timeoutMs) {
+        try {
+            return readyLatch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return readyLatch.getCount() == 0;
+        }
+    }
+
+    /** 注册表是否已就绪（{@link #init()} 已完成，或测试实例）。 */
+    public boolean isReady() {
+        return readyLatch.getCount() == 0;
     }
 
     /**

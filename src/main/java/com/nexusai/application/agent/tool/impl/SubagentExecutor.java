@@ -2104,9 +2104,18 @@ public class SubagentExecutor {
         // useExactTools 继承父 tools/thinkingConfig/isNonInteractiveSession (runAgent.ts:500/668-669/682-683).
         boolean isForkPath = isForkAgentType(effectiveType) && forkParams != null;
         boolean useExactTools = isForkPath;
+        // 零工具拒启豁免（对齐 CC 2.1.334 ft 的 !qe / Gt!==undefined）：
+        //   fork 路径 = useExactTools（CC Gt 为 undefined）；resume 续跑 = agentIdOverride /
+        //   resumedMessages 非 null（CC qe=true, 有 recordedUuids）。复用既有 forkParams 信号，不新增字段。
+        boolean zeroToolRefusalExempt = isForkPath
+                || (forkParams != null
+                    && (forkParams.agentIdOverride() != null || forkParams.resumedMessages() != null));
 
         // ── Step 4: resolveAgentTools ──
-        List<Tool> resolvedTools = resolveAgentTools(agentDefinition);
+        // 条件性零工具拒启（对齐 CC 2.1.334 abs=363,553,002）：wildcard / 省略 tools / tools: [] /
+        //   父池空 / MCP 补齐后非空 均放行零工具启动；只有「显式按名且一个都没识别出」在
+        //   resolveAgentTools 或 Step 16（声明 mcpServers 时）拒启。
+        List<Tool> resolvedTools = resolveAgentTools(agentDefinition, zeroToolRefusalExempt);
 
         if (log.isDebugEnabled()) {
             log.debug("[SubagentExecutor] Step 4: 已解析 {} 个工具: {}",
@@ -2475,6 +2484,23 @@ public class SubagentExecutor {
         List<Tool> allTools = mergeToolsUniqByName(resolvedTools, agentMcpTools);
         log.info("[SubagentExecutor] Step 15-16: {} 已解析 + {} mcp = {} 总工具数 (按 name 去重)",
                 resolvedTools.size(), agentMcpTools.size(), allTools.size());
+        // P1回退（对齐 CC 2.1.334 abs=363,553,002）：MCP 合并后的终闸同样走条件性判定 —
+        //   wildcard / 省略 tools / tools: [] / 父池空 / MCP 补齐后非空 / fork-resume 豁免 全部放行；
+        //   只有「显式按名且没有任何名字产出工具」才拒启。allTools.isEmpty() 仅是廉价前置，判定在 helper 内。
+        if (allTools.isEmpty()) {
+            try {
+                boolean wildcard = agentDefinition.tools().isEmpty() || agentDefinition.usesAllTools();
+                refuseZeroToolsIfApplicable(agentDefinition, allTools,
+                        subagentToolRegistry.all(), wildcard, zeroToolRefusalExempt);
+            } catch (IllegalStateException ex) {
+                try {
+                    mcpCleanup.run();
+                } catch (Exception cleanupEx) {
+                    log.warn("[SubagentExecutor] 零工具拒启后清理 MCP 失败: {}", cleanupEx.getMessage());
+                }
+                throw ex;
+            }
+        }
 
         // ── Step 17: agentOptions 构造 ──
         // thinkingConfig: 对齐 CC runAgent.ts:682-684 — fork path (useExactTools) 继承父 thinkingConfig
@@ -4084,17 +4110,29 @@ public class SubagentExecutor {
      * @return 过滤 + 解析后的工具列表
      */
     List<Tool> resolveAgentTools(AgentDefinition agentDefinition) {
+        return resolveAgentTools(agentDefinition, false);
+    }
+
+    /**
+     * 条件性零工具拒启的可豁免入口（对齐 CC 2.1.334 abs=363,553,002 的 {@code !qe} 与
+     * {@code Gt!==undefined} 两个豁免项）。
+     *
+     * @param zeroToolRefusalExempt fork / resume 续跑路径：CC fork = useExactTools（Gt 为 undefined）、
+     *                             resume = 有 recordedUuids（qe=true），两者 ft 均不成立 ⇒ 不拒启
+     */
+    List<Tool> resolveAgentTools(AgentDefinition agentDefinition, boolean zeroToolRefusalExempt) {
         boolean isBuiltIn = "built-in".equals(agentDefinition.source());
         boolean isAsync = agentDefinition.background().orElse(false);
         PermissionMode permissionMode = resolvePermissionMode(agentDefinition);
+        List<Tool> allAvailable = subagentToolRegistry.all();
         // CC agentToolUtils.ts:140-147: filteredAvailableTools = filterToolsForAgent({tools, isBuiltIn, isAsync, permissionMode})
         //   + :150-160 disallowedTools 精确剔除 (filterToolsForAgent 第 5 参已含).
         List<Tool> filtered = AgentToolUtils.filterToolsForAgent(
-            subagentToolRegistry.all(), isBuiltIn, isAsync, permissionMode,
+            allAvailable, isBuiltIn, isAsync, permissionMode,
             agentDefinition.disallowedTools());
         // 专家点名的「默认禁用集」工具（CU/KB）不受 async 白名单裁剪
         filtered = AgentToolUtils.augmentAgentNamedDefaultDisabled(
-            subagentToolRegistry.all(), filtered,
+            allAvailable, filtered,
             agentDefinition.tools(), agentDefinition.disallowedTools());
 
         // CC :162-173 hasWildcard → return allowedAvailableTools (全量放行)
@@ -4104,6 +4142,11 @@ public class SubagentExecutor {
         //   双语义混淆) 已删 — 对齐 CC :162-173 两分支显式处理.
         boolean hasWildcard = agentDefinition.tools().isEmpty() || agentDefinition.usesAllTools();
         List<String> toolNames = agentDefinition.tools().orElse(List.of());
+        // 声明了 agent 级 mcpServers 时，最终集合可能由 Step 15-16 的 agentMcpTools 补齐，
+        //   因此本层不早拒，交由 Step 16 对合并后的最终工具集判定（CC 同样在合并后看 Et.length）。
+        boolean hasDeclaredMcpServers = agentDefinition.mcpServers()
+                .map(list -> !list.isEmpty())
+                .orElse(false);
         if (hasWildcard) {
             // [用户裁定 2026-11-15] 破坏性工具不得进通配池：通配子代理仍按 @ExclusiveTool 排除，
             //   只有 AgentDefinition.tools 逐名点名才可见（例如 feasibility-section-writer 点名检索工具）。
@@ -4117,6 +4160,10 @@ public class SubagentExecutor {
                 log.debug("[SubagentExecutor] 通配池隐藏 {} 个专属工具 agent={}",
                         filtered.size() - commonOnly.size(), agentDefinition.agentType());
             }
+            // CC 2.1.334 (abs=363,553,002): hasWildcard=true ⇒ 拒启条件不成立，父池/通配展开为空
+            //   也放行（允许零工具启动），不再用「最终集合为空」单独拒启。
+            refuseZeroToolsIfApplicable(agentDefinition, commonOnly, allAvailable, true,
+                    zeroToolRefusalExempt);
             return commonOnly;
         }
         // CC :175-216: by-name 解析 (availableToolMap 查表 + valid/invalid 拆分)
@@ -4124,7 +4171,132 @@ public class SubagentExecutor {
         for (String name : toolNames) {
             filtered.stream().filter(t -> name.equals(t.name())).findFirst().ifPresent(resolved::add);
         }
+        // 条件性零工具判定（对齐 CC 2.1.334 abs=363,553,002）：只有「显式按名、一个都没识别出、
+        //   父池非空」才拒启；显式空列表 tools: [] / 部分命中 / 父池为空均放行。
+        //   若声明了 agent 级 mcpServers，留到 Step 16 合并 agentMcpTools 后再复核。
+        if (resolved.isEmpty() && !hasDeclaredMcpServers) {
+            refuseZeroToolsIfApplicable(agentDefinition, resolved, allAvailable, false,
+                    zeroToolRefusalExempt);
+        }
         return resolved;
+    }
+
+    /**
+     * 条件性零工具拒启守卫 · 对齐 CC 2.1.334 (abs=363,553,002 / throw 363,553,521)。
+     *
+     * <pre>
+     * ft = tt !== "" &amp;&amp; Gt !== undefined &amp;&amp; !Gt.hasWildcard &amp;&amp; te.length &gt; 0 &amp;&amp; !qe
+     * </pre>
+     *
+     * <p>本仓对照口径：
+     * <ul>
+     *   <li>wildcard / 省略 tools / {@code ['*']} → 不拒启（CC hasWildcard=true）；</li>
+     *   <li>显式空列表 {@code tools: []} → 不拒启（逐条零次，invalid/unavailable 为空）；</li>
+     *   <li>父池为空 → 不拒启（CC {@code te.length>0} 不成立）；</li>
+     *   <li>有任一工具解析成功 → 不拒启（未识别名静默丢弃）；</li>
+     *   <li>续跑 / fork 精确工具 → 不拒启（CC {@code !qe} / {@code Gt!==undefined}）；</li>
+     *   <li>否则（显式按名全部没产出工具）→ 拒启，reason 段与 CC {@code tt} 同构：
+     *       {@code unrecognized [...]}（名不在池）+ {@code not available to subagents [...]}
+     *       （名在池但被权限/async 过滤）+ {@code recognized but matched no tools in this session [...]}
+     *       （CC validTools：语法可识别但本会话无匹配实例，本仓映射为 MCP 服务器级声明），
+     *       非空段以 "; " 连接。</li>
+     * </ul>
+     * 拒启时不因最终集合为空而泛化：wildcard/省略/[]/父池空一律允许零工具启动。
+     *
+     * @param resolvedTools 当前已解析出的工具（Step 16 调用时为 mcpServers 合并后的最终集合）
+     * @param allAvailable  父会话可用工具池（用于区分未识别名与被过滤名）
+     * @param wildcard      是否 wildcard 或省略 tools
+     * @param exempt        续跑 / fork 精确工具路径（CC qe / useExactTools）
+     */
+    private void refuseZeroToolsIfApplicable(AgentDefinition agentDefinition, List<Tool> resolvedTools,
+                                             List<Tool> allAvailable, boolean wildcard, boolean exempt) {
+        // CC hasWildcard=true ⇒ ft=false：wildcard / 省略 tools 全部放行。
+        if (wildcard) {
+            return;
+        }
+        List<String> toolNames = agentDefinition.tools().orElse(List.of());
+        // tools: [] 显式空列表：by-name 循环零次、invalid/unavailable 为空 ⇒ tt=""，放行。
+        if (toolNames.isEmpty()) {
+            return;
+        }
+        // 有任一工具解析成功（含 MCP 合并后非空）⇒ 放行，未识别名静默丢弃。
+        if (!resolvedTools.isEmpty()) {
+            return;
+        }
+        // 父池为空 ⇒ CC te.length>0 不成立，放行。
+        if (allAvailable.isEmpty()) {
+            return;
+        }
+        // CC !qe 与 Gt!==undefined：resume 续跑 / fork exact-tools 永不拒启。
+        if (exempt) {
+            return;
+        }
+        Set<String> poolNames = allAvailable.stream().map(Tool::name).collect(Collectors.toSet());
+        Set<String> unrecognized = new LinkedHashSet<>();
+        Set<String> unavailable = new LinkedHashSet<>();
+        Set<String> recognizedNoMatch = new LinkedHashSet<>();
+        for (String name : toolNames) {
+            if (poolNames.contains(name)) {
+                // 名在池中但没进 resolved：被权限 / async / plan 等过滤（CC unavailableTools）。
+                unavailable.add(name);
+            } else if (isMcpServerLevelSpec(name)) {
+                // CC validTools：MCP 服务器级声明（mcp__server / mcp__server__*）语法可识别，
+                //   但本会话池中没有该服务器产出的实例工具（CC abs=363,553,002 第三段）。
+                recognizedNoMatch.add(name);
+            } else {
+                unrecognized.add(name);
+            }
+        }
+        if (unrecognized.isEmpty() && unavailable.isEmpty() && recognizedNoMatch.isEmpty()) {
+            return;
+        }
+        List<String> segments = new ArrayList<>();
+        if (!unrecognized.isEmpty()) {
+            segments.add("unrecognized [" + String.join(", ", unrecognized) + "]");
+        }
+        if (!unavailable.isEmpty()) {
+            segments.add("not available to subagents [" + String.join(", ", unavailable) + "]");
+        }
+        if (!recognizedNoMatch.isEmpty()) {
+            segments.add("recognized but matched no tools in this session ["
+                    + String.join(", ", recognizedNoMatch) + "]");
+        }
+        String detail = String.join("; ", segments);
+        log.warn("[SubagentExecutor] 拒绝启动零工具子代理: agentType={} detail={}",
+                agentDefinition.agentType(), detail);
+        throw new IllegalStateException("Agent '" + agentDefinition.agentType()
+                + "' would be spawned with zero tools \u2014 refusing. "
+                + "Its tools list resolved to nothing: " + detail
+                + ". Fix the agent's tools frontmatter or pass a different subagent_type.");
+    }
+
+    /**
+     * 判断声明名是否为 MCP **服务器级**规格 · CC {@code IB} validTools 的识别来源之一。
+     *
+     * <p>CC 认 {@code mcp__<server>} 与 {@code mcp__<server>__*}（abs=363,634,858 的
+     * validTools 分支）；两者语法可识别，若该服务器在本会话没有产出任何工具实例，则落入
+     * CC 第三段 {@code recognized but matched no tools in this session}。
+     *
+     * <p>本仓工具池只有具体工具名 {@code mcp__<server>__<tool>}，没有服务器级声明的解析器，
+     * 故此处仅做**语法映射**：不展开服务器、不连 MCP，只把这类声明从 {@code unrecognized}
+     * 归入第三段（不编造不存在的解析能力）。CC 的另一 validTools 来源 {@code Agent(...)}
+     * 规格本仓无对应语法，不会出现，故不实现。
+     *
+     * @param name 声明的工具名
+     * @return true = 形如 {@code mcp__server} 或 {@code mcp__server__*}
+     */
+    private static boolean isMcpServerLevelSpec(String name) {
+        if (name == null || !name.startsWith("mcp__")) {
+            return false;
+        }
+        String server = name.substring("mcp__".length());
+        if (server.isEmpty() || "*".equals(server)) {
+            return false;
+        }
+        if (server.endsWith("__*")) {
+            return server.length() > "__*".length();
+        }
+        return !server.contains("__");
     }
 
     // ════════════════════════════════════════════════════════════════════════

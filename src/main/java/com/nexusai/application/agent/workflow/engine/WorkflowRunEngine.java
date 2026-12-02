@@ -167,7 +167,7 @@ public final class WorkflowRunEngine {
                 });
     }
 
-    /** 补发 terminal phase_done + emit run_done · 对齐 runWorkflow.ts:108-115 + 132-138。 */
+    /** 补发 terminal phase_done + emit run_done（所有终态均发 phase_done；run_done 收敛 RUNNING agents）· 对齐 runWorkflow.ts:108-115 + 132-138。 */
     private void emitTerminalAndDone(WorkflowPorts ports, String runId, EngineContext ctx,
                                      WorkflowRunResult result) {
         if (ctx.currentPhase() != null) {

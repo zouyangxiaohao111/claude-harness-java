@@ -103,6 +103,16 @@ public final class PostSamplingHookRegistry {
     }
 
     /**
+     * Test-only: 当前已注册 hook 数量（断言「未注册」用 · 对齐 clearAll 的测试用途）。
+     *
+     * <p>WHY: SM fail-safe 守护测试必须能区分「hook 已注册」与「hook 未注册」两种状态；
+     * 仅执行 executeAll 无法观测空注册表（无 hook 时 future 也正常完成）。
+     */
+    public static int registeredCount() {
+        return HOOKS.size();
+    }
+
+    /**
      * Execute all registered hooks in registration order (serial, isolated).
      *
      * <p>[IMP-HOOKS-S7] 语义与 CC {@code executePostSamplingHooks}（postSamplingHooks.ts:45-70）

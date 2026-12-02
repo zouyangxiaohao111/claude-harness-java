@@ -363,6 +363,10 @@ public class SwarmPermissionPoller {
             if (agentName == null || teamName == null) {
                 return;
             }
+            // 循环外取一次本 team 的 leader 名（缺省沿用 SwarmPermissionSync.TEAM_LEAD）
+            String resolvedLeader = SwarmPermissionSync.getLeaderName(teamName);
+            String expectedLeader = (resolvedLeader != null && !resolvedLeader.isBlank())
+                    ? resolvedLeader : SwarmPermissionSync.TEAM_LEAD;
             List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox(agentName, teamName);
             for (int i = 0; i < all.size(); i++) {
                 TeammateMailbox.TeammateMessage msg = all.get(i);
@@ -372,8 +376,14 @@ public class SwarmPermissionPoller {
                 TeammateMailbox.PermissionResponseMessage resp =
                         TeammateMailbox.isPermissionResponse(msg.text());
                 if (resp != null && hasPermissionCallback(resp.requestId())) {
-                    // 对齐 CC inProcessRunner.ts:403 markMessageAsReadByIndex（消费即已读）
+                    // 对齐 CC inProcessRunner.ts:403 先标读（消费）再校验信封来源
                     TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    if (!expectedLeader.equals(msg.from())) {
+                        log.warn("[SwarmPermissionPoller] 忽略非 leader 来源的 permission_response: "
+                                + "requestId={} from={} expected={}",
+                                resp.requestId(), msg.from(), expectedLeader);
+                        continue;
+                    }
                     boolean processed = processMailboxPermissionResponse(resp.requestId(),
                             "success".equals(resp.subtype()) ? "approved" : "rejected",
                             resp.error(),
@@ -389,11 +399,35 @@ public class SwarmPermissionPoller {
                         TeammateMailbox.isSandboxPermissionResponse(msg.text());
                 if (sandboxResp != null && hasSandboxPermissionCallback(sandboxResp.requestId())) {
                     TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    if (!expectedLeader.equals(msg.from())) {
+                        log.warn("[SwarmPermissionPoller] 忽略非 leader 来源的 sandbox_permission_response: "
+                                + "requestId={} from={} expected={}",
+                                sandboxResp.requestId(), msg.from(), expectedLeader);
+                        continue;
+                    }
                     processSandboxPermissionResponse(sandboxResp.requestId(), sandboxResp.host(), sandboxResp.allow());
                     if (log.isDebugEnabled()) {
                         log.debug("[SwarmPermissionPoller] mailbox sandbox 响应已处理 request={} allow={}",
                                 sandboxResp.requestId(), sandboxResp.allow());
                     }
+                    continue;
+                }
+                TeammateMailbox.ModeSetRequestMessage modeReq =
+                        TeammateMailbox.isModeSetRequest(msg.text());
+                if (modeReq != null) {
+                    TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    log.warn("[SwarmPermissionPoller] 显式丢弃 mode_set_request（CC 两侧拒绝，本仓显式丢弃）: "
+                            + "from={} envelopeFrom={} mode={}",
+                            modeReq.from(), msg.from(), modeReq.mode());
+                    continue;
+                }
+                TeammateMailbox.TeamPermissionUpdateMessage teamPermUpdate =
+                        TeammateMailbox.isTeamPermissionUpdate(msg.text());
+                if (teamPermUpdate != null) {
+                    TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    log.warn("[SwarmPermissionPoller] 显式丢弃 team_permission_update（CC 两侧拒绝，本仓显式丢弃）: "
+                            + "from={} toolName={} directoryPath={}",
+                            msg.from(), teamPermUpdate.toolName(), teamPermUpdate.directoryPath());
                 }
             }
         } catch (Exception e) {

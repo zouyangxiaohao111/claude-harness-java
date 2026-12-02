@@ -383,10 +383,13 @@ public class TeamController {
     /** (可选) DELETE /api/v1/teams/{teamName}/members/{agentId} → removeMemberByAgentId + 发布 member_left。 */
     @DeleteMapping("/{teamName}/members/{agentId}")
     public TeamDto removeMember(@PathVariable String teamName, @PathVariable String agentId) {
+        // [批单 D1] 手动删除动作开始时的当前时间快照，作为 onlyIfJoinedBefore 守卫：
+        // joinedAt >= deleteSnapshotMs 表示成员在删除动作开始后刚重新加入/resume，跳过删除。
+        long deleteSnapshotMs = System.currentTimeMillis();
         if (!teamHelpers.teamExists(teamName)) {
             throw new NotFoundException("Team " + teamName + " not found");
         }
-        if (!teamHelpers.removeMemberByAgentId(teamName, agentId)) {
+        if (!teamHelpers.removeMemberByAgentId(teamName, agentId, deleteSnapshotMs)) {
             throw new NotFoundException("Member " + agentId + " not in team " + teamName);
         }
         teamStatusPublisher.publish(teamName, "member_left");

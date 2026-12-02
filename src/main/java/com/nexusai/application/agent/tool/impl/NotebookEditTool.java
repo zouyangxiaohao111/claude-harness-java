@@ -12,6 +12,7 @@ import com.nexusai.application.agent.tool.ToolResult;
 import com.nexusai.application.agent.tool.ToolResultBlockParam;
 import com.nexusai.application.agent.tool.ToolUseBlock;
 import com.nexusai.application.agent.tool.ToolUseContext;
+import com.nexusai.infra.util.AtomicFileWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -20,7 +21,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -411,14 +411,13 @@ public class NotebookEditTool implements Tool {
                 }
             }
 
-            // 写回 · 对齐 CC :429-432（jsonStringify indent=1 + writeTextContent；不 createDirectories，
-            //   缺文件由 validateInput errorCode 1 拒绝，无新建目录副作用）。
+            // 写回 · 对齐 CC :429-432（jsonStringify indent=1 + writeTextContent 原子写；不 createDirectories，
+            //   缺文件由 validateInput errorCode 1 拒绝，无新建目录副作用；不承诺内容语义完整）。
             String updatedContent = om.writer(
                     new com.fasterxml.jackson.core.util.DefaultPrettyPrinter()
                         .withObjectIndenter(new com.fasterxml.jackson.core.util.DefaultIndenter(" ", "\n")))
                     .writeValueAsString(notebook);
-            Files.writeString(path, updatedContent,
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            AtomicFileWriter.writeUtf8(path, updatedContent);
 
             // readFileState.set（CC :437-442）：写后 mtime + offset/limit=undefined →
             //   破坏 ReadFileTool dedup（Read→NotebookEdit→Read 同毫秒返回 file_unchanged stub 问题）。

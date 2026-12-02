@@ -3321,6 +3321,16 @@ public class LlmAgentLoop implements AgentLoop {
         // prompt 不走队列, 直接进 messages)。注：LlmAgentLoop 实例字段 notificationQueue 无 Spring
         // 生产方, 必须用 ctx.notificationQueue() (AgentLoopContextFactory 注入) 判定 → 入队逻辑
         // 移在 mainCtx 构建后 (见下)。
+        // [2026-12-02 用户裁定 D·启动竞态] 首轮解析工具池 / 人格白名单前，等待 ToolRegistry.init()
+        //   （ApplicationReadyEvent）完成：否则首轮看到残缺池（tools=15，1s 后 81），且此时
+        //   SubagentTool 可能尚未进 registry ⇒ 下方静态桥 staticSubagentTool 为空 ⇒ 人格白名单
+        //   回落默认池（全量工具暴露给模型）。就绪后再打印 run start，tools=N 即稳定全量。
+        if (toolRegistry != null && !toolRegistry.isReady()) {
+            long waitStart = System.currentTimeMillis();
+            boolean ready = toolRegistry.awaitReady(60_000L);
+            log.info("[LlmAgentLoop] 等待工具注册表就绪: ok={} 等待={}ms tools={}",
+                ready, System.currentTimeMillis() - waitStart, toolRegistry.size());
+        }
         log.info("LlmAgentLoop.run start: model={} prompt={}chars tools={} maxTurns={} querySource={}",
             modelName, userPrompt.length(), toolRegistry != null ? toolRegistry.size() : 0,
             maxTurns, querySource);

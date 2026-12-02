@@ -551,10 +551,14 @@ public final class SwarmPermissionSync {
             message.put("input", request.input() != null ? request.input() : Map.of());
             message.put("permission_suggestions",
                     request.permissionSuggestions() != null ? request.permissionSuggestions() : List.of());
-            TeammateMailbox.writeToMailbox(leaderName,
+            boolean written = TeammateMailbox.writeToMailbox(leaderName,
                     TeammateMailbox.TeammateMessage.of(request.workerName(),
                             JSON.writeValueAsString(message), TeammateMailbox.isoNow(), request.workerColor()),
                     request.teamName());
+            if (!written) {
+                log.warn("[SwarmPermissionSync] 发权限请求写盘失败 id={} leader={}", request.id(), leaderName);
+                return false;
+            }
             if (log.isDebugEnabled()) {
                 log.debug("[SwarmPermissionSync] 已发权限请求 {} 到 leader {} via mailbox",
                         request.id(), leaderName);
@@ -592,10 +596,14 @@ public final class SwarmPermissionSync {
             String senderName = TaskSystemConfig.getAgentName() != null
                     && !TaskSystemConfig.getAgentName().isBlank()
                     ? TaskSystemConfig.getAgentName() : TEAM_LEAD;
-            TeammateMailbox.writeToMailbox(workerName,
+            boolean written = TeammateMailbox.writeToMailbox(workerName,
                     TeammateMailbox.TeammateMessage.of(senderName,
                             JSON.writeValueAsString(message), TeammateMailbox.isoNow(), null),
                     team);
+            if (!written) {
+                log.warn("[SwarmPermissionSync] 发权限响应写盘失败 id={} worker={}", requestId, workerName);
+                return false;
+            }
             if (log.isDebugEnabled()) {
                 log.debug("[SwarmPermissionSync] 已发权限响应 {} 到 worker {} via mailbox", requestId, workerName);
             }
@@ -642,10 +650,14 @@ public final class SwarmPermissionSync {
             }
             message.put("hostPattern", Map.of("host", host));
             message.put("createdAt", System.currentTimeMillis());
-            TeammateMailbox.writeToMailbox(leaderName,
+            boolean written = TeammateMailbox.writeToMailbox(leaderName,
                     TeammateMailbox.TeammateMessage.of(workerName,
                             JSON.writeValueAsString(message), TeammateMailbox.isoNow(), workerColor),
                     team);
+            if (!written) {
+                log.warn("[SwarmPermissionSync] 发 sandbox 权限请求写盘失败 id={} leader={}", requestId, leaderName);
+                return false;
+            }
             return true;
         } catch (Exception e) {
             log.error("[SwarmPermissionSync] 发 sandbox 权限请求失败 id={}: {}", requestId, e.toString());
@@ -670,10 +682,14 @@ public final class SwarmPermissionSync {
             String senderName = TaskSystemConfig.getAgentName() != null
                     && !TaskSystemConfig.getAgentName().isBlank()
                     ? TaskSystemConfig.getAgentName() : TEAM_LEAD;
-            TeammateMailbox.writeToMailbox(workerName,
+            boolean written = TeammateMailbox.writeToMailbox(workerName,
                     TeammateMailbox.TeammateMessage.of(senderName,
                             JSON.writeValueAsString(message), TeammateMailbox.isoNow(), null),
                     team);
+            if (!written) {
+                log.warn("[SwarmPermissionSync] 发 sandbox 权限响应写盘失败 id={} worker={}", requestId, workerName);
+                return false;
+            }
             return true;
         } catch (Exception e) {
             log.error("[SwarmPermissionSync] 发 sandbox 权限响应失败 id={}: {}", requestId, e.toString());

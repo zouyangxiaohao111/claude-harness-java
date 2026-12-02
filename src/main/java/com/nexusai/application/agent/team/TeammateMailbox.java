@@ -12,12 +12,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
@@ -26,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Predicate;
 
 /**
@@ -225,20 +229,21 @@ public final class TeammateMailbox {
      * <ol>
      *   <li>ensureInboxDir（:139，mkdir 失败传播）</li>
      *   <li>getInboxPath（:141）</li>
-     *   <li>原子建文件 {@code '[]'} flag 'wx'（:150-161）：EEXIST 忽略；其他错误 logError 后 <b>return</b>（不写）</li>
+     *   <li>原子建文件 {@code '[]'} flag 'wx'（:150-161）：EEXIST 忽略；其他错误 logError 后返回 {@code false}</li>
      *   <li>锁 {@code {inbox}.lock}（:165-169，LOCK_OPTIONS retries 10/min 5ms/max 100ms，teammateMailbox.ts:35-41；
      *       Java 复用 {@link TaskLock#withFileLockAndReturn} 的 NIO 文件锁 + 指数退避，锁文件同为
      *       {@code {inbox}.json.lock}）</li>
      *   <li>锁内 re-read 最新消息（:171）→ push {@code {...message, read:false}}（:173-176）
      *       → jsonStringify(messages, null, 2) 写回（:179-180）</li>
-     *   <li>锁/IO 错误 logError 不抛（:184-187）</li>
+     *   <li>锁/IO 错误 logError 并返回 {@code false}（[批单 F1] 失败可感知）</li>
      * </ol>
      *
      * @param recipientName 收件 agent 名（非 UUID）
      * @param message       待写消息（read 字段被强制覆盖为 false）
      * @param teamName      team 名（TaskUpdate 传 taskListId 按任务列表分箱；空则按 CC 回退链）
+     * @return {@code true} 写入落盘成功；{@code false} 创建文件或锁/IO 写入失败（已记 error 日志）
      */
-    public static void writeToMailbox(String recipientName, TeammateMessage message, String teamName) {
+    public static boolean writeToMailbox(String recipientName, TeammateMessage message, String teamName) {
         ensureInboxDir(teamName);
 
         Path inboxPath = getInboxPath(recipientName, teamName);
@@ -256,31 +261,31 @@ public final class TeammateMailbox {
         } catch (FileAlreadyExistsException e) {
             // EEXIST：inbox 文件已存在，正常继续（CC :157-159 忽略）
         } catch (IOException e) {
-            // CC :160-161：非 EEXIST 错误 logError 后 return（不写消息）
+            // 非 EEXIST 错误：记 error 日志并返回 false，让调用方感知写盘失败
             log.error("[TeammateMailbox] writeToMailbox: 创建 inbox 文件异常, recipient={}, path={}",
                 recipientName, inboxPath, e);
-            return;
+            return false;
         }
 
         try {
-            // 锁内 re-read → push read:false → 2 空格缩进 JSON 写回（CC :165-181）
-            TaskLock.withFileLockAndReturn(inboxPath, () -> {
+            // 锁内 re-read → push read:false → 2 空格缩进 JSON 原子写回（CC :165-181）
+            boolean written = Boolean.TRUE.equals(TaskLock.withFileLockAndReturn(inboxPath, () -> {
                 List<TeammateMessage> messages = new ArrayList<>(readMailbox(recipientName, teamName));
                 // 对齐 CC :173-176 {...message, read:false}
                 messages.add(new TeammateMessage(message.from(), message.text(), message.timestamp(),
                     false, message.color(), message.summary()));
-                try {
-                    writeMessages(inboxPath, messages);
-                } catch (IOException e) {
-                    // Supplier 不能抛受检异常；包装为未受检，由下方 catch(Exception) 统一 logError 不抛（CC :184-187）
-                    throw new UncheckedIOException("teammate inbox 写回失败: " + inboxPath, e);
-                }
-                return null;
-            });
+                return writeMessages(inboxPath, messages);
+            }));
+            if (!written) {
+                log.error("[TeammateMailbox] writeToMailbox 原子写回失败: recipient={}, from={}, path={}",
+                    recipientName, message.from(), inboxPath);
+            }
+            return written;
         } catch (Exception e) {
-            // CC :184-187：锁失败/IO 失败 logError，不抛
+            // 锁失败/IO 失败记 error 日志并返回 false，让调用方感知写盘失败
             log.error("[TeammateMailbox] writeToMailbox 失败: recipient={}, from={}, path={}",
                 recipientName, message.from(), inboxPath, e);
+            return false;
         }
     }
 
@@ -397,11 +402,10 @@ public final class TeammateMailbox {
                 // 对齐 CC :245-247 messages[index] = {...message, read:true}
                 messages.set(messageIndex, new TeammateMessage(target.from(), target.text(), target.timestamp(),
                     true, target.color(), target.summary()));
-                try {
-                    writeMessages(inboxPath, messages);
-                } catch (IOException e) {
-                    // Supplier 不能抛受检异常；包装为未受检，由下方 catch(Exception) 统一 logError 不抛（CC :256-259）
-                    throw new UncheckedIOException("teammate inbox 标已读写回失败: " + inboxPath, e);
+                if (!writeMessages(inboxPath, messages)) {
+                    log.error("[TeammateMailbox] markMessageAsReadByIndex 原子写回失败: agent={}, index={}, path={}",
+                        agentName, messageIndex, inboxPath);
+                    return null;
                 }
                 if (log.isDebugEnabled()) {
                     log.debug("[TeammateMailbox] markMessageAsReadByIndex: 已标记消息已读, agent={}, index={}",
@@ -446,10 +450,10 @@ public final class TeammateMailbox {
                     .map(m -> new TeammateMessage(m.from(), m.text(), m.timestamp(),
                         true, m.color(), m.summary()))
                     .toList();
-                try {
-                    writeMessages(inboxPath, updated);
-                } catch (IOException e) {
-                    throw new UncheckedIOException("teammate inbox 全量标已读写回失败: " + inboxPath, e);
+                if (!writeMessages(inboxPath, updated)) {
+                    log.error("[TeammateMailbox] markMessagesAsRead 原子写回失败: agent={}, path={}",
+                        agentName, inboxPath);
+                    return null;
                 }
                 if (log.isDebugEnabled()) {
                     log.debug("[TeammateMailbox] markMessagesAsRead: 已标记全部消息已读, agent={}, count={}",
@@ -523,10 +527,10 @@ public final class TeammateMailbox {
                             true, m.color(), m.summary())
                         : m)
                     .toList();
-                try {
-                    writeMessages(inboxPath, updated);
-                } catch (IOException e) {
-                    throw new UncheckedIOException("teammate inbox 谓词标已读写回失败: " + inboxPath, e);
+                if (!writeMessages(inboxPath, updated)) {
+                    log.error("[TeammateMailbox] markMessagesAsReadByPredicate 原子写回失败: agent={}, path={}",
+                        agentName, inboxPath);
+                    return null;
                 }
                 if (log.isDebugEnabled()) {
                     log.debug("[TeammateMailbox] markMessagesAsReadByPredicate: 谓词命中消息已标已读, agent={}, total={}",
@@ -575,10 +579,75 @@ public final class TeammateMailbox {
         return String.join("\n\n", rendered);
     }
 
-    private static void writeMessages(Path inboxPath, List<TeammateMessage> messages) throws IOException {
+    private static final int ATOMIC_WRITE_MAX_RETRIES = 5;
+    private static final long ATOMIC_WRITE_RETRY_SLEEP_MS = 1L;
+
+    /**
+     * 原子写回 inbox JSON（同目录非 *.json 临时文件 + ATOMIC_MOVE 替换，Windows 下对
+     * AccessDeniedException / FileSystemException 最多重试 5 次，禁止降级为裸 REPLACE_EXISTING）。
+     */
+    private static boolean writeMessages(Path inboxPath, List<TeammateMessage> messages) {
         // 对齐 CC jsonStringify(messages, null, 2)（:180）：2 空格缩进（Jackson 默认 pretty printer）
-        String json = JSON.writerWithDefaultPrettyPrinter().writeValueAsString(messages);
-        Files.writeString(inboxPath, json, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+        String json;
+        try {
+            json = JSON.writerWithDefaultPrettyPrinter().writeValueAsString(messages);
+        } catch (IOException e) {
+            log.error("[TeammateMailbox] writeMessages 序列化失败: path={}", inboxPath, e);
+            return false;
+        }
+        long pid = ProcessHandle.current().pid();
+        for (int attempt = 0; attempt <= ATOMIC_WRITE_MAX_RETRIES; attempt++) {
+            // 同目录建临时文件，后缀 .tmp（不匹配 *.json，防止被当 inbox 读）
+            Path tmp = inboxPath.resolveSibling(
+                inboxPath.getFileName() + "." + pid + "."
+                    + Long.toHexString(ThreadLocalRandom.current().nextLong()) + ".tmp");
+            try {
+                Files.writeString(tmp, json, StandardCharsets.UTF_8);
+                Files.move(tmp, inboxPath,
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                return true;
+            } catch (AccessDeniedException e) {
+                if (attempt == ATOMIC_WRITE_MAX_RETRIES) {
+                    log.error("[TeammateMailbox] writeMessages 原子替换拒绝访问（已重试 {} 次）: path={}",
+                        ATOMIC_WRITE_MAX_RETRIES, inboxPath, e);
+                    return false;
+                }
+                if (!sleepBeforeAtomicWriteRetry()) {
+                    log.error("[TeammateMailbox] writeMessages 重试被中断: path={}", inboxPath, e);
+                    return false;
+                }
+            } catch (FileSystemException e) {
+                if (attempt == ATOMIC_WRITE_MAX_RETRIES) {
+                    log.error("[TeammateMailbox] writeMessages 原子替换失败（已重试 {} 次）: path={}",
+                        ATOMIC_WRITE_MAX_RETRIES, inboxPath, e);
+                    return false;
+                }
+                if (!sleepBeforeAtomicWriteRetry()) {
+                    log.error("[TeammateMailbox] writeMessages 重试被中断: path={}", inboxPath, e);
+                    return false;
+                }
+            } catch (IOException e) {
+                log.error("[TeammateMailbox] writeMessages 写入失败: path={}", inboxPath, e);
+                return false;
+            } finally {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 成功路径下 tmp 已移走；失败路径尽力清理残留临时文件
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean sleepBeforeAtomicWriteRetry() {
+        try {
+            Thread.sleep(ATOMIC_WRITE_RETRY_SLEEP_MS);
+            return true;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -619,11 +688,13 @@ public final class TeammateMailbox {
      * @param completedTaskId CC original: completedTaskId (:402) — 完成任务 ID
      * @param completedStatus CC original: completedStatus (:403) — 'resolved'|'blocked'|'failed'
      * @param failureReason  CC original: failureReason (:404) — 失败原因
+     * @param result         [批单 D5] CC 2.1.334 Yto/qXn result — 本轮产出结果（旧 JSON 无该字段时为 null）
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record IdleNotificationMessage(String type, String from, String timestamp,
                                           String idleReason, String summary, String completedTaskId,
-                                          String completedStatus, String failureReason) {
+                                          String completedStatus, String failureReason,
+                                          String result) {
     }
 
     /**
@@ -632,8 +703,18 @@ public final class TeammateMailbox {
      */
     public static IdleNotificationMessage createIdleNotification(String agentId, String idleReason,
             String summary, String completedTaskId, String completedStatus, String failureReason) {
+        return createIdleNotification(agentId, idleReason, summary, completedTaskId,
+            completedStatus, failureReason, null);
+    }
+
+    /**
+     * [批单 D5] 构造含 result 的 idle 通知消息 · 对齐 CC 2.1.334 Yto/qXn。
+     */
+    public static IdleNotificationMessage createIdleNotification(String agentId, String idleReason,
+            String summary, String completedTaskId, String completedStatus, String failureReason,
+            String result) {
         return new IdleNotificationMessage("idle_notification", agentId, isoNow(),
-            idleReason, summary, completedTaskId, completedStatus, failureReason);
+            idleReason, summary, completedTaskId, completedStatus, failureReason, result);
     }
 
     /** 解析消息文本是否为 idle 通知 · 对齐 CC teammateMailbox.ts:435-447 isIdleNotification。 */
@@ -652,7 +733,8 @@ public final class TeammateMailbox {
                     textOrNull(p, "summary"),
                     textOrNull(p, "completedTaskId"),
                     textOrNull(p, "completedStatus"),
-                    textOrNull(p, "failureReason"));
+                    textOrNull(p, "failureReason"),
+                    textOrNull(p, "result"));
             }
         } catch (Exception e) {
             // 非 JSON / 非 idle_notification → null（CC :443-446 catch）

@@ -19,6 +19,7 @@ import com.nexusai.application.agent.team.InProcessTeammateTaskState;
 import com.nexusai.application.agent.team.SpawnInProcess;
 import com.nexusai.application.agent.team.TeamHelpers;
 import com.nexusai.application.agent.team.TeammateIdentity;
+import com.nexusai.application.agent.team.TeammateMailbox;
 import com.nexusai.application.agent.tool.AbortController;
 import com.nexusai.application.agent.tool.AgentToolResult;
 import com.nexusai.application.agent.tool.ToolUseBlock;
@@ -44,16 +45,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * B2 · SendMessageTool 的 teammate 分支：live → 入队到常驻 wait 循环（下一 tool 轮消费），
- * 退役 → in-process 重拉，未知名 → not-found；⛔ 任何一条都不写 teammate 文件邮箱。
- *
- * <p>WHY（验证意图）：teammate 的唯一消费点是
- * {@link AutonomousAgentLoop#waitForNextPromptOrShutdown()} 的第 1 优先级
- * {@code pendingUserMessages}（公共入口 {@link AutonomousAgentLoop#injectUserMessage}）。
- * 若把消息写进 {@link AgentNameRegistry} 待办队列（子代理才 drain），teammate 永远看不到
- * ——「入队成功、消息静默滞留」。本用例直接断言消息进了 loop 的镜像、且 inbox 文件不存在。
+ * B2 + S1/S3 · SendMessageTool 的 teammate 分支：
+ * <ul>
+ *   <li>live → 写入收件 teammate 文件 inbox（原始 content，由 500ms 轮询消费，不双写内存队列）；</li>
+ *   <li>退役 → relaunch 前清理 stale 协议帧（保留普通消息）+ in-process 重拉；</li>
+ *   <li>未知名 → not-found；team-lead → 保留 lead inbox 语义。</li>
+ * </ul>
  */
-@DisplayName("SendMessageTool · teammate 路由与投递（队列 / 重拉 / 不写邮箱）")
+@DisplayName("SendMessageTool · teammate 路由与投递（inbox 持久化 / 重拉清 stale / 失败不谎报）")
 class SendMessageToolTeammateTest {
 
     private static final String TEAM = "research-team";
@@ -115,8 +114,8 @@ class SendMessageToolTeammateTest {
     }
 
     @Test
-    @DisplayName("live teammate → 入队到 wait 循环（下一 tool 轮），不写 inbox、不写子代理队列")
-    void liveTeammate_queuesToNextToolRound_notMailbox() throws Exception {
+    @DisplayName("live teammate → 写原始 content 落文件 inbox，不注入内存队列、不写子代理队列")
+    void liveTeammate_writesRawContentToInbox_noMemoryDoubleDelivery() throws Exception {
         AgentToolResult<?> result = tool.execute(block("mate", "hello mate", "greeting"),
             teamCtx(teamContext()));
 
@@ -127,12 +126,89 @@ class SendMessageToolTeammateTest {
         assertThat(out.get("message").asText()).isEqualTo(
             "Message queued for delivery to mate at its next tool round.");
 
+        assertThat(inboxPath("mate")).as("运行中 teammate 投递必须落文件 inbox").exists();
+        List<TeammateMailbox.TeammateMessage> inbox = TeammateMailbox.readMailbox("mate", TEAM);
+        assertThat(inbox).hasSize(1);
+        TeammateMailbox.TeammateMessage msg = inbox.get(0);
+        assertThat(msg.from()).isEqualTo("team-lead");
+        assertThat(msg.text()).as("写原始 content，不得在发送侧预先包裹 <teammate-message>")
+            .isEqualTo("hello mate");
+        assertThat(msg.summary()).isEqualTo("greeting");
+        assertThat(msg.read()).isFalse();
+
         assertThat(loop.messages())
-            .as("消息必须进入 teammate wait 循环的 pendingUserMessages 镜像")
-            .anyMatch(m -> m.contains("<teammate-message") && m.contains("hello mate"));
-        assertThat(inboxPath("mate")).as("teammate 投递不得再写文件邮箱").doesNotExist();
+            .as("不得同时注入内存 pendingUserMessages，避免双投")
+            .isEmpty();
         assertThat(agents.hasPending(AGENT_ID))
             .as("不得双写 AgentNameRegistry 队列（teammate 无消费者）").isFalse();
+    }
+
+    @Test
+    @DisplayName("live teammate inbox 写入失败 → 返回可重试错误（nothing was queued），不报成功、不注入内存")
+    void liveTeammate_inboxWriteFailure_returnsRetryableErrorNothingQueued() throws Exception {
+        // 用非空目录占住 inbox 文件路径，使 writeToMailbox 原子替换必然失败
+        Path blockedInbox = inboxPath("mate");
+        Files.createDirectories(blockedInbox);
+        Files.writeString(blockedInbox.resolve("blocker"), "occupied");
+
+        AgentToolResult<?> result = tool.execute(block("mate", "hello mate", "greeting"),
+            teamCtx(teamContext()));
+
+        JsonNode out = json.readTree(String.valueOf(result.data()));
+        assertThat(out.get("success").asBoolean())
+            .as("writeToMailbox 失败绝不得返回成功").isFalse();
+        assertThat(out.get("message").asText())
+            .as("错误语义必须明确 nothing was queued 供调用方重试")
+            .contains("nothing was queued");
+        assertThat(loop.messages())
+            .as("写盘失败时不得回落内存注入")
+            .isEmpty();
+    }
+
+    @Test
+    @DisplayName("退役 teammate → resume 前清理 inbox stale 协议帧，保留未读普通消息")
+    void retiredTeammate_resumePrunesStaleProtocolFramesAndKeepsPlainMessages() throws Exception {
+        String[] staleFrames = {
+            "{\"type\":\"permission_request\",\"request_id\":\"p1\"}",
+            "{\"type\":\"permission_response\",\"request_id\":\"p1\",\"subtype\":\"success\"}",
+            "{\"type\":\"shutdown_request\",\"requestId\":\"s1\",\"from\":\"team-lead\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}",
+            "{\"type\":\"shutdown_approved\",\"requestId\":\"s1\",\"from\":\"mate\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}",
+            "{\"type\":\"shutdown_rejected\",\"requestId\":\"s2\",\"from\":\"mate\",\"reason\":\"busy\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}",
+            "{\"type\":\"plan_approval_request\",\"requestId\":\"pl1\"}",
+            "{\"type\":\"plan_approval_response\",\"requestId\":\"pl1\",\"approve\":true}",
+            "{\"type\":\"mode_set_request\",\"mode\":\"default\",\"from\":\"team-lead\"}",
+            "{\"type\":\"team_permission_update\",\"toolName\":\"Bash\"}",
+            "{\"type\":\"teammate_terminated\",\"agentId\":\"mate@research-team\"}"
+        };
+        for (String frame : staleFrames) {
+            TeammateMailbox.writeToMailbox("mate",
+                TeammateMailbox.TeammateMessage.of("team-lead", frame, TeammateMailbox.isoNow(), null),
+                TEAM);
+        }
+        TeammateMailbox.writeToMailbox("mate",
+            TeammateMailbox.TeammateMessage.of("team-lead", "keep this plain message", TeammateMailbox.isoNow(), null),
+            TEAM);
+
+        BackgroundTaskRunner runner = mock(BackgroundTaskRunner.class);
+        when(runner.getTask(AGENT_ID)).thenReturn(Optional.empty());
+        tool.setBackgroundTaskRunner(runner);
+        agents.retireAgent(SELF, "mate", AGENT_ID, "completed", null);
+
+        AgentToolResult<?> result = tool.execute(block("mate", "continue please", "continue"),
+            teamCtx(teamContext()));
+
+        JsonNode out = json.readTree(String.valueOf(result.data()));
+        assertThat(out.get("success").asBoolean()).isTrue();
+
+        List<TeammateMailbox.TeammateMessage> after = TeammateMailbox.readMailbox("mate", TEAM);
+        assertThat(after).hasSize(staleFrames.length + 1);
+        List<TeammateMailbox.TeammateMessage> unreadAfter = after.stream()
+            .filter(m -> !m.read())
+            .toList();
+        assertThat(unreadAfter)
+            .as("stale 协议帧必须全部标已读，仅保留普通消息未读供恢复后的 runner 消费")
+            .extracting(TeammateMailbox.TeammateMessage::text)
+            .containsExactly("keep this plain message");
     }
 
     @Test

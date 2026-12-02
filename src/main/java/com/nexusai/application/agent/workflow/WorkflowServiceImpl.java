@@ -12,6 +12,7 @@ import com.nexusai.application.agent.workflow.progress.ProgressStore;
 import com.nexusai.application.agent.workflow.progress.RunProgress;
 import com.nexusai.application.agent.workflow.script.ScriptError;
 import com.nexusai.application.agent.workflow.script.WorkflowScriptParser;
+import com.nexusai.infra.exception.NotFoundException;
 import jakarta.annotation.Nullable;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
@@ -22,8 +23,10 @@ import org.springframework.stereotype.Component;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * WorkflowService 实现（makeService 等价 + Spring 进程单例）· CC original: {@code makeService}
@@ -74,6 +77,10 @@ public final class WorkflowServiceImpl implements WorkflowService {
     private final WorkflowScriptParser parser;
     /** detached 执行引擎（W-1c）。 */
     private final WorkflowRunEngine runEngine;
+    /** runId -> 发起会话 ID（跨会话隔离与 run_done state.json 盖章用）。 */
+    private final Map<String, String> runOwnerSessions = new ConcurrentHashMap<>();
+    /** runId -> 发起会话项目 runsDir（统一 script.js 与 state.json 落盘目录）。 */
+    private final Map<String, String> runDirsByRunId = new ConcurrentHashMap<>();
 
     /**
      * loadPersistedRuns 进程单例 flag · CC original: {@code persistedLoaded} (service.ts:183)。
@@ -122,10 +129,11 @@ public final class WorkflowServiceImpl implements WorkflowService {
         this.runsDirResolver = Objects.requireNonNull(runsDirResolver, "runsDirResolver");
         this.bus = bus;
         this.notificationQueue = notificationQueue;
-        // [批 3c] WorkflowRunPersistence 仍持无参 Supplier：其唯一 runsDir 消费点是
-        //   attachRunStatePersistence 的 run_done 总线订阅者（任意线程，手上无会话）→ 显式 null
-        //   → 进程默认。见该类 javadoc「已知边界」。
-        this.persistence = new WorkflowRunPersistence(() -> runsDirResolver.apply(null));
+        // 按 runId 路由至发起会话项目的 runsDir 并补齐 ownerSessionId，消除 script.js 与 state.json 目录分裂
+        this.persistence = new WorkflowRunPersistence(this::resolveRunsDirForRun, runOwnerSessions::get);
+        if (ports instanceof WorkflowPortsImpl portsImpl) {
+            portsImpl.setRunRunsDirResolver(this::resolveJournalRunsDirForRun);
+        }
         this.parser = new WorkflowScriptParser();
         this.runEngine = new WorkflowRunEngine();
         // 构造后接线（service.ts:103-109）：仅生产路径（bus/queue 非 null）
@@ -202,6 +210,15 @@ public final class WorkflowServiceImpl implements WorkflowService {
                 input.name(), input.scriptPath(), input.resumeFromRunId(), input.maxConcurrency(),
                 ctx != null ? ctx.sessionId() : null, projectRoot);
         try {
+            String ownerSessionId = (ctx != null && ctx.sessionId() != null && !ctx.sessionId().isBlank())
+                    ? ctx.sessionId()
+                    : null;
+            String resumeFromRunId = input.resumeFromRunId();
+            if (resumeFromRunId != null && (resumeFromRunId.isBlank() || ownerSessionId == null)) {
+                log.warn("WorkflowService.launch resume 拒绝：runId={} 缺少有效 sessionId（404）", resumeFromRunId);
+                throw new NotFoundException("Workflow run not found: " + resumeFromRunId);
+            }
+
             // [P10a · D3] 项目根**只解析一次**：调用方（工具入口）给了就用它，否则本方法解析一次。
             //   ⛔ 不得在 resolveSource / buildHost 里各解析一次（CC 端此值只解析一次）。
             String cwd = resolveProjectRoot(ctx, projectRoot);
@@ -219,6 +236,12 @@ public final class WorkflowServiceImpl implements WorkflowService {
 
             WorkflowHostContext host = buildHost(ctx, canUseTool, cwd);
 
+            // J3/J4：进入 engine 前校验 resumeFromRunId 归属；跨会话、旧 run(owner=null) 或缺 sessionId 一律 404/拒绝
+            String resumeRunsDir = null;
+            if (resumeFromRunId != null) {
+                resumeRunsDir = verifyResumeOwnership(resumeFromRunId, ownerSessionId, host.cwd());
+            }
+
             // taskRegistrar.register：resumeFromRunId → runId 复用（service.ts:197-206）
             TaskRegistrar.RegisterResult reg = ports.taskRegistrar().register(
                     new TaskRegistrar.RegisterOpts(
@@ -226,9 +249,21 @@ public final class WorkflowServiceImpl implements WorkflowService {
                             src.workflowFile(),
                             input.description(),
                             host.toolUseId(),
-                            input.resumeFromRunId()),
+                            resumeFromRunId),
                     host.handle());
             String runId = reg.runId();
+            if (ownerSessionId != null) {
+                runOwnerSessions.put(runId, ownerSessionId);
+            }
+            String runRunsDir = (resumeRunsDir != null && !resumeRunsDir.isBlank())
+                    ? resumeRunsDir
+                    : resolveLaunchRunsDir(ownerSessionId, host.cwd());
+            if (runRunsDir != null && !runRunsDir.isBlank()) {
+                runDirsByRunId.put(runId, runRunsDir);
+                if (ownerSessionId != null && ports instanceof WorkflowPortsImpl portsImpl) {
+                    portsImpl.registerRunDir(runId, runRunsDir);
+                }
+            }
 
             // inline 入口：脚本持久化到 run 目录（对称 WorkflowTool），返回可复用路径。
             // 写失败降级仅 log，不阻塞 run（service.ts:210-223）
@@ -329,62 +364,56 @@ public final class WorkflowServiceImpl implements WorkflowService {
     }
 
     /**
-     * 按会话/项目过滤的 run 列表（面板用）· 见接口 javadoc。
-     *
-     * <p>WHY 不能直接 {@code store.list()}：store 是<b>进程级</b>单例，既含本会话项目的历史，
-     * 也含先前被 {@link #loadPersistedRuns()} 从<b>进程默认</b> runsDir 水合进来的别的项目的 run
-     * ⇒ 面板在「租赁系统」会话里会看到 nexusai 的 workflow（2026-10-21 用户实测）。
-     *
-     * <p>运行中的 run 尚未落盘（persistence 只在终态写 state.json）→ 按状态保留，
-     * 不能让正在跑的 workflow 从面板消失。
+     * 按会话归属过滤的 run 列表（面板用）：
+     * <ul>
+     *   <li>{@code sessionId} 为空/空白 → 返回空列表，绝不回落全局；</li>
+     *   <li>磁盘与内存（含 RUNNING）均严格要求 {@code ownerSessionId == sessionId}；</li>
+     *   <li>旧 run（{@code ownerSessionId == null}）按方案 A 隐藏。</li>
+     * </ul>
      */
     @Override
     public List<RunProgress> listRunsForSession(@Nullable String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
-            loadPersistedRuns();
-            return listRuns();
+            return List.of();
         }
         String runsDir = runsDirResolver.apply(sessionId);
-        java.util.Set<String> idsOnDisk = new java.util.LinkedHashSet<>();
+        int hydratedForSession = 0;
         try {
-            for (RunProgress persisted : persistence.listPersistedRuns(runsDir, LOAD_PERSISTED_LIMIT)) {
-                idsOnDisk.add(persisted.runId());
-                store.hydrate(persisted); // 幂等：store.hydrate 跳过已存在 runId（内存优先）
+            for (RunProgress persisted : persistence.listPersistedRuns(runsDir, null)) {
+                if (!sessionId.equals(persisted.ownerSessionId())) {
+                    continue;
+                }
+                if (hydratedForSession < LOAD_PERSISTED_LIMIT) {
+                    store.hydrate(persisted); // 幂等：store.hydrate 跳过已存在 runId（内存优先）
+                    hydratedForSession++;
+                }
             }
         } catch (Exception e) {
-            // 扫描失败不阻断面板（与 loadPersistedRuns 同策略）：只返回内存中运行中的 run
+            // 扫描失败不阻断面板（与 loadPersistedRuns 同策略）：只返回内存中归属本会话的 run
             log.warn("[workflow warn] listRunsForSession 扫描失败 session={} runsDir={}: {}",
                     sessionId, runsDir, e.getMessage());
         }
         List<RunProgress> out = new java.util.ArrayList<>();
         for (RunProgress run : store.list()) {
-            if (idsOnDisk.contains(run.runId()) || run.status() == RunProgress.Status.RUNNING) {
-                out.add(run);
+            if (sessionId.equals(effectiveOwnerSessionId(run))) {
+                out.add(withEffectiveOwner(run));
             }
         }
         if (log.isDebugEnabled()) {
-            log.debug("listRunsForSession: session={} runsDir={} 命中 {} 个 run（磁盘 {} 个）",
-                    sessionId, runsDir, out.size(), idsOnDisk.size());
+            log.debug("listRunsForSession: session={} runsDir={} 命中 {} 个 run（磁盘水合 {} 个）",
+                    sessionId, runsDir, out.size(), hydratedForSession);
         }
         return out;
     }
 
     @Override
     public RunProgress getRun(String runId) {
-        return store.get(runId);
+        return withEffectiveOwner(store.get(runId));
     }
 
     /**
-     * 异步按 runId 查找 · CC original: service.ts:285-289
-     * {@code async getRunAsync(id){ const mem = store.get(id); if (mem) return mem; return (await readRunState(runsDirProvider(), id)) ?? undefined }}。
-     *
-     * <p>内存命中返回；miss 从磁盘 state.json 读（不注入内存）。Java 磁盘读为同步 IO，
-     * 以 completedFuture 承载（与 resolveSource 的 Files.readString 同款同步风格）。
-     *
-     * <p><b>[批 3c 已知边界] 无会话来源</b>：本方法签名（CC {@code getRunAsync(runId)} 同形）只有
-     * runId，没有会话；调用方 {@code WorkflowController} 的两个端点也无 sessionId 形参 →
-     * 显式传 {@code null} = 进程默认（{@code user.dir}）runsDir，与原「无 MDC」时的兜底一致。
-     * 待决策：端点补可选 {@code sessionId} 查询参数（或 runId→sessionId 登记）后再透传。
+     * 异步按 runId 查找 · CC original: service.ts:285-289。
+     * 内存命中返回；miss 从该 run 登记的发起项目 runsDir（无登记时回落默认）读盘。
      *
      * @param runId 目标 run id
      * @return RunProgress 或 null（内存 + 磁盘双 miss）
@@ -396,16 +425,178 @@ public final class WorkflowServiceImpl implements WorkflowService {
             if (log.isDebugEnabled()) {
                 log.debug("getRunAsync 内存命中：runId={}（service.ts:286-287）", runId);
             }
-            return CompletableFuture.completedFuture(mem);
+            return CompletableFuture.completedFuture(withEffectiveOwner(mem));
         }
         // service.ts:288 miss → 磁盘 readRunState ?? null
-        String runsDir = WorkflowRunPersistence.getRunsDir(runsDirResolver.apply(null));
+        String runsDir = WorkflowRunPersistence.getRunsDir(resolveRunsDirForRun(runId));
         RunProgress fromDisk = persistence.readRunState(runsDir, runId);
         if (fromDisk != null && log.isDebugEnabled()) {
             log.debug("getRunAsync 磁盘命中：runId={} status={} runsDir={}（service.ts:288，不注入内存）",
                     runId, fromDisk.status(), runsDir);
         }
         return CompletableFuture.completedFuture(fromDisk);
+    }
+
+    /**
+     * 按会话归属异步查找单个 run（W1/W3/W4）：
+     * sessionId 缺失/空白、旧 run（ownerSessionId=null）或跨会话 run 一律返回 null（拒绝）；
+     * 内存 miss 时从请求会话的项目 runsDir 读盘。
+     *
+     * @param runId     目标 run id
+     * @param sessionId 请求会话 id
+     * @return 归属该会话的 RunProgress，否则 null
+     */
+    public CompletableFuture<RunProgress> getRunAsync(String runId, @Nullable String sessionId) {
+        if (runId == null || runId.isBlank() || sessionId == null || sessionId.isBlank()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        RunProgress mem = store.get(runId);
+        if (mem != null) {
+            if (!sessionId.equals(effectiveOwnerSessionId(mem))) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return CompletableFuture.completedFuture(withEffectiveOwner(mem));
+        }
+        String runsDir = WorkflowRunPersistence.getRunsDir(runsDirResolver.apply(sessionId));
+        RunProgress fromDisk = persistence.readRunState(runsDir, runId);
+        if (fromDisk == null || !sessionId.equals(fromDisk.ownerSessionId())) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.completedFuture(fromDisk);
+    }
+
+    /**
+     * 按会话归属停止单个 run（W1/W3）：仅当 run 归属该会话时才下发 kill；
+     * 跨会话、缺失 sessionId 或旧 run（ownerSessionId=null）一律拒绝并返回 false。
+     *
+     * @param runId     目标 run id
+     * @param sessionId 请求会话 id
+     * @return true=校验通过并已下发 kill；false=未命中或无权操作
+     */
+    public boolean killForSession(String runId, @Nullable String sessionId) {
+        RunProgress run = getRunAsync(runId, sessionId).join();
+        if (run == null) {
+            return false;
+        }
+        kill(runId);
+        return true;
+    }
+
+    /**
+     * 校验 resumeFromRunId 的会话归属（J3/J4）：
+     * <ul>
+     *   <li>sessionId 为空/缺失或 runId 空白 → 404/拒绝（绝不读全局目录）；</li>
+     *   <li>内存命中（store / runOwnerSessions）→ ownerSessionId 必须等于请求会话（旧 run owner=null 拒绝）；</li>
+     *   <li>内存 miss → 仅读请求会话的 runsDir 中的 state.json 校验 ownerSessionId == 请求会话。</li>
+     * </ul>
+     */
+    private String verifyResumeOwnership(String resumeFromRunId, @Nullable String ownerSessionId,
+                                         @Nullable String hostCwd) {
+        if (resumeFromRunId == null || resumeFromRunId.isBlank()
+                || ownerSessionId == null || ownerSessionId.isBlank()) {
+            log.warn("WorkflowService.launch resume 拒绝：runId={} 缺少有效 sessionId（404）", resumeFromRunId);
+            throw new NotFoundException("Workflow run not found: " + resumeFromRunId);
+        }
+        String launchRunsDir = resolveLaunchRunsDir(ownerSessionId, hostCwd);
+
+        RunProgress mem = store.get(resumeFromRunId);
+        if (mem != null) {
+            String effectiveOwner = effectiveOwnerSessionId(mem);
+            if (!ownerSessionId.equals(effectiveOwner)) {
+                log.warn("WorkflowService.launch resume 拒绝（内存归属不匹配/旧 run）：runId={} requestSession={} ownerSession={}",
+                        resumeFromRunId, ownerSessionId, effectiveOwner);
+                throw new NotFoundException("Workflow run not found: " + resumeFromRunId);
+            }
+            String recordedDir = runDirsByRunId.get(resumeFromRunId);
+            return (recordedDir != null && !recordedDir.isBlank()) ? recordedDir : launchRunsDir;
+        }
+
+        String mappedOwner = runOwnerSessions.get(resumeFromRunId);
+        if (mappedOwner != null && !mappedOwner.isBlank()) {
+            if (!ownerSessionId.equals(mappedOwner)) {
+                log.warn("WorkflowService.launch resume 拒绝（内存 owner 映射不匹配）：runId={} requestSession={} ownerSession={}",
+                        resumeFromRunId, ownerSessionId, mappedOwner);
+                throw new NotFoundException("Workflow run not found: " + resumeFromRunId);
+            }
+            String recordedDir = runDirsByRunId.get(resumeFromRunId);
+            return (recordedDir != null && !recordedDir.isBlank()) ? recordedDir : launchRunsDir;
+        }
+
+        RunProgress fromDisk = (launchRunsDir != null && !launchRunsDir.isBlank())
+                ? persistence.readRunState(WorkflowRunPersistence.getRunsDir(launchRunsDir), resumeFromRunId)
+                : null;
+        if (fromDisk == null || fromDisk.ownerSessionId() == null || fromDisk.ownerSessionId().isBlank()
+                || !ownerSessionId.equals(fromDisk.ownerSessionId())) {
+            log.warn("WorkflowService.launch resume 拒绝（磁盘未命中/旧 run/跨会话）：runId={} requestSession={} diskOwner={}",
+                    resumeFromRunId, ownerSessionId, fromDisk != null ? fromDisk.ownerSessionId() : null);
+            throw new NotFoundException("Workflow run not found: " + resumeFromRunId);
+        }
+        return launchRunsDir;
+    }
+
+    /** journal 专用 runId → 会话 runsDir 解析器（无 ownerSessionId 时返回 null，绝不回退全局）。 */
+    @Nullable
+    private String resolveJournalRunsDirForRun(@Nullable String runId) {
+        if (runId == null || runId.isBlank()) {
+            return null;
+        }
+        String owner = runOwnerSessions.get(runId);
+        if (owner == null || owner.isBlank()) {
+            return null;
+        }
+        String recorded = runDirsByRunId.get(runId);
+        if (recorded != null && !recorded.isBlank()) {
+            return recorded;
+        }
+        return runsDirResolver.apply(owner);
+    }
+
+    private String resolveLaunchRunsDir(@Nullable String ownerSessionId, @Nullable String hostCwd) {
+        if (hostCwd != null && !hostCwd.isBlank()) {
+            return Path.of(hostCwd, WorkflowConstants.workflowRunsDir()).toString();
+        }
+        return ownerSessionId != null ? runsDirResolver.apply(ownerSessionId) : runsDirResolver.apply(null);
+    }
+
+    private String resolveRunsDirForRun(@Nullable String runId) {
+        if (runId != null) {
+            String recorded = runDirsByRunId.get(runId);
+            if (recorded != null && !recorded.isBlank()) {
+                return recorded;
+            }
+            String owner = runOwnerSessions.get(runId);
+            if (owner != null && !owner.isBlank()) {
+                return runsDirResolver.apply(owner);
+            }
+        }
+        return runsDirResolver.apply(null);
+    }
+
+    @Nullable
+    private String effectiveOwnerSessionId(@Nullable RunProgress run) {
+        if (run == null) {
+            return null;
+        }
+        if (run.ownerSessionId() != null && !run.ownerSessionId().isBlank()) {
+            return run.ownerSessionId();
+        }
+        String mapped = runOwnerSessions.get(run.runId());
+        return (mapped != null && !mapped.isBlank()) ? mapped : null;
+    }
+
+    @Nullable
+    private RunProgress withEffectiveOwner(@Nullable RunProgress run) {
+        if (run == null) {
+            return null;
+        }
+        if (run.ownerSessionId() != null && !run.ownerSessionId().isBlank()) {
+            return run;
+        }
+        String mapped = runOwnerSessions.get(run.runId());
+        if (mapped == null || mapped.isBlank()) {
+            return run;
+        }
+        return run.toBuilder().ownerSessionId(mapped).build();
     }
 
     /**

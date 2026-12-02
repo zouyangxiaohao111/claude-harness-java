@@ -11,7 +11,6 @@ import com.nexusai.application.agent.tool.ToolUseBlock;
 import com.nexusai.model.session.dto.ChatMessageDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -47,9 +46,10 @@ import java.util.function.Consumer;
  *   <li>若 history 已含 tool result（role=tool），跳过 tool call 直接给文字</li>
  * </ol>
  *
- * <p>v1 是 fallback；v2 配置了真实 provider 时 LlmProviderFactory 会优先走 OpenAiSdkProvider。
+ * <p>[2026-12-02 用户裁定] <b>不再作为生产兜底 bean</b>：已移除 {@code @Component}，
+ * 且 {@link LlmProviderFactory} 在凭据缺失时显式抛异常（不再回落本类）。本类仅保留供单测 /
+ * E2E 显式 {@code new MockLlmProvider()} 或宿主显式 {@code @Bean} 使用。
  */
-@Component
 public class MockLlmProvider implements LlmProvider {
 
     private static final Logger log = LoggerFactory.getLogger(MockLlmProvider.class);

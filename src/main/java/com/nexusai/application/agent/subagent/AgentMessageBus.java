@@ -1,7 +1,5 @@
 package com.nexusai.application.agent.subagent;
 
-import com.nexusai.application.agent.team.TeammateMailbox;
-import com.nexusai.infra.util.SwarmConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -152,91 +150,4 @@ public class AgentMessageBus {
      */
     public static final long POLL_INTERVAL_MS = 500;
 
-    /**
-     * W8-01: 文件型 mailbox 轮询结果 · 对齐 CC WaitResult (inProcessRunner.ts:662-680).
-     *
-     * @param type  'shutdown_request' | 'new_message'（CC :674-679）
-     * @param from  发送方 agent 名
-     * @param text  消息文本（结构化消息 JSON）
-     * @param color 发送方颜色（可空）
-     * @param index mailbox 中消息索引（已标已读）
-     */
-    public record MailboxPollResult(String type, String from, String text,
-                                    String color, String summary, int index) {
-        public static final String TYPE_SHUTDOWN_REQUEST = "shutdown_request";
-        public static final String TYPE_NEW_MESSAGE = "new_message";
-    }
-
-    /**
-     * W8-01: 文件型 mailbox 轮询 + 消息优先级 · 对齐 CC waitForNextPromptOrShutdown
-     * (inProcessRunner.ts:689-868)。
-     *
-     * <p>优先级（CC :763-845，grep 自验）：
-     * <ol>
-     *   <li><b>shutdown_request 最高优先</b>（:763-804）——先扫未读，防 peer 消息洪泛饿死 shutdown</li>
-     *   <li><b>team-lead 消息</b>（:812-819）——leader 代表用户意图，不被 peer 闲聊饿死</li>
-     *   <li><b>FIFO 兜底</b>（:822-826）——首个未读（任意发送方）</li>
-     * </ol>
-     * 命中消息经 {@link TeammateMailbox#markMessageAsReadByIndex} 标已读（CC :791/:834/:839）。
-     *
-     * @param agentName 收件 agent 名（非 UUID）
-     * @param teamName  team 名（空按 CC 回退链）
-     * @return 优先级最高的未读消息；无未读返回 empty
-     */
-    public static Optional<MailboxPollResult> pollFileMailbox(String agentName, String teamName) {
-        List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox(agentName, teamName);
-
-        // 1. shutdown_request 最高优先（CC :763-804）
-        for (int i = 0; i < all.size(); i++) {
-            TeammateMailbox.TeammateMessage m = all.get(i);
-            if (!m.read() && isShutdownRequest(m.text())) {
-                TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
-                return Optional.of(new MailboxPollResult(
-                    MailboxPollResult.TYPE_SHUTDOWN_REQUEST, m.from(), m.text(),
-                    m.color(), m.summary(), i));
-            }
-        }
-
-        // 2. team-lead 消息（CC :812-819）
-        for (int i = 0; i < all.size(); i++) {
-            TeammateMailbox.TeammateMessage m = all.get(i);
-            if (!m.read() && SwarmConstants.TEAM_LEAD_NAME.equals(m.from())) {
-                TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
-                return Optional.of(new MailboxPollResult(
-                    MailboxPollResult.TYPE_NEW_MESSAGE, m.from(), m.text(),
-                    m.color(), m.summary(), i));
-            }
-        }
-
-        // 3. FIFO 兜底（CC :822-826）
-        for (int i = 0; i < all.size(); i++) {
-            TeammateMailbox.TeammateMessage m = all.get(i);
-            if (!m.read()) {
-                TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
-                return Optional.of(new MailboxPollResult(
-                    MailboxPollResult.TYPE_NEW_MESSAGE, m.from(), m.text(),
-                    m.color(), m.summary(), i));
-            }
-        }
-        return Optional.empty();
-    }
-
-    /**
-     * W8-01: shutdown_request 轻量识别 · 对齐 CC teammateMailbox.ts:868-878 isShutdownRequest：
-     * {@code jsonParse(text) && parsed.type === 'shutdown_request'}。
-     *
-     * <p>完整结构化 record 由 W8-03 协议层承载（ShutdownRequestMessage），此处仅做轮询
-     * 优先级所需的 type 判定（确定性数据转换，规则五）。
-     */
-    private static boolean isShutdownRequest(String text) {
-        if (text == null) return false;
-        try {
-            com.fasterxml.jackson.databind.JsonNode node =
-                new com.fasterxml.jackson.databind.ObjectMapper().readTree(text);
-            return node != null && node.isObject()
-                && "shutdown_request".equals(node.path("type").asText());
-        } catch (Exception e) {
-            return false;
-        }
-    }
 }

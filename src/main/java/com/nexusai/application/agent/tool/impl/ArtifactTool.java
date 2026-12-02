@@ -11,12 +11,12 @@ import com.nexusai.application.agent.tool.ToolNameConstants;
 import com.nexusai.application.agent.tool.ToolUseBlock;
 import com.nexusai.application.agent.tool.ToolUseContext;
 import com.nexusai.application.session.SessionArtifactService;
+import com.nexusai.infra.util.AtomicFileWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
@@ -174,7 +174,8 @@ public class ArtifactTool implements Tool {
             if (target.getParent() != null) {
                 Files.createDirectories(target.getParent());
             }
-            Files.writeString(target, content, StandardCharsets.UTF_8);
+            // 收口到原子写（同目录临时文件 + fsync + ATOMIC_MOVE + 字节数校验；不承诺报告内容完整）
+            AtomicFileWriter.writeUtf8(target, content);
         } catch (IOException e) {
             log.warn("[Artifact] 本地发布失败 target={}: {}", target, e.getMessage());
             return ToolResult.error(call.id(), "Failed to write artifact: " + e.getMessage());

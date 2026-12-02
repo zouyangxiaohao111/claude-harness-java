@@ -289,15 +289,19 @@ public class SpawnInProcess {
     /** 名字分配结果（{@code rejectedReason} 非 null ⇒ 不可注册，spawn 失败）。 */
     record TeammateNameAllocation(String name, String rejectedReason) {}
 
+    /** 名字冲突时的统一拒绝文案（[批单 D4] 不再自动追加 -2 后缀，由调用方提示用户更换名字）。 */
+    private static final String NAME_ALREADY_IN_USE_REASON = "name already in use, choose another name";
+
     /**
-     * 分配 teammate 的名字 · 对齐 CC {@code allocateName}(@342171283)：
-     * 依次尝试 {@code base} / {@code base-2} / {@code base-3}…，<b>跳过保留名与已注册活名</b>
-     * （CC 还跳过名册名 / 活任务；本仓名册成员同样在注册表里，故等价）。
+     * 校验并规范化 teammate 名字（[批单 D4] 删除 -2/-3 自动改名逻辑）：
+     * <ul>
+     *   <li>保留名 / agent id 形 / session id 形 ⇒ 直接拒绝（不改名绕过）。</li>
+     *   <li>名字已被活代理占用 ⇒ 直接返回冲突错误（{@value #NAME_ALREADY_IN_USE_REASON}），不再自动加 -2 后缀。</li>
+     *   <li>首次合法且未占用 ⇒ 保留规范化原名，不影响正常首次命名与按 agentId 的 resume。</li>
+     * </ul>
      *
      * <p>纯查询：只读注册表，不写任何映射（写点在 {@link #registerTeammateIdentity}，
      * 保证 spawn 中途失败不残留注册）。
-     *
-     * <p>保留名 / agent id 形 / session id 形 ⇒ 直接拒绝（⛔ 不改名绕过），对齐 CC 的双重拒绝。
      */
     private TeammateNameAllocation allocateTeammateName(String ownerSessionId, String requestedName) {
         String rejection = AgentNameRegistry.registrationRejectionReason(requestedName);
@@ -308,20 +312,18 @@ public class SpawnInProcess {
             // 无注册表（单测直构）⇒ 无撞名可言，保持原名。
             return new TeammateNameAllocation(requestedName, null);
         }
-        String base = autoNameBase(requestedName);
-        if (base.isEmpty()) {
-            base = "agent";
+        String candidate = autoNameBase(requestedName);
+        if (candidate.isEmpty()) {
+            candidate = "agent";
         }
-        for (int suffix = 1; suffix <= 1000; suffix++) {
-            String candidate = suffix == 1 ? base : base + "-" + suffix;
-            if (AgentNameRegistry.registrationRejectionReason(candidate) != null) {
-                continue;
-            }
-            if (agentNameRegistry.resolveActiveEntry(ownerSessionId, candidate) == null) {
-                return new TeammateNameAllocation(candidate, null);
-            }
+        String candidateRejection = AgentNameRegistry.registrationRejectionReason(candidate);
+        if (candidateRejection != null) {
+            return new TeammateNameAllocation(requestedName, candidateRejection);
         }
-        return new TeammateNameAllocation(requestedName, "no available name after 1000 suffixes");
+        if (agentNameRegistry.resolveActiveEntry(ownerSessionId, candidate) != null) {
+            return new TeammateNameAllocation(requestedName, NAME_ALREADY_IN_USE_REASON);
+        }
+        return new TeammateNameAllocation(candidate, null);
     }
 
     /** 换名副本（record 不可变）· 自动改名后让下游 identity / meta / members 用真名。 */
@@ -383,25 +385,19 @@ public class SpawnInProcess {
         //   workflow worker / standalone fork 子代理）仍走 SessionKeys.NO_SESSION + CwdResolution 命名出口。
         String parentSessionId = requireLeaderSessionId(context, config);
 
-        // ── [CC allocateName] 撞名不失败，改自动名 ──
-        // CC 原文（claude.exe @357747471）：`[spawnInProcessTeammate] name "X" already routes to live
-        // ...; registry entry uses "X" instead` ⇒ 名字已被活代理占用时，注册表改用「第一个可用后缀」
-        // （name / name-2 / name-3…，@342171283 `allocateName`），spawn 照常成功。
-        // 保留名 / agent id 形 / session id 形 ⇒ 直接拒绝（CC 在 schema refine + registerName 双重拒绝，
-        // 不会靠改名绕过）。
+        // ── [批单 D4] 校验名字合法性与唯一性：冲突不再自动追加 -2 后缀，直接返回明确错误 ──
         TeammateNameAllocation allocation = allocateTeammateName(parentSessionId, config.name());
         if (allocation.rejectedReason() != null) {
             String failedAgentId = formatAgentId(config.name(), config.teamName());
-            log.warn("[spawnInProcessTeammate] 名字不可注册，拒绝 spawn {}: {}",
-                failedAgentId, allocation.rejectedReason());
-            return new InProcessSpawnOutput(false, failedAgentId, null, null,
-                "Teammate name \"" + config.name() + "\" cannot be registered: "
-                    + allocation.rejectedReason());
+            boolean isNameConflict = NAME_ALREADY_IN_USE_REASON.equals(allocation.rejectedReason());
+            String errorMsg = isNameConflict
+                ? "Teammate name \"" + config.name() + "\" is already in use, choose another name."
+                : "Teammate name \"" + config.name() + "\" cannot be registered: "
+                    + allocation.rejectedReason();
+            log.warn("[spawnInProcessTeammate] 拒绝 spawn {}: {}", failedAgentId, errorMsg);
+            return new InProcessSpawnOutput(false, failedAgentId, null, null, errorMsg);
         }
         if (!allocation.name().equals(config.name())) {
-            log.info("[spawnInProcessTeammate] name \"{}\" already routes to live agent; "
-                    + "registry entry uses \"{}\" instead（CC allocateName 自动改名）",
-                config.name(), allocation.name());
             config = copyWithName(config, allocation.name());
         }
         String agentId = formatAgentId(config.name(), config.teamName());
@@ -423,10 +419,19 @@ public class SpawnInProcess {
             }
         }
         boolean quotaHandedOff = false;
+        boolean placeholderWritten = false;
+        long placeholderJoinedAt = -1L;
+        boolean identityRegistered = false;
+        boolean taskRegistered = false;
+        boolean spawnStarted = false;
+        AbortControllerFactory.AbortControllerRef abortController = null;
+        Path metaPath = resolveTeammateMetaPath(parentSessionId, agentId);
+        boolean metaExistedBefore = metaPath != null && java.nio.file.Files.exists(metaPath);
 
         try {
             // 独立 AbortController（不受 leader 中断，CC :122）
-            AbortControllerFactory.AbortControllerRef abortController = AbortControllerFactory.create();
+            final AbortControllerFactory.AbortControllerRef ac = AbortControllerFactory.create();
+            abortController = ac;
 
             // ── [T1 · 消除 no-session] Leader 归属（sessionId + cwd）物化为「最小父 TUC」 ──
             // WHY（改前断链）: 本条链上 Leader 归属**本来就算出来了**，但只喂给「元数据 / 任务键」——
@@ -508,7 +513,7 @@ public class SpawnInProcess {
                     if (log.isInfoEnabled()) {
                         log.info("[spawnInProcessTeammate] cleanup: abort teammate {} (taskId={})", agentId, taskId);
                     }
-                    abortController.abort();
+                    ac.abort();
                 },
                 new ArrayList<>(), // onIdleCallbacks
                 List.of() // recentActivities（活动摘要初始为空，运行时逐条采集）
@@ -565,16 +570,42 @@ public class SpawnInProcess {
             // toolUseId 透传（CC spawnInProcess.ts:162 context.toolUseId）
             String toolUseId = context != null ? context.toolUseId() : null;
 
+            // ── [B2 占位] spawn 前在 config.json 文件锁内先写占位成员（pending=true，状态可辨识）──
+            //   spawn 失败则回滚移除成员并释放名字/任务/meta/配额；runner.start() 成功后再转正。
+            if (teamHelpers != null) {
+                try {
+                    TeamHelpers.PlaceholderReservation reservation = teamHelpers.appendTeamMemberPlaceholder(
+                        config.teamName(),
+                        new TeamHelpers.TeamMemberRef(agentId, config.name(), config.agentType(),
+                            config.model(), config.prompt(), config.color(), config.planModeRequired(),
+                            "in-process", leaderCwd, "in-process"));
+                    if (reservation != null && reservation.written()) {
+                        placeholderWritten = true;
+                        placeholderJoinedAt = reservation.joinedAt();
+                    } else {
+                        log.warn("[spawnInProcessTeammate] 未能写入 config.json members: team={} "
+                            + "不存在或无 members 数组（CC spawnMultiAgent.ts:988-993 抛错；Java 放宽为 "
+                            + "warn 不阻断 spawn）", config.teamName());
+                    }
+                } catch (Exception e) {
+                    log.warn("[spawnInProcessTeammate] appendTeamMemberPlaceholder 异常 agent={}: {}",
+                        agentId, e.getMessage());
+                }
+            }
+
             // ── [B1 身份] teammate 注册（owner = Lead 会话，对齐 CC roster/taskRegistry）──
             //   必须在起线程之前完成：否则「已跑起来但没有名字」的 teammate 会既不可达、
-            //   又会在崩溃后无法退役。冲突/保留名 ⇒ 直接失败，且此时任务未注册、线程未启动，
-            //   没有需要清理的资源。
+            //   又会在崩溃后无法退役。冲突/保留名 ⇒ 回滚占位成员并拒绝 spawn。
             String identityError = registerTeammateIdentity(parentSessionId, config, agentId);
             if (identityError != null) {
                 log.warn("[spawnInProcessTeammate] 身份注册失败，拒绝 spawn {} (taskId={}): {}",
                     agentId, taskId, identityError);
+                rollbackFailedSpawn(config.teamName(), parentSessionId, config.name(), agentId, taskId,
+                    abortController, placeholderWritten, placeholderJoinedAt,
+                    false, false, false, metaPath, metaExistedBefore);
                 return new InProcessSpawnOutput(false, agentId, taskId, null, identityError);
             }
+            identityRegistered = agentNameRegistry != null;
             // 终态管线（CC evictAfter=now+30000）：task evict → registry remove → retire → release quota
             if (agentNameRegistry != null) {
                 registry().setAgentNameRegistry(agentNameRegistry);
@@ -585,6 +616,7 @@ public class SpawnInProcess {
             //   registry.register 必 NPE（主工作区 20:33 前实证）。改用 registry() 惰性创建（:82-94）：
             //   Spring 字段注入完成后 taskFrameworkService 已就绪，首次调用才建 InProcessTeammateTaskRegistry。
             registry().register(taskState, loop, toolUseId);
+            taskRegistered = true;
             // ── [B3 配额] 槽句柄交给逐出管线（task evict → registry remove → retire → release quota）──
             //   交出去之后本方法的 finally 不再释放；由 registry 在终态逐出时释放且只释放一次。
             if (quotaSlot != null) {
@@ -601,45 +633,6 @@ public class SpawnInProcess {
             writeTeammateMeta(parentSessionId, config, agentId);
             log.info("[spawnInProcessTeammate] Registered {} in task store (taskId={})", agentId, taskId);
 
-            // [Batch2 S1] appendTeamMember 写 config.json members（Java 保留该持久化供
-            //   TeamDiscovery（读 members）/ 广播（SendMessageTool listMemberNames）/ TeamDelete
-            //   （活跃成员守卫）可见 —— 否则 spawn 的 teammate 不可见（探查 S1 断链）。
-            //   [team-panel-backend-bugfix2 修正注释] CC 真源为 spawnMultiAgent.ts:988-993
-            //   handleSpawnInProcess 内联 teamFile.members.push + writeTeamFileAsync（:995-1009），
-            //   非「已移除 appendTeamMember」；team 文件缺失时 CC 抛错（'Team ... does not exist.
-            //   Call spawnTeam first'）。Java 以 appendTeamMember 命名等价实现，append 失败不阻断
-            //   spawn（放宽为 warn，Batch2 S1 设计决策记录差异）。
-            //   Fix B：appendTeamMember 返回 false（team 不存在 / 无 members 数组）必须明确打 warn
-            //   「未写入」，禁止再谎报「已写 config.json members」（主工作区 20:33 根因链误导）。
-            if (teamHelpers != null) {
-                try {
-                    boolean appended = teamHelpers.appendTeamMember(config.teamName(),
-                        new TeamHelpers.TeamMemberRef(agentId, config.name(), config.agentType(),
-                            config.model(), config.prompt(), config.color(), config.planModeRequired(),
-                            // [T1] 复用方法开头已算好的 leaderCwd（原为内联 resolveSpawnCwd 调用 =
-                            //   算完即丢，正是本任务定位的 Leader cwd 丢弃点）。
-                            "in-process", leaderCwd, "in-process"));
-                    if (appended) {
-                        log.info("[spawnInProcessTeammate] 已写 config.json members: agentId={} team={}",
-                            agentId, config.teamName());
-                        // [team-panel-backend-bugfix2] 成员加入事件 + 会话级 team_context.teammates 同步
-                        //   member_joined：Java Web 事件扩展触发点（对齐 TeamController.addMember:260）；
-                        //   syncTeamContextTeammates：对齐 CC spawnMultiAgent.ts:974-982 spawn 并入 teammates。
-                        if (teamStatusPublisher != null) {
-                            teamStatusPublisher.publish(config.teamName(), "member_joined");
-                        }
-                        teamHelpers.syncTeamContextTeammates(config.teamName());
-                    } else {
-                        log.warn("[spawnInProcessTeammate] 未能写入 config.json members: team={} "
-                            + "不存在或无 members 数组（CC spawnMultiAgent.ts:988-993 抛错；Java 放宽为 "
-                            + "warn 不阻断 spawn）", config.teamName());
-                    }
-                } catch (Exception e) {
-                    log.warn("[spawnInProcessTeammate] appendTeamMember 异常 agent={}: {}",
-                        agentId, e.getMessage());
-                }
-            }
-
             // 启动运行循环（fire-and-forget，对齐 CC InProcessBackend.spawn startInProcessTeammate）。
             // [S1-T4] 原 GAP-R1 的「线程包裹 teammate 上下文 → runTeammateLoop」
             //   线程包裹已删：身份不再经 ThreadLocal 承载 —— 唯一来源是 taskState.identity()
@@ -649,21 +642,39 @@ public class SpawnInProcess {
                 "teammate-" + agentId);
             runner.setDaemon(true);
             runner.start();
+            spawnStarted = true;
             log.info("[spawnInProcessTeammate] Started agent execution for {}", agentId);
+
+            // ── [B2 转正] 线程已启动，将占位成员转正（移除 pending）并发布成员加入 / 同步 teamContext ──
+            if (teamHelpers != null && placeholderWritten) {
+                try {
+                    boolean committed = teamHelpers.commitTeamMember(config.teamName(), agentId);
+                    if (committed) {
+                        log.info("[spawnInProcessTeammate] 已写 config.json members: agentId={} team={}",
+                            agentId, config.teamName());
+                        if (teamStatusPublisher != null) {
+                            teamStatusPublisher.publish(config.teamName(), "member_joined");
+                        }
+                        teamHelpers.syncTeamContextTeammates(config.teamName());
+                    } else {
+                        log.warn("[spawnInProcessTeammate] 未能转正 config.json members 占位成员: "
+                            + "agentId={} team={}", agentId, config.teamName());
+                    }
+                } catch (Exception e) {
+                    log.warn("[spawnInProcessTeammate] commitTeamMember 异常 agent={}: {}",
+                        agentId, e.getMessage());
+                }
+            }
 
             return new InProcessSpawnOutput(true, agentId, taskId, abortController, null);
         } catch (Exception e) {
             String errorMessage = e.getMessage() != null ? e.getMessage() : "Unknown error during spawn";
             log.warn("[spawnInProcessTeammate] Failed to spawn {}: {}", agentId, errorMessage);
-            // 已登记进逐出管线但启动阶段抛错：本方法不会再等终端回调 ⇒ 显式归还槽
-            // （与逐出释放共用句柄表，先到者生效、后到者 no-op）。
-            if (quotaHandedOff) {
-                try {
-                    registry().releaseQuotaForTask(taskId);
-                } catch (Exception cleanupError) {
-                    log.warn("[spawnInProcessTeammate] 启动失败后归还并发槽失败 task={}: {}",
-                        taskId, cleanupError.toString());
-                }
+            // B2 失败回滚：未进入运行态时回滚全部已分配资源（占位成员/任务/名字/meta/配额），不能只还配额
+            if (!spawnStarted) {
+                rollbackFailedSpawn(config.teamName(), parentSessionId, config.name(), agentId, taskId,
+                    abortController, placeholderWritten, placeholderJoinedAt,
+                    identityRegistered, taskRegistered, quotaHandedOff, metaPath, metaExistedBefore);
             }
             return new InProcessSpawnOutput(false, agentId, taskId, null, errorMessage);
         } finally {
@@ -795,6 +806,10 @@ public class SpawnInProcess {
         AgentNameRegistry.RegistrationOutcome outcome =
             agentNameRegistry.registerIfAbsent(ownerSessionId, config.name(), agentId);
         if (!outcome.registered()) {
+            if (outcome.reservedReason() != null
+                    && outcome.reservedReason().startsWith("name already registered")) {
+                return "Teammate name \"" + config.name() + "\" is already in use, choose another name.";
+            }
             return "Teammate name \"" + config.name() + "\" cannot be registered: "
                 + outcome.reservedReason();
         }
@@ -835,6 +850,98 @@ public class SpawnInProcess {
         } catch (Exception e) {
             log.warn("[spawnInProcessTeammate] [B1] 写 meta sidecar 失败 agent={}: {}",
                 agentId, e.toString());
+        }
+    }
+
+    /**
+     * B2 spawn 失败回滚（best-effort，任一步失败只记 warn 不抛出）：
+     * 依次移除 config.json 占位成员（带 B3 onlyIfJoinedBefore 守卫）、释放 task/registry、
+     * 释放名字注册、删除本次新建的 meta sidecar、归还并发配额槽。
+     */
+    private void rollbackFailedSpawn(String teamName, String parentSessionId, String agentName,
+                                     String agentId, String taskId,
+                                     AbortControllerFactory.AbortControllerRef abortController,
+                                     boolean placeholderWritten, long placeholderJoinedAt,
+                                     boolean identityRegistered, boolean taskRegistered,
+                                     boolean quotaHandedOff, Path metaPath, boolean metaExistedBefore) {
+        if (placeholderWritten && teamHelpers != null) {
+            try {
+                long rollbackCutoff = placeholderJoinedAt > 0
+                    ? Math.max(System.currentTimeMillis(), placeholderJoinedAt + 1)
+                    : System.currentTimeMillis();
+                boolean removed = teamHelpers.removeMemberByAgentId(teamName, agentId, rollbackCutoff);
+                log.info("[spawnInProcessTeammate] [B2] 回滚占位成员 agent={} team={} removed={}",
+                    agentId, teamName, removed);
+                teamHelpers.syncTeamContextTeammates(teamName);
+            } catch (Exception cleanupError) {
+                log.warn("[spawnInProcessTeammate] [B2] 回滚占位成员失败 agent={}: {}",
+                    agentId, cleanupError.toString());
+            }
+        }
+        if (abortController != null) {
+            try {
+                abortController.abort();
+            } catch (Exception cleanupError) {
+                log.warn("[spawnInProcessTeammate] [B2] 回滚 abort 失败 agent={}: {}",
+                    agentId, cleanupError.toString());
+            }
+        }
+        if (taskRegistered) {
+            if (taskFrameworkService != null) {
+                try {
+                    taskFrameworkService.removeTask(taskId);
+                } catch (Exception cleanupError) {
+                    log.warn("[spawnInProcessTeammate] [B2] 回滚移除 task 失败 task={}: {}",
+                        taskId, cleanupError.toString());
+                }
+            }
+            try {
+                registry().evictTerminalTask(taskId);
+            } catch (Exception cleanupError) {
+                log.warn("[spawnInProcessTeammate] [B2] 回滚清理 registry 失败 task={}: {}",
+                    taskId, cleanupError.toString());
+            }
+        }
+        if (identityRegistered && agentNameRegistry != null) {
+            try {
+                agentNameRegistry.unregister(parentSessionId, agentName, agentId);
+            } catch (Exception cleanupError) {
+                log.warn("[spawnInProcessTeammate] [B2] 回滚释放名字失败 agent={}: {}",
+                    agentId, cleanupError.toString());
+            }
+        }
+        if (!metaExistedBefore && metaPath != null) {
+            try {
+                if (java.nio.file.Files.deleteIfExists(metaPath)) {
+                    log.info("[spawnInProcessTeammate] [B2] 回滚删除 meta sidecar: {}", metaPath);
+                }
+            } catch (Exception cleanupError) {
+                log.warn("[spawnInProcessTeammate] [B2] 回滚删除 meta sidecar 失败 path={}: {}",
+                    metaPath, cleanupError.toString());
+            }
+        }
+        if (quotaHandedOff) {
+            try {
+                registry().releaseQuotaForTask(taskId);
+            } catch (Exception cleanupError) {
+                log.warn("[spawnInProcessTeammate] 启动失败后归还并发槽失败 task={}: {}",
+                    taskId, cleanupError.toString());
+            }
+        }
+    }
+
+    /** 解析 teammate meta sidecar 路径（会话目录不存在或解析失败 → null）。 */
+    private Path resolveTeammateMetaPath(String ownerSessionId, String agentId) {
+        Path sessionDir = resolveSessionDirSafe(ownerSessionId);
+        if (sessionDir == null || !java.nio.file.Files.isDirectory(sessionDir.resolve(ownerSessionId))) {
+            return null;
+        }
+        try {
+            return AgentTranscript.getMetadataPath(sessionDir, ownerSessionId, agentId);
+        } catch (Exception e) {
+            log.debug("[spawnInProcessTeammate] 解析 meta sidecar 路径失败 agent={}: {}",
+                agentId, e.toString());
+            return null;
         }
     }
 

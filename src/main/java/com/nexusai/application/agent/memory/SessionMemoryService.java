@@ -633,8 +633,26 @@ public class SessionMemoryService {
                 + "PostSamplingHook（CC sessionMemory.ts:358）");
             return;
         }
-        boolean autoCompactEnabled = autoCompactEnabledSupplier != null
-            ? autoCompactEnabledSupplier.get() : true;
+        // [SM-FAIL-SAFE 2026-12-02] supplier 求值异常 → fail-safe 关闭（不注册 hook）。
+        //   WHY: 生产环境 @PostConstruct 期必然可能命中 autoCompactor 未创建
+        //   （BeanCurrentlyInCreationException，autoCompactor 反向依赖本 bean）；
+        //   旧行为「异常 → 默认 true」会在业务明确关闭 SM 的场景下复活提取。
+        //   此处与 ToolRegistrationConfig 的 supplier 双层 fail-safe：任何 supplier 实现
+        //   抛异常都不得启用 SM 提取；本方法在 ContextRefreshedEvent 二次触发时按真实
+        //   autoCompactor.isAutoCompactEnabled() 重新评估（hookRegistered 幂等）。
+        boolean autoCompactEnabled;
+        if (autoCompactEnabledSupplier == null) {
+            autoCompactEnabled = true; // 测试直构无 supplier → 保持 CC 默认（不门控）
+        } else {
+            try {
+                Boolean resolved = autoCompactEnabledSupplier.get();
+                autoCompactEnabled = resolved != null && resolved;
+            } catch (Exception e) {
+                log.warn("[SessionMemory] autoCompactEnabledSupplier 求值失败 → fail-safe 不注册 "
+                    + "PostSamplingHook（不默认启用 SM 提取；待上下文刷新后重新评估）: {}", e.toString());
+                return;
+            }
+        }
         // [G-48] init 事件 ant-only（DRIFT-15）· CC sessionMemory.ts:363-367
         //   `if (process.env.USER_TYPE === 'ant') logEvent(...)` —— 非 ant 不发射。
         if (userTypeIsAnt.getAsBoolean()) {

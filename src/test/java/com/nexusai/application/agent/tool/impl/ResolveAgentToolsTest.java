@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -56,10 +57,33 @@ class ResolveAgentToolsTest {
     }
 
     private static AgentDefinition builtInEmptyToolsAgent() {
-        // 显式空列表 = CC tools: [] (非 undefined) — 非 wildcard, 应返回空工具集 (CC :162-173).
+        // 显式空列表 = CC tools: [] (非 undefined) — 非 wildcard, by-name 循环零次 ⇒ 返回空集, 不拒启.
         return AgentDefinition.BuiltInAgentDefinition.builder(
                 "test-agent", "when to use", (ctx, dirs) -> "system prompt")
             .tools(List.of())
+            .build();
+    }
+
+    private static AgentDefinition builtInOmittedToolsAgent() {
+        // 省略 tools = CC undefined → wildcard, 继承父池全部工具.
+        return AgentDefinition.BuiltInAgentDefinition.builder(
+                "test-agent", "when to use", (ctx, dirs) -> "system prompt")
+            .build();
+    }
+
+    private static AgentDefinition builtInAllUnrecognizedAgent() {
+        // 显式按名声明, 但两个名字都不在池中.
+        return AgentDefinition.BuiltInAgentDefinition.builder(
+                "test-agent", "when to use", (ctx, dirs) -> "system prompt")
+            .tools(List.of("NoSuchTool", "AlsoMissing"))
+            .build();
+    }
+
+    private static AgentDefinition builtInUnavailableToolAgent() {
+        // 显式点名一个「在池中但被 filterToolsForAgent 过滤」的工具 (ExitPlanMode ∈ ALL_AGENT_DISALLOWED).
+        return AgentDefinition.BuiltInAgentDefinition.builder(
+                "test-agent", "when to use", (ctx, dirs) -> "system prompt")
+            .tools(List.of(ToolNameConstants.EXIT_PLAN_MODE_TOOL_NAME))
             .build();
     }
 
@@ -128,20 +152,82 @@ class ResolveAgentToolsTest {
     }
 
     @Test
-    @DisplayName("显式空 tools 列表 → 空工具集 (C-9: wildcard 仅 undefined/['*'], CC agentToolUtils.ts:163-165)")
+    @DisplayName("显式空 tools 列表 → 返回空集, 不拒启 (CC 2.1.334: tools: [] ⇒ tt=\"\", 放行)")
     void resolveAgentTools_explicitEmptyList_shouldReturnEmptyTools() {
-        // WHY: CC hasWildcard = agentTools === undefined || (length===1 && [0]==='*') —
-        //   显式空列表 (tools: []) 既非 undefined 也非 ['*'], 走 by-name 循环返回空集.
-        //   旧 Java 实现把空列表也当 wildcard (双语义混淆) = 全量放行, 与 CC 语义相悖 (S4-1 C-9).
+        // WHY: CC 2.1.334 (abs=363,553,002) ft = tt!=="" && ... ; tools: [] 走 by-name 循环
+        //   零次, invalid/unavailable 均为空 ⇒ tt="" ⇒ 不拒启, 以零工具正常启动.
+        //   旧实现把空列表当「全部落空」拒启, 过度严格 (比 CC 更严也是偏离).
         ToolRegistry registry = new ToolRegistry();
         registry.register(tool(ToolNameConstants.BASH_TOOL_NAME));
         registry.register(tool(ToolNameConstants.FILE_READ_TOOL_NAME));
 
         List<Tool> resolved = executorWith(registry).resolveAgentTools(builtInEmptyToolsAgent());
 
-        assertThat(resolved)
-            .as("显式空列表必须返回空工具集 (CC by-name 循环空遍历), 不得全量放行")
-            .isEmpty();
+        assertThat(resolved).as("tools: [] → 空集, 不拒启").isEmpty();
+    }
+
+    @Test
+    @DisplayName("by-name 全不识别 → 拒启, 消息带未识别名 (CC: tt=\"unrecognized [...]\" + te非空)")
+    void resolveAgentTools_byNameAllUnrecognized_shouldRefuse() {
+        // WHY: CC 2.1.334 (abs=363,553,002) 唯一拒启条件: 显式按名、resolved 为空、invalid 非空、
+        //   父池非空、非 wildcard. 消息三段之一 "unrecognized [a, b]" 必须带出未识别名.
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(tool(ToolNameConstants.BASH_TOOL_NAME)); // 父池非空
+
+        assertThatThrownBy(() -> executorWith(registry).resolveAgentTools(builtInAllUnrecognizedAgent()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("zero tools")
+            .hasMessageContaining("refusing")
+            .hasMessageContaining("unrecognized")
+            .hasMessageContaining("NoSuchTool")
+            .hasMessageContaining("AlsoMissing");
+    }
+
+    @Test
+    @DisplayName("显式按名、名在池但被过滤 (unavailable) → 拒启, 消息带 not available 段 (CC tt 第二段)")
+    void resolveAgentTools_byNameRecognizedButFiltered_shouldRefuse() {
+        // WHY: CC 2.1.334 (abs=363,634,858/363,553,002) 名在池但被 Rf 过滤 → unavailableTools,
+        //   同样令 tt 非空 ⇒ 拒启, 文案 "not available to subagents [...]". 本仓以
+        //   ALL_AGENT_DISALLOWED_TOOLS 中的 ExitPlanMode 作为「在池但被过滤」的现成替身, 不改过滤逻辑.
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(tool(ToolNameConstants.BASH_TOOL_NAME));                       // 父池非空
+        registry.register(tool(ToolNameConstants.EXIT_PLAN_MODE_TOOL_NAME));             // 在池, 但被过滤
+
+        assertThatThrownBy(() -> executorWith(registry).resolveAgentTools(builtInUnavailableToolAgent()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("zero tools")
+            .hasMessageContaining("refusing")
+            .hasMessageContaining("not available to subagents")
+            .hasMessageContaining(ToolNameConstants.EXIT_PLAN_MODE_TOOL_NAME);
+    }
+
+    @Test
+    @DisplayName("wildcard 且父池为空 → 放行, 返回空集 (CC: hasWildcard=true ⇒ ft=false)")
+    void resolveAgentTools_wildcardWithEmptyPool_shouldNotRefuse() {
+        // WHY: CC 2.1.334 hasWildcard=true 使拒启条件不成立; 父池为空时 tt 虽空也放行.
+        ToolRegistry registry = new ToolRegistry(); // 父池为空
+
+        List<Tool> resolved = executorWith(registry).resolveAgentTools(builtInWildcardAgent());
+
+        assertThat(resolved).as("wildcard + 空父池 → 空集, 不拒启").isEmpty();
+    }
+
+    @Test
+    @DisplayName("省略 tools 且父池为空 → 放行, 返回空集 (CC: undefined = 继承父池, 零工具合法)")
+    void resolveAgentTools_omittedToolsWithEmptyPool_shouldNotRefuse() {
+        // WHY: CC tools 省略 = 继承父会话全部工具 (SDK schema 原文); 父池为空是合法零工具启动.
+        ToolRegistry registry = new ToolRegistry(); // 父池为空
+
+        List<Tool> resolved = executorWith(registry).resolveAgentTools(builtInOmittedToolsAgent());
+
+        assertThat(resolved).as("省略 tools + 空父池 → 空集, 不拒启").isEmpty();
+
+        // F3: 父池非空但通配展开后为空（唯一工具被过滤）也不得拒启 — CC hasWildcard 使 ft=false,
+        //   与 Gt!==undefined 豁免同效; fork/exact-tools 走 resolveAgentTools(def, exempt=true) 亦不拒启.
+        ToolRegistry filteredEmpty = new ToolRegistry();
+        filteredEmpty.register(tool(ToolNameConstants.EXIT_PLAN_MODE_TOOL_NAME));
+        assertThat(executorWith(filteredEmpty).resolveAgentTools(builtInOmittedToolsAgent()))
+            .as("省略 tools + 父池工具全被过滤 → 空集, 不拒启").isEmpty();
     }
 
     @Test

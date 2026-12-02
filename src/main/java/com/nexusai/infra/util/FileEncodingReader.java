@@ -187,6 +187,9 @@ public final class FileEncodingReader {
      *       （探查/tool_v4/implementation/probe-bom/probe-report.md §6.2）。</li>
      *   <li><b>utf8</b>：UTF-8 写（含 UTF-8 BOM 时 ﻿ 字符原样保留，与 Java
      *       Files.readString 读回一致，避免 readFileState 内容兜底比对失配）。</li>
+     *   <li><b>原子落盘</b>：委托 {@link AtomicFileWriter#writeBytes}（同目录临时文件 → flush/fsync →
+     *       {@code ATOMIC_MOVE/REPLACE_EXISTING}（Windows 最多重试 5 次）→ 落盘字节数校验；对齐 CC 2.1.334
+     *       {@code writeTextContent}，仅保字节原子性与长度一致，不承诺业务报告内容完整）。</li>
      * </ul>
      *
      * @param filePath 目标文件
@@ -201,16 +204,18 @@ public final class FileEncodingReader {
         if (endings == LineEndingType.CRLF) {
             toWrite = content.replace("\r\n", "\n").replace("\n", "\r\n");
         }
+        byte[] body;
         if (UTF16LE.equals(encoding)) {
             // 对齐 CC：忠实编码 content，不强制前置 BOM（PROBE-BOM EV-IMP-001/004）
-            byte[] body = toWrite.getBytes(Charset.forName(toJavaCharsetName(encoding)));
-            Files.write(filePath, body);
+            body = toWrite.getBytes(Charset.forName(toJavaCharsetName(encoding)));
         } else {
-            Files.writeString(filePath, toWrite, StandardCharsets.UTF_8);
+            body = toWrite.getBytes(StandardCharsets.UTF_8);
         }
+        // 收口到原子写（temp + fsync + ATOMIC_MOVE + 字节数校验，对齐 CC 2.1.334 writeTextContent）
+        AtomicFileWriter.writeBytes(filePath, body);
         if (log.isDebugEnabled()) {
-            log.debug("FileEncodingReader: 写回完成 encoding={} endings={} bytes={}（对齐 CC writeTextContent）",
-                encoding, endings, toWrite.length());
+            log.debug("FileEncodingReader: 写回完成 encoding={} endings={} bytes={}（对齐 CC writeTextContent 原子写）",
+                encoding, endings, body.length);
         }
     }
 

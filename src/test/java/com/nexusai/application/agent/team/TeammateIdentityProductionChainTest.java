@@ -17,6 +17,7 @@ import com.nexusai.domain.schedule.ScheduleService;
 import com.nexusai.infra.llm.AssistantMessage;
 import com.nexusai.infra.llm.LlmProvider;
 import com.nexusai.infra.llm.LlmProviderFactory;
+import com.nexusai.infra.util.SwarmConstants;
 import com.nexusai.model.schedule.dto.ScheduleCreateRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -228,6 +229,22 @@ class TeammateIdentityProductionChainTest {
         CountDownLatch turnFinished = new CountDownLatch(1);
         spawner.setSubagentExecutor(
             subagentExecutor(registry, scriptedShutdownResponseProvider(turnFinished, true)));
+
+        // [E2] 按新契约补齐 pending 前置：team-lead 向 alice 邮箱落真实 shutdown_request（对齐 TeamDeleteTool 路径），
+        // 保留生产原形 request_id "shutdown-alice@team-x-1699999999999"，维持对 parseRequestId 退化的判别力。
+        TeammateMailbox.ShutdownRequestMessage pendingReq =
+            TeammateMailbox.createShutdownRequestMessage(
+                "shutdown-alice@team-x-1699999999999",
+                SwarmConstants.TEAM_LEAD_NAME,
+                "Team cleanup requested by team lead");
+        TeammateMailbox.writeToMailbox(
+            "alice",
+            TeammateMailbox.TeammateMessage.of(
+                SwarmConstants.TEAM_LEAD_NAME,
+                TeammateMailbox.toCompactJson(pendingReq),
+                TeammateMailbox.isoNow(),
+                null),
+            "team-x");
 
         SpawnInProcess.InProcessSpawnOutput out = spawner.spawnInProcessTeammate(
             new SpawnInProcess.InProcessSpawnConfig("alice", "team-x", "do X", null, false, null),

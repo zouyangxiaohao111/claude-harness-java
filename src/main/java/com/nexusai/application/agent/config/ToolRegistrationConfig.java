@@ -1682,8 +1682,10 @@ public class ToolRegistrationConfig {
             // [FIX-SM] ObjectProvider 懒解析 autoCompactor → isAutoCompactEnabled 门控。
             //   避免 autoCompactor(→sessionMemoryService) ↔ sessionMemoryService(→autoCompactor)
             //   构造期循环依赖：ObjectProvider 注入的是惰性代理，@PostConstruct 时才触发解析；
-            //   autoCompactor.isAutoCompactEnabled() 只读 env + userConfig 字段（不依赖 SM），
-            //   解析安全。解析失败/未就绪 → 默认 true（不门控，同 null supplier 语义）。
+            //   autoCompactor.isAutoCompactEnabled() 只读 env + userConfig + DB 字段（不依赖 SM），
+            //   解析安全。⛔ [SM-FAIL-SAFE 2026-12-02] 解析失败/未就绪 → 返回 false（关闭，不启用
+            //   SM 提取），由 sessionMemoryPostRefreshInit（ContextRefreshedEvent）在单例全部就绪后
+            //   二次 initSessionMemory 重新评估 —— 旧实现「失败默认 true」会在业务关闭场景下复活 SM。
             org.springframework.beans.factory.ObjectProvider<AutoCompactor> autoCompactorProvider,
             // [OD-01 S4] SM 压缩双 flag（tengu_session_memory && tengu_sm_compact）· sessionMemoryCompact.ts:412-420。
             //   FeatureFlags bean → nexusai.feature.sm-session-memory / sm-compact 属性（FeatureFlags.java:110-115）。
@@ -1773,13 +1775,25 @@ public class ToolRegistrationConfig {
         // [FIX-SM] initSessionMemory isAutoCompactEnabled 门控（CC sessionMemory.ts:360-371）·
         //   SessionMemory 服务于压缩，autoCompact 关闭 → 不注册提取 hook
         svc.setAutoCompactEnabledSupplier(() -> {
+            // [SM-FAIL-SAFE 2026-12-02] fail-safe：解析不到 AutoCompactor（如 @PostConstruct 期
+            //   sessionMemoryService 仍在创建中，autoCompactor→sessionMemoryService 反向依赖触发
+            //   BeanCurrentlyInCreationException）时，**绝不再默认 true 启用 SM 提取** —— 条件
+            //   均未满足时注入默认「开」会让 SM 提取/PostSamplingHook 在业务明令关闭的场景下复活
+            //   （同 D 启动竞态类问题）。此处返回 false（关闭），由 ContextRefreshedEvent 触发
+            //   的二次 initSessionMemory（见 sessionMemoryPostRefreshInit Bean）在所有单例就绪后
+            //   重新评估并正确注册。
             try {
                 AutoCompactor ac = autoCompactorProvider.getIfAvailable();
-                return ac != null && ac.isAutoCompactEnabled();
+                if (ac == null) {
+                    log.warn("[sessionMemoryService] autoCompactor 尚未就绪（未创建）→ fail-safe 不启用 SM 提取，"
+                        + "待上下文刷新后重新评估（CC sessionMemory.ts:360-371 门控）");
+                    return false;
+                }
+                return ac.isAutoCompactEnabled();
             } catch (Exception e) {
-                log.warn("[sessionMemoryService bean] autoCompactorProvider 懒解析失败，默认启用 SM 提取: {}",
-                    e.toString());
-                return true;
+                log.warn("[sessionMemoryService] autoCompactorProvider 懒解析失败 → fail-safe 关闭 SM 提取"
+                    + "（不再默认启用；待上下文刷新后重新评估）: {}", e.toString());
+                return false;
             }
         });
         log.info("IMP-M-P0-3/P1-3/C-1/FIX-SM: 注册 SessionMemoryService → AutoCompactor /compact 注入 "
@@ -1788,6 +1802,40 @@ public class ToolRegistrationConfig {
             fallbackBaseDir, queryLoopForkedQuery != null,
             isEnvTruthy(System.getenv("NEXUSAI_SESSION_MEMORY")), telemetry != null);
         return svc;
+    }
+
+    /**
+     * [SM-FAIL-SAFE 2026-12-02] 上下文刷新后二次 {@code initSessionMemory()}。
+     *
+     * <p><b>WHY</b>: {@link #sessionMemoryService} 的 {@code @PostConstruct} 在 bean 创建期求值
+     * {@code autoCompactEnabledSupplier}，此时 {@code autoCompactor} 尚未创建（autoCompactor
+     * 反向依赖本 bean → BeanCurrentlyInCreationException），fail-safe 返回 false 不注册 hook。
+     * 若不补二次触发，SM 提取会在「本应开启」的场景下永远不注册；反之旧实现「失败默认 true」
+     * 会在「业务明确关闭」的场景下复活 SM 提取。本 Bean 在 {@link ContextRefreshedEvent}（所有
+     * 单例创建完成后）再次调用 {@code initSessionMemory()}（内部 {@code hookRegistered} 幂等），
+     * 使门控按真实 {@code autoCompactor.isAutoCompactEnabled()}（env + userConfig + DB settings）
+     * 正确求值 —— 该判定只读配置字段，不依赖 SM，无循环风险。
+     */
+    @Bean
+    public org.springframework.context.ApplicationListener<org.springframework.context.event.ContextRefreshedEvent>
+            sessionMemoryPostRefreshInit(
+            org.springframework.beans.factory.ObjectProvider<
+                com.nexusai.application.agent.memory.SessionMemoryService> sessionMemoryServiceProvider) {
+        return event -> {
+            com.nexusai.application.agent.memory.SessionMemoryService sm =
+                sessionMemoryServiceProvider.getIfAvailable();
+            if (sm == null) {
+                return;
+            }
+            try {
+                sm.initSessionMemory();
+                log.info("[SM-FAIL-SAFE] ContextRefreshedEvent → 二次 initSessionMemory 完成"
+                    + "（按 autoCompactor.isAutoCompactEnabled 真实门控）");
+            } catch (Exception e) {
+                log.warn("[SM-FAIL-SAFE] ContextRefreshedEvent 二次 initSessionMemory 失败（保持不启用）: {}",
+                    e.toString());
+            }
+        };
     }
 
     /**

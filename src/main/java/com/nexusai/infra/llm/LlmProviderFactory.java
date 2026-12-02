@@ -8,8 +8,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>路由规则：
  * <ul>
- *   <li>{@code config == null} 或 {@code config.apiKey()} 为空 → 走 {@link MockLlmProvider}
- *       （开发模式 / 兜底 / 失败演示）</li>
+ *   <li>{@code config == null} 或 {@code config.apiKey()} 为空 → [2026-12-02 用户裁定]
+ *       显式抛 {@link IllegalStateException}（⛔ 不再回落 {@link MockLlmProvider}）</li>
  *   <li>{@code providerType == "openai_compatible"} → {@link OpenAiSdkProvider}（官方 openai-java SDK）·
  *       [ODF-B2 / OpenAI-SDK 迁移] 默认路由走官方 SDK，对齐 CC 官方 SDK 优先
  *       （Open-ClaudeCode/src/services/api/client.ts:1 {@code import Anthropic from '@anthropic-ai/sdk'}）·
@@ -35,7 +35,11 @@ import org.springframework.stereotype.Component;
 @Component
 public class LlmProviderFactory {
 
-    @Autowired private LlmProvider mockLlmProvider;
+    /**
+     * [2026-12-02 用户裁定] Mock 兜底已移除：未配置可用凭据时 {@link #getProvider} 直接抛
+     * {@link IllegalStateException}，⛔ 不再静默回落 Mock 把「没配 key」伪装成成功。
+     * 不再持有 mockLlmProvider 字段（避免按类型注入时与 4 个真实 provider bean 歧义）。
+     */
     @Autowired private LlmProvider openAiSdkProvider;
     /** 真实协议实现由协议 peer 提供（bean 名 = googleGeminiProvider，type=gemini_code_assist）。 */
     @Autowired(required = false) private LlmProvider googleGeminiProvider;
@@ -45,9 +49,9 @@ public class LlmProviderFactory {
     /**
      * 按 provider type + config 路由。
      *
-     * @param config       解密后的配置；null 或 apiKey 空 → mock（Google 订阅例外：fail-loud）
+     * @param config       解密后的配置；null 或 apiKey 空 → 抛 {@link IllegalStateException}（无 Mock 兜底）
      * @param providerType "openai_compatible" / "openai_sdk" / "anthropic" / "gemini_code_assist" / null
-     * @return 非 null；Google 订阅 bean 缺失时抛错，⛔ 不退 OpenAI/mock
+     * @return 命中的真实 provider（永不返回 Mock）；Google 订阅 bean 缺失时抛错，⛔ 不退 OpenAI/mock
      */
     public LlmProvider getProvider(ProviderConfig config, String providerType) {
         // Google 订阅必须精确路由到真实实现：凭据/bean 缺失一律 fail-loud，
@@ -62,8 +66,11 @@ public class LlmProviderFactory {
             }
             return googleGeminiProvider;
         }
+        // [2026-12-02 用户裁定] 移除 Mock 兜底：凭据缺失/不可用时显式失败（SDK 与客户端一致）。
         if (config == null || !config.isUsable()) {
-            return mockLlmProvider;
+            throw new IllegalStateException(
+                "未配置可用模型凭据（provider/apiKey 为空或不可用），拒绝发起模型调用"
+                    + "（不再静默回落 MockLlmProvider；请配置 provider 明文密钥）");
         }
         if (providerType == null || providerType.isBlank()) {
             return openAiSdkProvider;     // 默认 OpenAI 兼容 · [ODF-B2] 官方 SDK 优先

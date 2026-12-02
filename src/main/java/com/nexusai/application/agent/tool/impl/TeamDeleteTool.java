@@ -401,10 +401,15 @@ public class TeamDeleteTool implements Tool {
         String requestId = "shutdown-" + fullAgentId + "-" + System.currentTimeMillis();
         TeammateMailbox.ShutdownRequestMessage shutdown = TeammateMailbox.createShutdownRequestMessage(
                 requestId, SwarmConstants.TEAM_LEAD_NAME, "Team cleanup requested by team lead");
-        TeammateMailbox.writeToMailbox(memberName,
+        boolean written = TeammateMailbox.writeToMailbox(memberName,
                 TeammateMailbox.TeammateMessage.of(SwarmConstants.TEAM_LEAD_NAME,
                         TeammateMailbox.toCompactJson(shutdown), TeammateMailbox.isoNow(), null),
                 teamName);
+        if (!written) {
+            log.warn("[TeamDeleteTool] 发送 shutdown_request 写盘失败 agent={} team={} requestId={}",
+                    memberName, teamName, requestId);
+            return false;
+        }
         log.info("[TeamDeleteTool] 已发送 shutdown_request agent={} team={} requestId={}",
                 memberName, teamName, requestId);
         return true;

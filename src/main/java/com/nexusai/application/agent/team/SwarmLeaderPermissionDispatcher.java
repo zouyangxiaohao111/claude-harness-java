@@ -5,10 +5,12 @@ import com.nexusai.application.agent.tasks.TaskSystemConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,6 +68,26 @@ public class SwarmLeaderPermissionDispatcher {
     /** 测试/接线用 setter（teamHelpers · leadSessionId 分桶键解析）。 */
     public void setTeamHelpers(TeamHelpers teamHelpers) {
         this.teamHelpers = teamHelpers;
+    }
+
+    /** 可选 STOMP 模板 · 无确认表面（auto-deny）且写盘失败时向 leader 会话推送可见错误。 */
+    @Autowired(required = false)
+    private SimpMessagingTemplate ws;
+
+    /** 测试/接线用 setter（ws · STOMP 推送模板）。 */
+    public void setWs(SimpMessagingTemplate ws) {
+        this.ws = ws;
+    }
+
+    /** 权限响应双通道写盘结果。 */
+    private record ResponseDelivery(boolean resolved, boolean sent) {
+        boolean allSucceeded() {
+            return resolved && sent;
+        }
+
+        boolean bothFailed() {
+            return !resolved && !sent;
+        }
     }
 
     /**
@@ -160,8 +182,15 @@ public class SwarmLeaderPermissionDispatcher {
             log.warn("[SwarmLeader] 无 leader ToolUseConfirm 队列（会话桶 session={}），自动 deny 请求"
                     + " id={} tool={} worker={}", leadSessionId, request.requestId(), request.toolName(),
                     request.agentId());
-            resolveAndRespond(request.requestId(), request.agentId(), teamName,
+            ResponseDelivery outcome = resolveAndRespondDetailed(request.requestId(), request.agentId(), teamName,
                     "rejected", null, null, "No leader confirm surface available");
+            if (!outcome.sent()) {
+                String detail = outcome.bothFailed()
+                        ? "自动 deny 权限响应双通道（resolved/ 与 mailbox）均写入失败"
+                        : "自动 deny 权限响应 mailbox 写入失败";
+                notifyDeliveryFailure(leadSessionId, request.requestId(), request.toolUseId(),
+                        request.agentId(), detail);
+            }
             return;
         }
         // 构建 ToolUseConfirm 队列条目（对齐 CC useInboxPoller.ts:278-336），onAllow/onReject/onAbort
@@ -170,13 +199,13 @@ public class SwarmLeaderPermissionDispatcher {
                 request.toolName(), request.toolUseId(), request.description(), request.input(),
                 request.agentId(), "cyan", System.currentTimeMillis(),
                 // onAllow（CC :305-320）：leader 批准 → approved + updatedInput + permissionUpdates
-                (updatedInput, permissionUpdates) -> resolveAndRespond(request.requestId(), request.agentId(),
+                (updatedInput, permissionUpdates) -> respondOrThrow(request.requestId(), request.agentId(),
                         teamName, "approved", updatedInput, toObjectList(permissionUpdates), null),
                 // onReject（CC :321-332）：leader 拒绝 → rejected + feedback
-                feedback -> resolveAndRespond(request.requestId(), request.agentId(),
+                feedback -> respondOrThrow(request.requestId(), request.agentId(),
                         teamName, "rejected", null, null, feedback),
                 // onAbort（CC :297-304）：leader 中止 → rejected
-                () -> resolveAndRespond(request.requestId(), request.agentId(),
+                () -> respondOrThrow(request.requestId(), request.agentId(),
                         teamName, "rejected", null, null, null));
         // setter 队列推送：dedup by toolUseId（CC :340-345）
         setter.apply(queue -> {
@@ -211,8 +240,15 @@ public class SwarmLeaderPermissionDispatcher {
             log.warn("[SwarmLeader] 无 leader ToolUseConfirm 队列（会话桶 session={}），自动 deny sandbox"
                     + " 请求 id={} host={} worker={}", leadSessionId, request.requestId(), host,
                     request.workerName());
-            SwarmPermissionSync.sendSandboxPermissionResponseViaMailbox(
+            boolean sent = SwarmPermissionSync.sendSandboxPermissionResponseViaMailbox(
                     request.workerName(), request.requestId(), host, false, teamName);
+            if (!sent) {
+                String detail = "自动 deny sandbox 权限响应写盘失败";
+                log.error("[SwarmLeader] {} id={} host={} worker={} team={}",
+                        detail, request.requestId(), host, request.workerName(), teamName);
+                notifyDeliveryFailure(leadSessionId, request.requestId(), request.requestId(),
+                        request.workerName(), detail);
+            }
             return;
         }
         // sandbox 请求转通用 ToolUseConfirm 队列条目（host 承载于 input，供确认表面展示「网络访问」）
@@ -220,13 +256,13 @@ public class SwarmLeaderPermissionDispatcher {
                 "network", request.requestId(), "network access to " + host,
                 Map.of("host", host), request.workerName(), "cyan", System.currentTimeMillis(),
                 // onAllow → 放行 sandbox（CC sandbox allow）
-                (updatedInput, permissionUpdates) -> SwarmPermissionSync.sendSandboxPermissionResponseViaMailbox(
+                (updatedInput, permissionUpdates) -> sendSandboxResponseOrThrow(
                         request.workerName(), request.requestId(), host, true, teamName),
                 // onReject → 拒绝 sandbox
-                feedback -> SwarmPermissionSync.sendSandboxPermissionResponseViaMailbox(
+                feedback -> sendSandboxResponseOrThrow(
                         request.workerName(), request.requestId(), host, false, teamName),
                 // onAbort → 拒绝 sandbox
-                () -> SwarmPermissionSync.sendSandboxPermissionResponseViaMailbox(
+                () -> sendSandboxResponseOrThrow(
                         request.workerName(), request.requestId(), host, false, teamName));
         setter.apply(queue -> {
             if (queue.stream().anyMatch(q -> Objects.equals(q.toolUseId(), request.requestId()))) {
@@ -246,23 +282,104 @@ public class SwarmLeaderPermissionDispatcher {
      * 写 resolved/ + 发 mailbox 响应 · 双通道闭环（对齐 CC onAllow/onReject/onAbort 全为
      * sendPermissionResponseViaMailbox，:298/309/322；Java 额外喂磁盘 poller，R2 见类 JavaDoc）。
      *
+     * <p>检查 {@code resolvePermission} 与 {@code sendPermissionResponseViaMailbox} 两个返回值，
+     * 任一失败即返回 {@code false}；双失败记 {@code log.error}。
+     *
      * @param decision           CC original: decision（'approved' | 'rejected'，permissionSync.ts:97）
      * @param updatedInput       CC original: updatedInput（useInboxPoller.ts:310）— allow 时修改后 input
      * @param permissionUpdates  CC original: permissionUpdates（useInboxPoller.ts:311）— allow 时权限更新
      * @param feedback           CC original: feedback（useInboxPoller.ts:323）— reject 附言
+     * @return true = 双通道均写入成功；false = 任一通道失败
      */
-    private void resolveAndRespond(String requestId, String workerAgentId, String teamName,
-                                   String decision, Map<String, Object> updatedInput,
-                                   List<Object> permissionUpdates, String feedback) {
+    boolean resolveAndRespond(String requestId, String workerAgentId, String teamName,
+                              String decision, Map<String, Object> updatedInput,
+                              List<Object> permissionUpdates, String feedback) {
+        return resolveAndRespondDetailed(
+                requestId, workerAgentId, teamName, decision, updatedInput, permissionUpdates, feedback)
+                .allSucceeded();
+    }
+
+    private ResponseDelivery resolveAndRespondDetailed(String requestId, String workerAgentId, String teamName,
+                                                       String decision, Map<String, Object> updatedInput,
+                                                       List<Object> permissionUpdates, String feedback) {
         SwarmPermissionSync.PermissionResolution resolution =
                 new SwarmPermissionSync.PermissionResolution(decision, "leader",
                         feedback, updatedInput, permissionUpdates);
         // 1. resolved/ 目录（喂 Java 既有磁盘 poller；CC permissionSync.ts:356 'Called by the team leader'）
-        SwarmPermissionSync.resolvePermission(requestId, resolution, teamName);
+        boolean resolved = SwarmPermissionSync.resolvePermission(requestId, resolution, teamName);
         // 2. mailbox 响应回传 worker（CC 主通道）
-        SwarmPermissionSync.sendPermissionResponseViaMailbox(workerAgentId, resolution, requestId, teamName);
-        if (log.isDebugEnabled()) {
+        boolean sent = SwarmPermissionSync.sendPermissionResponseViaMailbox(workerAgentId, resolution, requestId, teamName);
+        if (!resolved && !sent) {
+            log.error("[SwarmLeader] 权限响应双通道写失败（resolved/ 与 mailbox 均失败）id={} decision={} worker={} team={}",
+                    requestId, decision, workerAgentId, teamName);
+        } else if (!sent) {
+            log.error("[SwarmLeader] 权限响应 mailbox 写失败（resolved/ 已写）id={} decision={} worker={} team={}",
+                    requestId, decision, workerAgentId, teamName);
+        } else if (!resolved) {
+            log.warn("[SwarmLeader] 权限响应 resolved/ 写失败或无 pending（mailbox 已写）id={} decision={} worker={} team={}",
+                    requestId, decision, workerAgentId, teamName);
+        } else if (log.isDebugEnabled()) {
             log.debug("[SwarmLeader] 已响应请求 id={} decision={} → worker {}", requestId, decision, workerAgentId);
+        }
+        return new ResponseDelivery(resolved, sent);
+    }
+
+    /**
+     * ToolUseConfirm 回调写盘包装：mailbox 主通道（或双通道）写失败时抛 {@link IllegalStateException}，
+     * 由 {@code LeaderPermissionConfirmBridge.onResponse} 保留 entry 并向前端推送可见错误以允许重试。
+     */
+    private void respondOrThrow(String requestId, String workerAgentId, String teamName,
+                                String decision, Map<String, Object> updatedInput,
+                                List<Object> permissionUpdates, String feedback) {
+        ResponseDelivery outcome = resolveAndRespondDetailed(
+                requestId, workerAgentId, teamName, decision, updatedInput, permissionUpdates, feedback);
+        if (!outcome.sent()) {
+            String detail = outcome.bothFailed()
+                    ? "权限响应双通道（resolved/ 与 mailbox）均写入失败"
+                    : "权限响应 mailbox 写入失败";
+            throw new IllegalStateException(detail + ": requestId=" + requestId
+                    + ", decision=" + decision + ", worker=" + workerAgentId + ", team=" + teamName);
+        }
+    }
+
+    /**
+     * Sandbox ToolUseConfirm 回调写盘包装：写失败记 {@code log.error} 并抛 {@link IllegalStateException}，
+     * 由 {@code LeaderPermissionConfirmBridge.onResponse} 保留 entry 并向前端推送可见错误以允许重试。
+     */
+    private void sendSandboxResponseOrThrow(String workerName, String requestId,
+                                            String host, boolean allow, String teamName) {
+        boolean sent = SwarmPermissionSync.sendSandboxPermissionResponseViaMailbox(
+                workerName, requestId, host, allow, teamName);
+        if (!sent) {
+            log.error("[SwarmLeader] sandbox 权限响应写盘失败 id={} host={} allow={} worker={} team={}",
+                    requestId, host, allow, workerName, teamName);
+            throw new IllegalStateException("sandbox 权限响应写入失败: requestId=" + requestId
+                    + ", host=" + host + ", allow=" + allow + ", worker=" + workerName + ", team=" + teamName);
+        }
+    }
+
+    /** 复用既有 STOMP {@code /permission-delivery} 通道上报无确认表面（auto-deny）场景下的写失败。 */
+    private void notifyDeliveryFailure(String leadSessionId, String requestId, String toolUseId,
+                                       String workerName, String reason) {
+        if (ws == null || leadSessionId == null || leadSessionId.isBlank()) {
+            return;
+        }
+        try {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("channel", "swarm_mailbox");
+            item.put("peerName", workerName);
+            item.put("reasonCode", "permission_response_write_failed");
+            item.put("reason", reason);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("requestId", requestId);
+            if (toolUseId != null && !toolUseId.isBlank()) {
+                payload.put("toolUseId", toolUseId);
+            }
+            payload.put("failures", List.of(item));
+            ws.convertAndSend("/topic/sessions/" + leadSessionId + "/permission-delivery", payload);
+        } catch (Exception e) {
+            log.warn("[SwarmLeader] 推送 permission-delivery 失败 session={} requestId={} err={}",
+                    leadSessionId, requestId, e.toString());
         }
     }
 

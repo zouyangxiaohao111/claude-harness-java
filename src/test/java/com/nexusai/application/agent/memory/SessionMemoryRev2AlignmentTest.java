@@ -149,6 +149,60 @@ class SessionMemoryRev2AlignmentTest {
     }
 
     // ════════════════════════════════════════════════════════════════════
+    // [SM-FAIL-SAFE 2026-12-02] autoCompactEnabledSupplier 解析失败 → 不注册 hook
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[SM-FAIL-SAFE] supplier 抛异常（等价 autoCompactor 未就绪）→ 不注册 PostSamplingHook，"
+        + "绝不默认启用 SM 提取")
+    void autoCompactSupplierFailure_failSafe_doesNotRegisterHook() {
+        // WHY（规则 9）: 旧实现在 supplier 解析失败时 return true（默认启用）——
+        //   生产 Join 模式的 @PostConstruct 期必然命中 BeanCurrentlyInCreationException
+        //   （autoCompactor 反向依赖本 bean），会把业务明确关闭的 SM 提取偷偷复活。
+        //   变红实验：把 supplier catch 分支的 return false 改回 true → 本断言变红。
+        SessionMemoryService svc = new SessionMemoryService(baseDir);
+        svc.setUserTypeIsAnt(() -> false);
+        svc.setAutoCompactEnabledSupplier(() -> {
+            throw new IllegalStateException(
+                "Error creating bean with name 'autoCompactor': currently in creation");
+        });
+
+        svc.initSessionMemory();
+
+        assertThat(com.nexusai.application.agent.hook.PostSamplingHookRegistry.registeredCount())
+            .as("解析失败必须 fail-safe 关闭（不注册 hook），不能默认启用 SM 提取")
+            .isZero();
+    }
+
+    @Test
+    @DisplayName("[SM-FAIL-SAFE] supplier 正常返回 true → 注册 hook（正例对照，证明上例不是恒红）")
+    void autoCompactSupplierTrue_registersHook() {
+        SessionMemoryService svc = new SessionMemoryService(baseDir);
+        svc.setUserTypeIsAnt(() -> false);
+        svc.setAutoCompactEnabledSupplier(() -> true);
+
+        svc.initSessionMemory();
+
+        assertThat(com.nexusai.application.agent.hook.PostSamplingHookRegistry.registeredCount())
+            .as("autoCompact 启用 → 正常注册 PostSamplingHook（DD 正例，证明负例断言有鉴别力）")
+            .isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("[SM-FAIL-SAFE] supplier 返回 false → 不注册 hook（业务关闭场景）")
+    void autoCompactSupplierFalse_doesNotRegisterHook() {
+        SessionMemoryService svc = new SessionMemoryService(baseDir);
+        svc.setUserTypeIsAnt(() -> false);
+        svc.setAutoCompactEnabledSupplier(() -> false);
+
+        svc.initSessionMemory();
+
+        assertThat(com.nexusai.application.agent.hook.PostSamplingHookRegistry.registeredCount())
+            .as("autoCompact 关闭 → 不注册 PostSamplingHook（CC sessionMemory.ts:369-371）")
+            .isZero();
+    }
+
+    // ════════════════════════════════════════════════════════════════════
     // SM-08 · gate_disabled ant-only + 一次性（sessionMemory.ts:286-288）
     // ════════════════════════════════════════════════════════════════════
 

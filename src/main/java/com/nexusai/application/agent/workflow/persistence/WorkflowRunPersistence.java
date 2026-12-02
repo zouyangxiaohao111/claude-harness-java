@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -78,24 +79,30 @@ public final class WorkflowRunPersistence {
         return m;
     }
 
-    /** runsDir 单一源 · 生产 = {@code WorkflowPortsImpl::defaultRunsDir}（经 {@code WorkflowServiceImpl}
-     *  显式传 {@code null} 会话 → 进程默认）；测试注入 tmpdir。
-     *
-     *  <p><b>[批 3c 已知边界] 无会话形参</b>：本类 runsDir 的<b>唯一</b>消费点是
-     *  {@link #attachRunStatePersistence} 的 run_done 总线订阅者（{@code bus.subscribe(...)} 回调，
-     *  跑在发事件线程，手上只有 {@code runId}，没有任何会话来源）。改接缝为会话感知在本类<b>无消费者</b>
-     *  —— {@code WorkflowServiceImpl} 侧已把会话感知解析器收拢为显式 {@code null}，本类保持无参
-     *  Supplier（也避免破坏 {@code WorkflowRunPersistenceTest} 的既有构造调用）。 */
-    private final Supplier<String> runsDirProvider;
+    /** 按 runId 解析持久化 runsDir（发起会话的项目 runsDir；无登记时由调用方回落）。 */
+    private final Function<String, String> runsDirByRunId;
+    /** 按 runId 解析发起会话 ID（run_done 落盘时补齐 RunProgress.ownerSessionId）。 */
+    private final Function<String, String> ownerSessionByRunId;
 
     /**
-     * 构造 · 类加载即持有 runsDirProvider（persistence.ts:186-193 attachRunStatePersistence 的
-     * runsDirProvider 参数等价物；生产默认、测试注入 tmp）。
+     * 构造 · 兼容既有无参 runsDirProvider（测试注入 tmpdir 等场景）。
      *
      * @param runsDirProvider runsDir 解析器（{@code <projectRoot>/.{appName}/workflow-runs}，appName 默认 nexusai）
      */
     public WorkflowRunPersistence(Supplier<String> runsDirProvider) {
-        this.runsDirProvider = runsDirProvider != null ? runsDirProvider : () -> null;
+        this(runsDirProvider != null ? runId -> runsDirProvider.get() : runId -> null, null);
+    }
+
+    /**
+     * 构造 · 按 runId 解析发起会话项目的 runsDir 与 ownerSessionId，统一 script.js 与 state.json 落盘目录。
+     *
+     * @param runsDirByRunId      runId → 发起会话项目 runsDir 解析器
+     * @param ownerSessionByRunId runId → 发起会话 ID 解析器（可 null）
+     */
+    public WorkflowRunPersistence(Function<String, String> runsDirByRunId,
+                                  Function<String, String> ownerSessionByRunId) {
+        this.runsDirByRunId = runsDirByRunId != null ? runsDirByRunId : runId -> null;
+        this.ownerSessionByRunId = ownerSessionByRunId != null ? ownerSessionByRunId : runId -> null;
     }
 
     /**
@@ -192,6 +199,7 @@ public final class WorkflowRunPersistence {
             if (runNode == null || !runNode.isObject()) {
                 return null;
             }
+            // 兼容旧 state.json：缺失 ownerSessionId 时 Jackson 自动按 null 反序列化（方案 A 隐藏/拒绝）
             RunProgress run = MAPPER.treeToValue(runNode, RunProgress.class);
             // persistence.ts:86-87 runId / status 必须是 string（Java record 类型化后为 null 校验）
             if (run == null || run.runId() == null || run.status() == null) {
@@ -358,8 +366,14 @@ public final class WorkflowRunPersistence {
             if (run == null) {
                 return;
             }
+            if (run.ownerSessionId() == null || run.ownerSessionId().isBlank()) {
+                String owner = ownerSessionByRunId.apply(done.runId());
+                if (owner != null && !owner.isBlank()) {
+                    run = run.toBuilder().ownerSessionId(owner).build();
+                }
+            }
             try {
-                String dir = runsDirProvider.get();
+                String dir = runsDirByRunId.apply(done.runId());
                 // persistence.ts:200 写盘（best-effort 吞异常）
                 writeRunState(dir, run);
                 // persistence.ts:203-208 写盘后才清（新 run 已在磁盘并计为最新，绝不误删自己）

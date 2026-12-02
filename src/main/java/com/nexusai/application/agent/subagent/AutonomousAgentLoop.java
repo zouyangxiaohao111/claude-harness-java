@@ -62,6 +62,9 @@ public class AutonomousAgentLoop {
 
     private static final Logger log = LoggerFactory.getLogger(AutonomousAgentLoop.class);
 
+    private static final com.fasterxml.jackson.databind.ObjectMapper PROTOCOL_FRAME_JSON =
+        new com.fasterxml.jackson.databind.ObjectMapper();
+
     /** s17-P1-2: CC inbox + task poll 间隔 (CC utils/swarm/inProcessRunner.ts:697 POLL_INTERVAL_MS) */
     public static final long IDLE_POLL_INTERVAL_MS = 5_000;
 
@@ -198,6 +201,28 @@ public class AutonomousAgentLoop {
     /** W8-01: alreadyTerminal 守卫 (防 completed/failed/killed 双发, CC :1428/:1479) */
     private final Set<String> terminalTasks = ConcurrentHashMap.newKeySet();
 
+    /** [批单 D3] 终态 idle_notification 一次性发信守卫（防终态与轮末/跨终态双发） */
+    private final java.util.concurrent.atomic.AtomicBoolean terminalIdleNotificationSent =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** [批单 D3] 当前空闲周期是否已在轮末发过 available，供紧随其后的正常退出 complete() 去重 */
+    private volatile boolean idleAvailableSentInCurrentIdlePeriod = false;
+
+    /** [批单 C1] 最近一轮执行结果与最后一条非空 assistant 文本，供 idle_notification 填充 summary/status/result */
+    private final java.util.concurrent.atomic.AtomicReference<com.nexusai.application.agent.tool.impl.SubagentExecutor.SubagentResult> lastTurnResultRef =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicReference<String> lastAssistantTextRef =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** [批单 C1] 当前认领的看板任务与已上报完成的看板任务集合，供 idle_notification 填充 completedTaskId/completedStatus */
+    private final java.util.concurrent.atomic.AtomicReference<ClaimedTaskRef> claimedTaskRef =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private final Set<String> reportedCompletedBoardTaskIds = ConcurrentHashMap.newKeySet();
+
+    private record ClaimedTaskRef(String taskId, String taskListId) {}
+
+    private record TaskCompletionInfo(String completedTaskId, String completedStatus) {}
+
     /** shutdown 标志 (避免阻塞 poll) */
     private volatile boolean shutdownRequested = false;
 
@@ -237,6 +262,8 @@ public class AutonomousAgentLoop {
     /** W8-01: 测试/接线用 setter (taskId). */
     public void setTaskId(String taskId) {
         this.taskId = taskId;
+        this.terminalIdleNotificationSent.set(false);
+        this.idleAvailableSentInCurrentIdlePeriod = false;
     }
 
     /** W8-01: 测试/接线用 setter (taskListId). */
@@ -476,7 +503,7 @@ public class AutonomousAgentLoop {
      *   <li><b>pendingUserMessages 内存优先</b>（:705-739）——每轮最先检查（pollCount 0 时不 sleep
      *       直接查），transcript 注入的用户消息立即消费</li>
      *   <li><b>文件 mailbox 轮询</b>（:763-845）——shutdown_request &gt; team-lead &gt; FIFO
-     *       （AgentMessageBus#pollFileMailbox :186，W8-01 已对齐优先级）</li>
+     *       （{@link #pollMailboxForNextPrompt}，W8-01 优先级 + S2 跳过协议帧）</li>
      *   <li><b>task-list 认领</b>（:853-861）——无 mailbox 消息时 tryClaimNextTask</li>
      *   <li><b>abort → 'aborted'</b>（:867）</li>
      * </ol>
@@ -508,14 +535,13 @@ public class AutonomousAgentLoop {
                 return new WaitResult(WaitResult.TYPE_ABORTED, null, null, null, null);
             }
 
-            // 4. 文件 mailbox 轮询（shutdown > team-lead > FIFO, 已标已读）
+            // 4. 文件 mailbox 轮询（shutdown_request > team-lead > FIFO，跳过结构化协议帧，不注入 prompt）
             if (agentName != null && teamName != null) {
-                Optional<AgentMessageBus.MailboxPollResult> polled =
-                    AgentMessageBus.pollFileMailbox(agentName, teamName);
+                Optional<WaitResult> polled = pollMailboxForNextPrompt(agentName, teamName);
                 if (polled.isPresent()) {
-                    AgentMessageBus.MailboxPollResult m = polled.get();
+                    WaitResult m = polled.get();
                     log.debug("[AutonomousAgentLoop] 收到消息 from={} type={} poll#{}", m.from(), m.type(), pollCount);
-                    return new WaitResult(m.type(), m.from(), m.text(), m.color(), m.summary());
+                    return m;
                 }
             }
 
@@ -539,6 +565,97 @@ public class AutonomousAgentLoop {
             Thread.sleep(ms);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * [S2] 轮询 teammate 文件 inbox 获取下一轮 prompt（shutdown_request &gt; team-lead &gt; FIFO），
+     * 跳过非 shutdown_request 的结构化协议帧（既不标已读抢占专用 poller，也不作为 prompt 注入模型）。
+     */
+    private Optional<WaitResult> pollMailboxForNextPrompt(String targetAgentName, String targetTeamName) {
+        List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox(targetAgentName, targetTeamName);
+
+        // 1. shutdown_request 最高优先（CC inProcessRunner.ts:763-804，交模型决策）
+        for (int i = 0; i < all.size(); i++) {
+            TeammateMailbox.TeammateMessage m = all.get(i);
+            if (m != null && !m.read() && isShutdownRequestFrame(m.text())) {
+                TeammateMailbox.markMessageAsReadByIndex(targetAgentName, targetTeamName, i);
+                return Optional.of(new WaitResult(
+                    WaitResult.TYPE_SHUTDOWN_REQUEST, m.from(), m.text(), m.color(), m.summary()));
+            }
+        }
+
+        // 2. team-lead 普通消息优先（CC :812-819），跳过结构化协议帧
+        for (int i = 0; i < all.size(); i++) {
+            TeammateMailbox.TeammateMessage m = all.get(i);
+            if (m != null && !m.read()
+                    && SwarmConstants.TEAM_LEAD_NAME.equals(m.from())
+                    && !isStructuredProtocolFrame(m.text())) {
+                TeammateMailbox.markMessageAsReadByIndex(targetAgentName, targetTeamName, i);
+                return Optional.of(new WaitResult(
+                    WaitResult.TYPE_NEW_MESSAGE, m.from(), m.text(), m.color(), m.summary()));
+            }
+        }
+
+        // 3. FIFO 兜底普通消息（CC :822-826），跳过结构化协议帧
+        for (int i = 0; i < all.size(); i++) {
+            TeammateMailbox.TeammateMessage m = all.get(i);
+            if (m != null && !m.read() && !isStructuredProtocolFrame(m.text())) {
+                TeammateMailbox.markMessageAsReadByIndex(targetAgentName, targetTeamName, i);
+                return Optional.of(new WaitResult(
+                    WaitResult.TYPE_NEW_MESSAGE, m.from(), m.text(), m.color(), m.summary()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isShutdownRequestFrame(String messageText) {
+        if (messageText == null || messageText.isBlank()) {
+            return false;
+        }
+        if (TeammateMailbox.isShutdownRequest(messageText) != null) {
+            return true;
+        }
+        String trimmed = messageText.trim();
+        if (!trimmed.startsWith("{")) {
+            return false;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode p = PROTOCOL_FRAME_JSON.readTree(trimmed);
+            return p != null && p.isObject() && "shutdown_request".equals(p.path("type").asText());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * [S2] 判定文本是否为不应直接作为普通 prompt 注入模型的结构化协议帧：
+     * 复用 {@link TeammateMailbox#isStructuredProtocolMessage} 与 {@link TeammateMailbox#isShutdownRejected}，
+     * 并覆盖 {@code shutdown_rejected} / {@code teammate_terminated} / {@code plan_approval_*}。
+     */
+    private static boolean isStructuredProtocolFrame(String messageText) {
+        if (messageText == null || messageText.isBlank()) {
+            return false;
+        }
+        if (TeammateMailbox.isStructuredProtocolMessage(messageText)
+                || TeammateMailbox.isShutdownRejected(messageText) != null) {
+            return true;
+        }
+        String trimmed = messageText.trim();
+        if (!trimmed.startsWith("{")) {
+            return false;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode p = PROTOCOL_FRAME_JSON.readTree(trimmed);
+            if (p == null || !p.isObject() || !p.has("type")) {
+                return false;
+            }
+            String type = p.path("type").asText();
+            return "shutdown_rejected".equals(type)
+                || "teammate_terminated".equals(type)
+                || type.startsWith("plan_approval_");
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -596,15 +713,59 @@ public class AutonomousAgentLoop {
      */
     public void sendIdleNotification(String idleReason, String summary, String completedTaskId,
             String completedStatus, String failureReason) {
+        sendIdleNotification(idleReason, summary, completedTaskId, completedStatus, failureReason, null);
+    }
+
+    /**
+     * [批单 C1] 发送 idle 通知到 team-lead 文件 mailbox（补齐 CC idle_notification 完整字段：
+     * from/timestamp/idleReason/summary/completedTaskId/completedStatus/failureReason/result；
+     * failureReason 仅 failed 时写入；result 在 failed 时不携带，对齐 CC qXn/Yto）。
+     */
+    public void sendIdleNotification(String idleReason, String summary, String completedTaskId,
+            String completedStatus, String failureReason, String result) {
         if (agentName == null || teamName == null) return;
-        // T-B P-8: 消息体统一走 TeammateMailbox.createIdleNotification（含 completedTaskId），
-        // 不再内联 Map 构造（原实现缺 completedTaskId 字段）。
-        TeammateMailbox.IdleNotificationMessage notification = TeammateMailbox.createIdleNotification(
-            agentName, idleReason, summary, completedTaskId, completedStatus, failureReason);
-        String json = TeammateMailbox.toCompactJson(notification);
-        TeammateMailbox.writeToMailbox(SwarmConstants.TEAM_LEAD_NAME,
-            TeammateMailbox.TeammateMessage.of(agentName, json, TeammateMailbox.isoNow(), null),
+        String effectiveIdleReason = nonBlank(idleReason);
+        boolean isFailed = "failed".equals(effectiveIdleReason);
+        String effectiveSummary = nonBlank(summary);
+        String effectiveTaskId = nonBlank(completedTaskId);
+        String effectiveCompletedStatus = nonBlank(completedStatus);
+        String effectiveFailureReason = isFailed ? nonBlank(failureReason) : null;
+        String effectiveResult = isFailed ? null : nonBlank(result);
+        String now = TeammateMailbox.isoNow();
+
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("type", "idle_notification");
+        payload.put("from", agentName);
+        payload.put("timestamp", now);
+        if (effectiveIdleReason != null) {
+            payload.put("idleReason", effectiveIdleReason);
+        }
+        if (effectiveSummary != null) {
+            payload.put("summary", effectiveSummary);
+        }
+        if (effectiveTaskId != null) {
+            payload.put("completedTaskId", effectiveTaskId);
+        }
+        if (effectiveCompletedStatus != null) {
+            payload.put("completedStatus", effectiveCompletedStatus);
+        }
+        if (effectiveFailureReason != null) {
+            payload.put("failureReason", effectiveFailureReason);
+        }
+        if (effectiveResult != null) {
+            payload.put("result", effectiveResult);
+        }
+
+        String json = TeammateMailbox.toCompactJson(payload);
+        // [批单 F1] idle_notification 属 best-effort 通知：写盘失败显式忽略结果（writeToMailbox 已记 error），
+        // 仅记 warn，不阻断 setMemberActive(false) 与主循环生命周期流转。
+        boolean written = TeammateMailbox.writeToMailbox(SwarmConstants.TEAM_LEAD_NAME,
+            TeammateMailbox.TeammateMessage.of(agentName, json, now, null),
             teamName);
+        if (!written) {
+            log.warn("[AutonomousAgentLoop] idle_notification 写盘失败（best-effort 忽略，不阻断主循环）agent={} idleReason={}",
+                agentName, effectiveIdleReason);
+        }
         // [Batch2 T1 前置] teammate 转 idle → config.json isActive=false（对齐 CC teammateInit.ts:105
         //   Stop hook {@code void setMemberActive(teamName, agentName, false)}）。否则 appendTeamMember
         //   写入的成员恒无 isActive 字段（= 恒活跃），TeamDelete 活跃守卫/轮询永远被拦截。
@@ -617,8 +778,216 @@ public class AutonomousAgentLoop {
                     agentName, e.getMessage());
             }
         }
-        log.info("[AutonomousAgentLoop] 发送 idle_notification 到 team-lead agent={} idleReason={} completedTaskId={}",
-            agentName, idleReason, completedTaskId);
+        if (written) {
+            log.info("[AutonomousAgentLoop] 发送 idle_notification 到 team-lead agent={} idleReason={} completedTaskId={} completedStatus={}",
+                agentName, effectiveIdleReason, effectiveTaskId, effectiveCompletedStatus);
+        }
+    }
+
+    /** [批单 C1 / D3] 轮末从现有 loop 上下文组装并发送 idle_notification，返回是否发送了 available。 */
+    private boolean sendTurnEndIdleNotification(boolean workWasAborted) {
+        com.nexusai.application.agent.tool.impl.SubagentExecutor.SubagentResult turnResult =
+            lastTurnResultRef.get();
+        boolean turnFailed = !workWasAborted && turnResult != null && "failed".equals(turnResult.status());
+        String idleReason = workWasAborted ? "interrupted" : (turnFailed ? "failed" : "available");
+        String turnOutput = extractTurnOutput();
+        String summary = summarizeOutput(turnOutput);
+        String failureReason = turnFailed ? turnOutput : null;
+        String result = turnFailed ? null : turnOutput;
+        TaskCompletionInfo completion = resolveTurnTaskCompletion(idleReason, turnResult);
+        sendIdleNotification(idleReason, summary, completion.completedTaskId(),
+            completion.completedStatus(), failureReason, result);
+        return "available".equals(idleReason);
+    }
+
+    /** [批单 C1] completed/failed/killed 终态发送 idle_notification（failureReason 仅 failed 时有值）。 */
+    private void sendTerminalIdleNotification(BackgroundTaskStatus status, String error) {
+        String idleReason;
+        if (status == BackgroundTaskStatus.FAILED) {
+            idleReason = "failed";
+        } else if (status == BackgroundTaskStatus.KILLED) {
+            idleReason = "interrupted";
+        } else {
+            idleReason = "available";
+        }
+        String turnOutput = extractTurnOutput();
+        String summary = summarizeOutput(turnOutput);
+        String failureReason = status == BackgroundTaskStatus.FAILED ? nonBlank(error) : null;
+        String result = status == BackgroundTaskStatus.FAILED ? null : turnOutput;
+        TaskCompletionInfo completion = resolveTerminalTaskCompletion(status);
+        sendIdleNotification(idleReason, summary, completion.completedTaskId(),
+            completion.completedStatus(), failureReason, result);
+    }
+
+    private TaskCompletionInfo resolveTurnTaskCompletion(
+            String idleReason,
+            com.nexusai.application.agent.tool.impl.SubagentExecutor.SubagentResult turnResult) {
+        ClaimedTaskRef claimed = claimedTaskRef.get();
+        if (claimed != null) {
+            Optional<Task> taskOpt = safeGetTask(claimed.taskListId(), claimed.taskId());
+            if (taskOpt.isPresent()) {
+                Task task = taskOpt.get();
+                if (task.status() == Task.TaskStatus.COMPLETED) {
+                    claimedTaskRef.compareAndSet(claimed, null);
+                    reportedCompletedBoardTaskIds.add(task.id());
+                    return new TaskCompletionInfo(task.id(), "resolved");
+                }
+                if ("failed".equals(idleReason)) {
+                    return new TaskCompletionInfo(task.id(), "failed");
+                }
+                if (isTaskBlocked(claimed.taskListId(), task)) {
+                    return new TaskCompletionInfo(task.id(), "blocked");
+                }
+                return new TaskCompletionInfo(task.id(), null);
+            }
+            return new TaskCompletionInfo(claimed.taskId(), "failed".equals(idleReason) ? "failed" : null);
+        }
+
+        TaskCompletionInfo boardCompleted = findNewlyCompletedOwnedBoardTask();
+        if (boardCompleted != null) {
+            return boardCompleted;
+        }
+
+        if (turnResult != null) {
+            String effectiveTaskId = nonBlank(taskId);
+            if ("completed".equals(turnResult.status())) {
+                return new TaskCompletionInfo(effectiveTaskId, "resolved");
+            }
+            if ("failed".equals(turnResult.status())) {
+                return new TaskCompletionInfo(effectiveTaskId, "failed");
+            }
+            return new TaskCompletionInfo(effectiveTaskId, null);
+        }
+        return new TaskCompletionInfo(null, null);
+    }
+
+    private TaskCompletionInfo resolveTerminalTaskCompletion(BackgroundTaskStatus status) {
+        if (status == BackgroundTaskStatus.COMPLETED) {
+            ClaimedTaskRef claimed = claimedTaskRef.get();
+            if (claimed != null) {
+                Optional<Task> taskOpt = safeGetTask(claimed.taskListId(), claimed.taskId());
+                if (taskOpt.isPresent() && taskOpt.get().status() == Task.TaskStatus.COMPLETED) {
+                    claimedTaskRef.compareAndSet(claimed, null);
+                    reportedCompletedBoardTaskIds.add(taskOpt.get().id());
+                    return new TaskCompletionInfo(taskOpt.get().id(), "resolved");
+                }
+            }
+            TaskCompletionInfo boardCompleted = findNewlyCompletedOwnedBoardTask();
+            if (boardCompleted != null) {
+                return boardCompleted;
+            }
+            return new TaskCompletionInfo(resolveEffectiveTaskId(), "resolved");
+        }
+        if (status == BackgroundTaskStatus.FAILED) {
+            return new TaskCompletionInfo(resolveEffectiveTaskId(), "failed");
+        }
+        return new TaskCompletionInfo(resolveEffectiveTaskId(), null);
+    }
+
+    private String resolveEffectiveTaskId() {
+        ClaimedTaskRef claimed = claimedTaskRef.get();
+        if (claimed != null && nonBlank(claimed.taskId()) != null) {
+            return claimed.taskId();
+        }
+        return nonBlank(taskId);
+    }
+
+    private String resolveBoardTaskListId() {
+        if (taskState != null && taskState.identity() != null) {
+            return TaskService.getTaskListId(null, taskState.identity());
+        }
+        if (nonBlank(teamName) != null) {
+            return teamName;
+        }
+        return nonBlank(taskListId);
+    }
+
+    private Optional<Task> safeGetTask(String listId, String boardTaskId) {
+        if (taskService == null || listId == null || boardTaskId == null) {
+            return Optional.empty();
+        }
+        try {
+            return taskService.getTask(listId, boardTaskId);
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    private boolean isTaskBlocked(String listId, Task task) {
+        if (task.blockedBy() == null || task.blockedBy().isEmpty() || taskService == null || listId == null) {
+            return false;
+        }
+        try {
+            List<Task> all = taskService.listTasks(listId);
+            Set<String> unresolved = new HashSet<>();
+            for (Task t : all) {
+                if (t.status() != Task.TaskStatus.COMPLETED) {
+                    unresolved.add(t.id());
+                }
+            }
+            return task.blockedBy().stream().anyMatch(unresolved::contains);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private TaskCompletionInfo findNewlyCompletedOwnedBoardTask() {
+        String listId = resolveBoardTaskListId();
+        if (taskService == null || listId == null || agentName == null) {
+            return null;
+        }
+        try {
+            for (Task t : taskService.listTasks(listId)) {
+                if (agentName.equals(t.owner())
+                        && t.status() == Task.TaskStatus.COMPLETED
+                        && reportedCompletedBoardTaskIds.add(t.id())) {
+                    return new TaskCompletionInfo(t.id(), "resolved");
+                }
+            }
+        } catch (Exception e) {
+            log.debug("[AutonomousAgentLoop] 查询已完成看板任务失败: {}", e.toString());
+        }
+        return null;
+    }
+
+    private void seedReportedCompletedBoardTasks() {
+        String listId = resolveBoardTaskListId();
+        if (taskService == null || listId == null || agentName == null) {
+            return;
+        }
+        try {
+            for (Task t : taskService.listTasks(listId)) {
+                if (agentName.equals(t.owner()) && t.status() == Task.TaskStatus.COMPLETED) {
+                    reportedCompletedBoardTaskIds.add(t.id());
+                }
+            }
+        } catch (Exception e) {
+            log.debug("[AutonomousAgentLoop] 初始化已完成看板任务快照失败: {}", e.toString());
+        }
+    }
+
+    private String extractTurnOutput() {
+        com.nexusai.application.agent.tool.impl.SubagentExecutor.SubagentResult r = lastTurnResultRef.get();
+        if (r != null && nonBlank(r.summaryText()) != null) {
+            return r.summaryText().trim();
+        }
+        String assistantText = lastAssistantTextRef.get();
+        return nonBlank(assistantText) != null ? assistantText.trim() : null;
+    }
+
+    private static String summarizeOutput(String output) {
+        if (output == null || output.isBlank()) {
+            return null;
+        }
+        String collapsed = output.replaceAll("\\s+", " ").trim();
+        if (collapsed.isEmpty()) {
+            return null;
+        }
+        return collapsed.length() <= 200 ? collapsed : collapsed.substring(0, 200) + "...";
+    }
+
+    private static String nonBlank(String value) {
+        return value != null && !value.isBlank() ? value : null;
     }
 
     /**
@@ -717,6 +1086,7 @@ public class AutonomousAgentLoop {
             }
             // CC :630-633 认领后置 in_progress (UI 立即反映)
             taskService.updateTask(effectiveListId, candidate.id(), Map.of("status", Task.TaskStatus.IN_PROGRESS));
+            claimedTaskRef.set(new ClaimedTaskRef(candidate.id(), effectiveListId));
             log.info("[AutonomousAgentLoop] 认领任务 #{}: {}", candidate.id(), candidate.subject());
             return Optional.of(formatTaskAsPrompt(candidate));
         } catch (Exception e) {
@@ -789,9 +1159,11 @@ public class AutonomousAgentLoop {
                 taskState = taskState.withError(error).withIsIdle(true);
             }
             isIdle = true;
+        } else if (terminalIdleNotificationSent.compareAndSet(false, true)) {
+            // [批单 D3] 未经 transitionToTerminal 发射时（如未接线 taskFrameworkService）补发一次 failed；
+            // 若终态通知已发送（如先 kill 后 fail）则跳过，避免双发或语义冲突。
+            sendTerminalIdleNotification(BackgroundTaskStatus.FAILED, error);
         }
-        // failed idle 通知（CC :1516-1525，无条件——已 terminal 时也发，对齐 CC failed 路径）
-        sendIdleNotification("failed", null, null, "failed", error);
         return advanced;
     }
 
@@ -825,6 +1197,9 @@ public class AutonomousAgentLoop {
             log.debug("[AutonomousAgentLoop] kill: task {} type/status 非 running, no-op", taskId);
             return false;
         }
+        // [批单 D1] 在开始终止/删除前取当前时间快照，作为 removeMemberByAgentId 的 onlyIfJoinedBefore 守卫：
+        // joinedAt >= killSnapshotMs 表示成员是在本次 kill 发起后刚 resume 回来的，跳过删除防止误删。
+        long killSnapshotMs = System.currentTimeMillis();
         if (abortController != null) {
             abortController.abort();
         }
@@ -833,7 +1208,7 @@ public class AutonomousAgentLoop {
             // GAP-4: 从 team 文件移除成员（CC :302-304 removeMemberByAgentId）
             if (teamHelpers != null && teamName != null && agentId != null) {
                 try {
-                    boolean removed = teamHelpers.removeMemberByAgentId(teamName, agentId);
+                    boolean removed = teamHelpers.removeMemberByAgentId(teamName, agentId, killSnapshotMs);
                     log.info("[AutonomousAgentLoop] kill 移除 team 成员 agent={} removed={}", agentId, removed);
                     if (removed) {
                         // [team-panel-backend-bugfix2] kill 统一发 member_left（所有 kill 路径一致，
@@ -945,6 +1320,20 @@ public class AutonomousAgentLoop {
                 log.warn("[AutonomousAgentLoop] teammate task_status attachment 出站失败: {}", e.getMessage());
             }
         }
+        // [批单 C1 / D3] completed/failed/killed 终态统一走终态通知（每次结束只发一条）：
+        // 若正常退出（completed）前本轮末已发过 available 且期间未开启新轮，则跳过重复 available。
+        if (status == BackgroundTaskStatus.COMPLETED && idleAvailableSentInCurrentIdlePeriod) {
+            terminalIdleNotificationSent.set(true);
+            log.debug("[AutonomousAgentLoop] 正常退出跳过重复 available idle_notification（本轮末已发送）agent={}",
+                agentName);
+        } else if (terminalIdleNotificationSent.compareAndSet(false, true)) {
+            try {
+                sendTerminalIdleNotification(status, error);
+            } catch (Exception e) {
+                log.warn("[AutonomousAgentLoop] 终态 idle_notification 发送失败 agent={} status={}: {}",
+                    agentName, status, e.getMessage());
+            }
+        }
         // [B1 逐出] 终态不在这里直接 evict：交给 terminalSink 登记 CC 的 30s 延迟管线
         //   （task evict → registry remove → retire → release quota）。
         //   未接线（直构单测）→ 保持旧行为：completed/failed eager evict；killed 保留展示窗口。
@@ -1047,6 +1436,11 @@ public class AutonomousAgentLoop {
         // GAP-5: 初始 prompt 进消息镜像（CC :1023-1033 appendTeammateMessage）
         appendMessage(currentPrompt);
         boolean shouldExit = false;
+        terminalIdleNotificationSent.set(false);
+        idleAvailableSentInCurrentIdlePeriod = false;
+
+        // [批单 C1] 避免 resume 后重复上报历史已完成看板任务
+        seedReportedCompletedBoardTasks();
 
         // 启动即认领任务（CC :1019, UI 立显活动）——返回值丢弃, 后续任务由 idle 循环认领（:853-861）
         tryAutoClaimAndExecute();
@@ -1118,6 +1512,7 @@ public class AutonomousAgentLoop {
                 // 标记 running + 非 idle（CC :1163-1167）
                 transitionTo(AgentState.WORK);
                 isIdle = false;
+                idleAvailableSentInCurrentIdlePeriod = false;
                 // [Batch2 T1 前置] turn 开始 → config.json isActive=true（对齐 CC REPL.tsx:3634
                 //   setMemberActive(teamName, agentName, true)）。与 sendIdleNotification 的 false 成对，
                 //   使 TeamDelete 活跃守卫语义正确（工作→active，idle→inactive）。fire-and-forget。
@@ -1156,11 +1551,14 @@ public class AutonomousAgentLoop {
                 boolean wasAlreadyIdle = isIdle;
                 transitionToIdle();
 
-                // 非重复 idle 才发 idle_notification（CC :1333-1342 idleReason: workWasAborted ? 'interrupted' : 'available'）
-                if (!wasAlreadyIdle) {
-                    sendIdleNotification(workWasAborted ? "interrupted" : "available", null, null, null, null);
+                // [批单 D3] 保留每轮非终态的 available；若终态通知已发或已触发 abort，跳过轮末通知防双发
+                if (!wasAlreadyIdle && !isAborted() && !terminalIdleNotificationSent.get()) {
+                    boolean sentAvailable = sendTurnEndIdleNotification(workWasAborted);
+                    if (sentAvailable) {
+                        idleAvailableSentInCurrentIdlePeriod = true;
+                    }
                 } else {
-                    log.debug("[AutonomousAgentLoop] 跳过重复 idle 通知 agent={}", agentId);
+                    log.debug("[AutonomousAgentLoop] 跳过重复或终态后的轮末 idle 通知 agent={}", agentId);
                 }
 
                 // 等待下一条消息或 shutdown（CC :1354-1361）
@@ -1220,6 +1618,11 @@ public class AutonomousAgentLoop {
                     // user 消息纯文本, 不进镜像（已由 injectUserMessage 追加, CC :1390-1391/:1400-1401）
                     return waitResult.text();
                 }
+                if (isStructuredProtocolFrame(waitResult.text())) {
+                    log.debug("[AutonomousAgentLoop] 跳过结构化协议帧，不注入 prompt: agent={} from={}",
+                        agentId, waitResult.from());
+                    return null;
+                }
                 // 其他 teammate/team-lead XML 包裹 + 镜像（CC :1383-1406）
                 String next = formatAsTeammateMessage(waitResult.from(), waitResult.text(),
                     waitResult.color(), waitResult.summary());
@@ -1249,6 +1652,8 @@ public class AutonomousAgentLoop {
      * @return true 表示本轮被 work abort 中断（CC :1213-1219 workWasAborted）；false = 正常完成 / 生命周期 abort
      */
     public boolean runOneTurn(String prompt, AbortControllerFactory.AbortControllerRef workAbort) {
+        lastTurnResultRef.set(null);
+        lastAssistantTextRef.set(null);
         if (subagentExecutor == null) {
             log.debug("[AutonomousAgentLoop] subagentExecutor 未注入, 本轮仅记录 (agent={})", agentId);
             appendMessage("[stub] " + prompt);
@@ -1306,11 +1711,16 @@ public class AutonomousAgentLoop {
                 msg -> {
                     appendMessage(describeMessage(msg));
                     recordToolActivities(msg);
+                    if (msg instanceof com.nexusai.application.agent.tool.impl.SubagentMessage.AssistantMessage am
+                            && am.content() != null && !am.content().isBlank()) {
+                        lastAssistantTextRef.set(am.content());
+                    }
                 },
                 bridge,
                 leaderParentTuc,
                 teammateIdentity
             );
+        lastTurnResultRef.set(result);
         // CC :1204-1219: 生命周期 abort 优先（不归为本轮 work abort）；仅 work abort 时 workWasAborted=true
         return result != null && "aborted".equals(result.status()) && !isAborted();
     }

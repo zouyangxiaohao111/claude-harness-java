@@ -95,6 +95,32 @@ class AutonomousAgentLoopRunLoopTest {
     }
 
     @Test
+    @DisplayName("waitForNextPromptOrShutdown: 文件 mailbox team-lead 优先于 peer FIFO，之后按 FIFO 消费 peer（inProcessRunner.ts:812-826）")
+    void fileMailbox_teamLeadBeatsPeerFifo_thenFifoOrder() {
+        // WHY: CC :812-819 —— leader 代表用户意图，peer 闲聊不得推迟 leader 指令。
+        //   原 AgentMessageBusPriorityPollTest 的覆盖点，随旧 pollFileMailbox 一并迁移到生产入口。
+        AutonomousAgentLoop loop = new AutonomousAgentLoop();
+        loop.setAgentName("alice");
+        loop.setTeamName("research-team");
+        write("bob", "peer chatter");                            // FIFO 位置 0
+        write("carol", "third message");                         // FIFO 位置 1
+        write(SwarmConstants.TEAM_LEAD_NAME, "lead directive");  // FIFO 位置 2
+
+        AutonomousAgentLoop.WaitResult lead = loop.waitForNextPromptOrShutdown();
+        assertThat(lead.type()).isEqualTo(AutonomousAgentLoop.WaitResult.TYPE_NEW_MESSAGE);
+        assertThat(lead.from()).as("team-lead 消息必须优先于 peer FIFO").isEqualTo(SwarmConstants.TEAM_LEAD_NAME);
+        assertThat(lead.text()).isEqualTo("lead directive");
+
+        // 消费完 team-lead 后按 FIFO 顺序消费 peer 消息
+        assertThat(loop.waitForNextPromptOrShutdown().from()).isEqualTo("bob");
+        assertThat(loop.waitForNextPromptOrShutdown().from()).isEqualTo("carol");
+
+        // 已消费消息全部标已读，不会被重复投递
+        assertThat(TeammateMailbox.readMailbox("alice", "research-team"))
+            .allMatch(TeammateMailbox.TeammateMessage::read);
+    }
+
+    @Test
     @DisplayName("dispatchShutdownRequest: 格式化为 teammate-message XML 交模型决策，不自动批准（inProcessRunner.ts:1364-1381，S-2）")
     void shutdownRequest_formattedForModel_notAutoApproved() {
         // WHY: CC :1364-1381 —— shutdown_request 必须交给模型用 approveShutdown/rejectShutdown 工具决策，
@@ -149,5 +175,74 @@ class AutonomousAgentLoopRunLoopTest {
         assertThat(text).as("必须含 idleReason").contains("\"idleReason\":\"available\"");
         // T-B P-8: idle_notification 必须携带 completedTaskId（teammateMailbox.ts:402）
         assertThat(text).as("必须含 completedTaskId").contains("\"completedTaskId\":\"task-42\"");
+    }
+
+    @Test
+    @DisplayName("S2: waitForNextPromptOrShutdown 跳过结构化协议帧，仅消费普通消息且不吞专用 poller 帧")
+    void waitForNextPromptOrShutdown_skipsStructuredProtocolFramesAndDeliversPlainMessage() {
+        AutonomousAgentLoop loop = new AutonomousAgentLoop();
+        loop.setAgentName("alice");
+        loop.setTeamName("research-team");
+
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"permission_request\",\"request_id\":\"p1\"}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"permission_response\",\"request_id\":\"p1\",\"subtype\":\"success\"}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"shutdown_approved\",\"requestId\":\"s1\",\"from\":\"bob\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"shutdown_rejected\",\"requestId\":\"s2\",\"from\":\"bob\",\"reason\":\"busy\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"plan_approval_request\",\"requestId\":\"pl1\"}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"plan_approval_response\",\"requestId\":\"pl1\",\"approve\":true}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"mode_set_request\",\"mode\":\"default\",\"from\":\"team-lead\"}");
+        write(SwarmConstants.TEAM_LEAD_NAME, "{\"type\":\"team_permission_update\",\"toolName\":\"Bash\"}");
+        write("system", "{\"type\":\"teammate_terminated\",\"agentId\":\"bob@research-team\"}");
+        write("bob", "real plain instruction");
+
+        AutonomousAgentLoop.WaitResult result = loop.waitForNextPromptOrShutdown();
+
+        assertThat(result.type()).isEqualTo(AutonomousAgentLoop.WaitResult.TYPE_NEW_MESSAGE);
+        assertThat(result.from()).isEqualTo("bob");
+        assertThat(result.text()).isEqualTo("real plain instruction");
+
+        List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox("alice", "research-team");
+        assertThat(all).filteredOn(m -> "real plain instruction".equals(m.text()))
+            .singleElement()
+            .extracting(TeammateMailbox.TeammateMessage::read)
+            .isEqualTo(true);
+        assertThat(all).filteredOn(m -> !"real plain instruction".equals(m.text()))
+            .as("结构化协议帧不得被普通消息轮询提前标已读")
+            .allMatch(m -> !m.read());
+    }
+
+    @Test
+    @DisplayName("S2: nextPromptForWaitResult 对 TYPE_NEW_MESSAGE 中的结构化协议帧返回 null 且不进镜像，普通消息正常包裹")
+    void nextPromptForWaitResult_skipsStructuredProtocolFramesOnNewMessagePath() {
+        AutonomousAgentLoop loop = new AutonomousAgentLoop();
+        loop.setAgentName("alice");
+        loop.setTeamName("research-team");
+
+        String[] frames = {
+            "{\"type\":\"permission_request\",\"request_id\":\"p1\"}",
+            "{\"type\":\"permission_response\",\"request_id\":\"p1\",\"subtype\":\"success\"}",
+            "{\"type\":\"shutdown_request\",\"requestId\":\"s1\",\"from\":\"team-lead\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}",
+            "{\"type\":\"shutdown_approved\",\"requestId\":\"s1\",\"from\":\"bob\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}",
+            "{\"type\":\"shutdown_rejected\",\"requestId\":\"s2\",\"from\":\"bob\",\"reason\":\"busy\",\"timestamp\":\"2026-01-01T00:00:00.000Z\"}",
+            "{\"type\":\"plan_approval_request\",\"requestId\":\"pl1\"}",
+            "{\"type\":\"plan_approval_response\",\"requestId\":\"pl1\",\"approve\":true}",
+            "{\"type\":\"mode_set_request\",\"mode\":\"default\",\"from\":\"team-lead\"}",
+            "{\"type\":\"team_permission_update\",\"toolName\":\"Bash\"}",
+            "{\"type\":\"teammate_terminated\",\"agentId\":\"bob@research-team\"}"
+        };
+        for (String frame : frames) {
+            String next = loop.nextPromptForWaitResult(new AutonomousAgentLoop.WaitResult(
+                AutonomousAgentLoop.WaitResult.TYPE_NEW_MESSAGE, SwarmConstants.TEAM_LEAD_NAME,
+                frame, null, null));
+            assertThat(next).as("协议帧不得进入 prompt: %s", frame).isNull();
+        }
+        assertThat(loop.messages()).as("被跳过的协议帧不得进入 messages 镜像").isEmpty();
+
+        String plain = loop.nextPromptForWaitResult(new AutonomousAgentLoop.WaitResult(
+            AutonomousAgentLoop.WaitResult.TYPE_NEW_MESSAGE, SwarmConstants.TEAM_LEAD_NAME,
+            "check build", null, "build"));
+        assertThat(plain).contains("<teammate-message teammate_id=\"team-lead\" summary=\"build\">");
+        assertThat(plain).contains("check build");
+        assertThat(loop.messages()).hasSize(1);
     }
 }

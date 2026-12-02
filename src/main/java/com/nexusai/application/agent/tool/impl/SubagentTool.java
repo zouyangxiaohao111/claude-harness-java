@@ -10,8 +10,11 @@ import com.nexusai.application.agent.agent.CwdResolution;
 import com.nexusai.application.agent.coordinator.CoordinatorMode;
 import com.nexusai.application.agent.permission.PermissionMode;
 import com.nexusai.application.agent.permission.PermissionRule;
+import com.nexusai.application.agent.permission.PermissionRuleValue;
 import com.nexusai.application.agent.permission.ToolPermissionContext;
 import com.nexusai.application.agent.permission.bubble.PermissionBubbleService;
+import com.nexusai.application.agent.permission.check.RuleQuery;
+import com.nexusai.application.agent.permission.source.PermissionRuleValueParser;
 import com.nexusai.application.agent.permission.hook.GenericHook;
 import com.nexusai.application.agent.permission.hook.HookEvent;
 import com.nexusai.application.agent.permission.hook.HookRegistry;
@@ -112,6 +115,7 @@ public class SubagentTool implements Tool {
      */
     private static final String NAME = com.nexusai.application.agent.tool.AgentToolConstants.AGENT_TOOL_NAME;
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final PermissionRuleValueParser RULE_VALUE_PARSER = new PermissionRuleValueParser();
     private static final Logger log = LoggerFactory.getLogger(SubagentTool.class);
 
     // ── s12 方案 C：工具列表以值传递（非 ToolRegistry 服务引用）──
@@ -1680,11 +1684,13 @@ public class SubagentTool implements Tool {
         // CC AgentTool.tsx:206-215 mcpServersWithTools 收集 + :218 filterAgentsByMcpRequirements
         List<AgentDefinition> agentsWithMcpMet = com.nexusai.application.agent.subagent.loadAgentsDir
                 .filterAgentsByMcpRequirements(agents, getMcpServersWithTools());
-        // CC AgentTool.tsx:219 filterDeniedAgents（permCtx 不可用时 fallback 全量）
-        ToolPermissionContext permCtx = mainLoop != null && mainLoop.getCurrentToolUseContext() != null
-                ? mainLoop.getCurrentToolUseContext().permissionContext()
-                : null;
-        List<AgentDefinition> filteredAgents = filterDeniedAgents(agentsWithMcpMet, permCtx);
+        // CC AgentTool.tsx:219 filterDeniedAgents + CC 2.1.334 J$s/oDt 工具全禁隐藏（permCtx 不可用时 fallback 全量）
+        ToolUseContext currentCtx = mainLoop != null ? mainLoop.getCurrentToolUseContext() : null;
+        ToolPermissionContext permCtx = currentCtx != null ? currentCtx.permissionContext() : null;
+        List<AgentDefinition> filteredAgents = filterToolsDeniedAgents(
+                filterDeniedAgents(agentsWithMcpMet, permCtx),
+                permCtx,
+                resolveToolPoolForDenyCheck(currentCtx));
         // CC AgentTool.tsx:223 isCoordinator = feature('COORDINATOR_MODE') && isEnvTruthy(CLAUDE_CODE_COORDINATOR_MODE)
         //   [D6] 收敛单一 CoordinatorMode bean（coordinatorMode.ts:36-41 真源）；旧实现用 fork-gate
         //   布尔字段（nexusai.fork.coordinator-mode）→ 两源可能分叉（EV-WF1-AE-068/102）
@@ -2283,8 +2289,11 @@ public class SubagentTool implements Tool {
             // §14.3.1: filterDeniedAgents — 过滤被权限规则拒绝的 Agent
             // 对齐 CC AgentTool.tsx:342-355: filterDeniedAgents + denyRule 检查
             // [C-方案3][DEC-C-02] 读 per-session 视图（sessionRegistry，doExecute 顶部捕获）
-            List<AgentDefinition> allowedAgents = filterDeniedAgents(sessionRegistry.listAgents(), permCtx);
-            selectedAgent = allowedAgents.stream()
+            List<Tool> toolPool = resolveToolPoolForDenyCheck(ctx);
+            List<AgentDefinition> typeAllowedAgents = filterDeniedAgents(sessionRegistry.listAgents(), permCtx);
+            // CC 2.1.334 oDt/J$s: 可选列表同时隐藏声明工具全被 whole-tool deny 的 agent
+            List<AgentDefinition> allowedAgents = filterToolsDeniedAgents(typeAllowedAgents, permCtx, toolPool);
+            selectedAgent = typeAllowedAgents.stream()
                     .filter(a -> a.agentType().equals(effectiveType)).findFirst().orElse(null);
             if (selectedAgent == null) {
                 // 对齐 CC AgentTool.tsx:346-353: agent type 不存在 → 区分"不存在"vs"被拒绝"
@@ -2299,6 +2308,12 @@ public class SubagentTool implements Tool {
                 return ToolResult.error(call.id(),
                     "Agent type '" + effectiveType + "' not found. Available agents: " +
                     allowedAgents.stream().map(AgentDefinition::agentType).reduce((a, b) -> a + ", " + b).orElse("none"));
+            }
+            // CC 2.1.334 c9t/u9t: 入口侧全工具被 deny 拒启（早于 requiredMcpServers / admission / 运行器）
+            if (everyDeclaredToolDenied(selectedAgent, permCtx, toolPool)) {
+                return ToolResult.error(call.id(),
+                    "Agent type '" + selectedAgent.agentType()
+                    + "' is unavailable because every tool it may use is denied by the current permission settings.");
             }
 
             // §14.3.2: requiredMcpServers 检查（对齐 CC AgentTool.tsx:369-410）
@@ -2689,6 +2704,139 @@ public class SubagentTool implements Tool {
         return agents.stream()
                 .filter(a -> allowedSet.contains(a.agentType()))
                 .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+    }
+
+    /**
+     * 过滤「声明的工具全部被 whole-tool deny 规则禁用」的 Agent · 对齐 CC 2.1.334 {@code oDt} / {@code J$s}。
+     */
+    private List<AgentDefinition> filterToolsDeniedAgents(
+            List<AgentDefinition> agents, ToolPermissionContext permCtx, List<Tool> toolPool) {
+        if (agents == null || agents.isEmpty()) {
+            return new ArrayList<>();
+        }
+        if (permCtx == null || permCtx.alwaysDenyRules().isEmpty()) {
+            return new ArrayList<>(agents);
+        }
+        return agents.stream()
+                .filter(a -> !everyDeclaredToolDenied(a, permCtx, toolPool))
+                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+    }
+
+    /**
+     * 入口侧零可用工具拒启判定 · 对齐 CC 2.1.334 {@code c9t} / {@code oDt}。
+     *
+     * <p>判定语义：
+     * <ul>
+     *   <li>跳过 built-in 与 plugin（命名空间化）agent（对齐 CC {@code A4}，本仓无 {@code prefixedType}，跳过 plugin）</li>
+     *   <li>跳过 {@code usesAllTools()}、{@code tools} 省略或显式空列表（对齐 CC {@code !g.tools || g.tools.length===0 || Mze(g.tools)!==null}）</li>
+     *   <li>仅查 {@code permCtx.alwaysDenyRules()} 的 whole-tool deny（{@code ruleContent == null}，含 MCP server-level）；ask 规则不参与</li>
+     *   <li>声明的每个具体工具名都被 whole-tool deny 命中时返回 {@code true}</li>
+     * </ul>
+     *
+     * <p><b>与 CC 2.1.334 的已知偏离</b>（CC 有对应机制，本仓暂未实现，属已知偏离，不影响当前拒启主路径）：
+     * <ol>
+     *   <li>WebFetch 可用性特判（CC {@code uDs}）：本仓无 {@code CLAUDE_CODE_DISABLE_WEB_FETCH} /
+     *       {@code allow_web_fetch}，声明 {@code ["WebFetch"]} 且无 deny 规则时不会拒启。</li>
+     *   <li>复合通配 {@code ["*", "Agent(x)"]}（CC {@code Mze}）：本仓 {@link AgentDefinition#usesAllTools()}
+     *       只认单元素 {@code ["*"]}，复合形态按按名列表处理（与运行器侧一致，未单边放宽）。</li>
+     *   <li>别名 / 读代理（CC {@code bXe} / {@code otherDenyOrAskReads} / {@code familyParentToolName}）：
+     *       本仓按严格工具名 + {@link Tool#aliases()} 匹配（见 {@link #findToolInPool}），无 family 读代理语义。</li>
+     * </ol>
+     */
+    private boolean everyDeclaredToolDenied(
+            AgentDefinition agent, ToolPermissionContext permCtx, List<Tool> toolPool) {
+        if (agent == null || permCtx == null) {
+            return false;
+        }
+        if (AgentDefinition.isBuiltIn(agent)
+                || AgentDefinition.isPlugin(agent)
+                || "plugin".equals(agent.source())) {
+            return false;
+        }
+        if (agent.usesAllTools() || agent.tools().isEmpty() || agent.tools().get().isEmpty()) {
+            return false;
+        }
+        if (permCtx.alwaysDenyRules().isEmpty()) {
+            return false;
+        }
+        boolean hasConcreteTool = false;
+        for (String declared : agent.tools().get()) {
+            if (declared == null || declared.isBlank() || "*".equals(declared)) {
+                continue;
+            }
+            PermissionRuleValue parsed = RULE_VALUE_PARSER.parse(declared);
+            if (parsed == null) {
+                continue;
+            }
+            hasConcreteTool = true;
+            if (!isToolNameWholeToolDenied(parsed.toolName(), permCtx, toolPool)) {
+                return false;
+            }
+        }
+        return hasConcreteTool;
+    }
+
+    /**
+     * 判断单个工具名是否被 {@code permCtx.alwaysDenyRules()} 的 whole-tool deny 规则命中。
+     * 优先复用池内 {@link Tool} 实例走 {@link RuleQuery#getDenyRuleForTool}，
+     * 池外声明按同等规则（direct + MCP server-level whole-tool）匹配，确保入口判定不依赖工具池。
+     */
+    private static boolean isToolNameWholeToolDenied(
+            String toolName, ToolPermissionContext permCtx, List<Tool> toolPool) {
+        if (toolName == null || toolName.isBlank() || permCtx == null) {
+            return false;
+        }
+        Tool matchedTool = findToolInPool(toolName, toolPool);
+        if (matchedTool != null) {
+            return RuleQuery.getDenyRuleForTool(permCtx, matchedTool) != null;
+        }
+        RuleQuery.McpToolInfo declInfo = RuleQuery.mcpInfoFromString(toolName);
+        for (Set<PermissionRule> rules : permCtx.alwaysDenyRules().values()) {
+            for (PermissionRule rule : rules) {
+                if (rule == null || rule.ruleValue() == null || rule.ruleValue().ruleContent() != null) {
+                    continue;
+                }
+                String ruleToolName = rule.ruleValue().toolName();
+                if (toolName.equals(ruleToolName)) {
+                    return true;
+                }
+                if (declInfo != null) {
+                    RuleQuery.McpToolInfo ruleInfo = RuleQuery.mcpInfoFromString(ruleToolName);
+                    if (ruleInfo != null
+                            && (ruleInfo.toolName() == null || "*".equals(ruleInfo.toolName()))
+                            && ruleInfo.serverName().equals(declInfo.serverName())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Tool findToolInPool(String toolName, List<Tool> toolPool) {
+        if (toolPool == null || toolPool.isEmpty()) {
+            return null;
+        }
+        for (Tool tool : toolPool) {
+            if (tool == null) {
+                continue;
+            }
+            if (toolName.equals(tool.name())
+                    || toolName.equals(RuleQuery.getToolNameForPermissionCheck(tool))) {
+                return tool;
+            }
+            List<String> aliases = tool.aliases();
+            if (aliases != null && aliases.contains(toolName)) {
+                return tool;
+            }
+        }
+        return null;
+    }
+
+    private List<Tool> resolveToolPoolForDenyCheck(ToolUseContext tuc) {
+        return (tuc != null && tuc.availableTools() != null && !tuc.availableTools().isEmpty())
+                ? tuc.availableTools()
+                : (this.availableTools != null ? this.availableTools : List.of());
     }
 
     /**

@@ -30,7 +30,7 @@ import java.util.function.Function;
  *
  * <p><b>注入现有依赖</b>：
  * <ul>
- *   <li>{@link ProgressBus} — P0 内存进度总线（<b>W-3b 定案</b>：CC 无 emitTaskProgress 调用点，{@code workflow_progress} 是预留缝——Java 不补 emitTaskProgress 通道；进度出站 = WorkflowService.getRunAsync/listRuns/getRun 查询 + 前端直读 store，SdkEventQueue.TaskProgressEvent.workflowProgress 字段保留（协议对齐））</li>
+ *   <li>{@link ProgressBus} — P0 内存进度总线（<b>对齐 CC 2.1.334 口径</b>：journal 是 resume 记录、不是进度出口；CC 2.1.334 运行中进度走 {@code task_progress.workflow_progress}（主区 abs=360,885,029），本仓 {@code SdkEventQueue.TaskProgressEvent.workflowProgress} 字段保留，当前 Web 端通过既有 {@code ProgressStore}/REST 查询，不新增 HTTP 端点、不新增 WorkflowStatus 工具、不改行为）</li>
  *   <li>{@link AnalyticsTracker} — telemetry（{@code logEvent} 等价）</li>
  *   <li>{@link ObjectMapper} — journal jsonl 序列化</li>
  *   <li>{@link CwdResolution} — projectRoot/runsDir 解析（会话绑定启动目录，对齐
@@ -79,10 +79,14 @@ public class WorkflowPortsImpl implements WorkflowPorts {
     private final WorkflowLogger logger = new Slf4jWorkflowLogger();
     private final HostFactory hostFactory = this::createHostContext;
 
-    /** journalStore 惰性缓存（对齐 CC createWorkflowPorts 时创建一次）。
-     *  <p>[批 3c 已知边界] 本端口无会话形参 → 首访时按<b>进程默认</b>（{@code null} 会话）解析 runsDir 并
-     *  固化（此后不再解析）；见 {@link #journalStore()} javadoc。 */
+    /** journalStore 惰性缓存（按 runId 动态路由至发起会话的 runsDir，无全局回退）。 */
     private volatile JournalStore journalStore;
+    /** runId -> 发起会话 runsDir（由 WorkflowServiceImpl.launch 显式登记，与 state.json/script.js 同根）。 */
+    private final Map<String, String> runDirsByRunId = new ConcurrentHashMap<>();
+    /** runId -> 发起会话 ID（taskRegistrar.register 捕获，供无外部登记时按会话解析 runsDir；null/blank 不登记）。 */
+    private final Map<String, String> runSessionIds = new ConcurrentHashMap<>();
+    /** 外部 runId -> runsDir 解析器（由 WorkflowServiceImpl 装配时绑定，无会话归属时返回 null）。 */
+    private volatile Function<String, String> runRunsDirResolver;
 
     /**
      * W-4b: local_workflow 真 runner · 对齐 CC {@code registerLocalWorkflowTask} /
@@ -232,20 +236,61 @@ public class WorkflowPortsImpl implements WorkflowPorts {
     }
 
     /**
+     * 登记 runId → 发起会话 runsDir（包可见：WorkflowServiceImpl.launch 调用，使 journal 与
+     * state.json / script.js 落到同一会话项目根）。
+     */
+    void registerRunDir(String runId, String runsDir) {
+        if (runId == null || runId.isBlank() || runsDir == null || runsDir.isBlank()) {
+            return;
+        }
+        runDirsByRunId.put(runId, runsDir);
+    }
+
+    /**
+     * 绑定外部 runId → runsDir 解析器（包可见：WorkflowServiceImpl 构造时注入；无归属会话时必须返回 null）。
+     */
+    void setRunRunsDirResolver(Function<String, String> resolver) {
+        this.runRunsDirResolver = resolver;
+    }
+
+    /**
+     * 按 runId 解析发起会话的 journal runsDir（绝不调用 {@code runsDirResolver.apply(null)} 回退全局）。
+     */
+    String resolveJournalRunsDir(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return null;
+        }
+        String registered = runDirsByRunId.get(runId);
+        if (registered != null && !registered.isBlank()) {
+            return registered;
+        }
+        Function<String, String> external = this.runRunsDirResolver;
+        if (external != null) {
+            String resolved = external.apply(runId);
+            if (resolved != null && !resolved.isBlank()) {
+                return resolved;
+            }
+        }
+        String sessionId = runSessionIds.get(runId);
+        if (sessionId != null && !sessionId.isBlank()) {
+            String bySession = runsDirResolver.apply(sessionId);
+            if (bySession != null && !bySession.isBlank()) {
+                return bySession;
+            }
+        }
+        return null;
+    }
+
+    /**
      * journal 持久化端口 · CC original: {@code journalStore} (ports.ts:143)。
      *
-     * <p><b>[批 3c 已知边界] 无会话来源</b>：本端口是 {@link WorkflowPorts} 接口上的<b>无参</b>方法
-     * （CC 同形），消费点 {@code WorkflowRunEngine}（run 起始 journal 读/截断）与
-     * {@code WorkflowHooksImpl}（运行期 append/truncate）都<b>拿不到会话</b> —— 改接口签名会波及
-     * 3 个测试 fake（{@code WorkflowRunEngineTest.FakePorts} / {@code WorkflowE2EDeepseekTest.E2ePorts} /
-     * {@code RestrictedScriptExecutorTest}），超出批 3c 授权。故此处显式传 {@code null} →
-     * 进程默认（{@code user.dir}）runsDir，并在首次创建时 {@code log.warn} 留痕（不静默、不用占位符
-     * 顶替会话 id）。
+     * <p><b>职责边界（对齐 CC 2.1.334）</b>：journal 仅是 resume 记录/缓存，不是进度出口；
+     * 运行中进度走 {@code task_progress.workflow_progress}。
      *
-     * <p><b>已知代价</b>：会话绑定项目 ≠ 进程启动目录时，journal 落到进程默认根；且本 store 为
-     * <b>进程单例惰性缓存</b>（首访定根，此后不再解析）—— 与 runsDir 解析的「会话感知」目标不一致。
-     * 待决策：把端口改为会话感知（如 {@code journalStore(String sessionId)}）或按会话缓存
-     * （{@code Map<String, JournalStore>}）。
+     * <p><b>会话隔离（J1/J2/J4）</b>：本仓一 JVM 多会话，{@link FileJournalStore} 不再固化
+     * {@code runsDirResolver.apply(null)} 全局根，改为按 {@code runId} 动态路由至发起会话的
+     * {@code runsDir}（{@code <sessionRunsDir>/<runId>/journal.jsonl}，与 {@code state.json}/{@code script.js} 同根）；
+     * 未登记或 sessionId 缺失时返回 null（绝不回退全局）。
      */
     @Override
     public JournalStore journalStore() {
@@ -254,13 +299,11 @@ public class WorkflowPortsImpl implements WorkflowPorts {
             synchronized (this) {
                 local = this.journalStore;
                 if (local == null) {
-                    String runsDir = runsDirResolver.apply(null);
-                    local = new FileJournalStore(runsDir, objectMapper);
+                    local = new FileJournalStore(this::resolveJournalRunsDir, objectMapper);
                     this.journalStore = local;
-                    log.warn("WorkflowPorts.journalStore: 创建 FileJournalStore（首次访问）runsDir={} "
-                            + "—— 本端口无会话形参（ports.ts:143 同形）→ sessionId=null，runsDir 按进程默认"
-                            + "（user.dir）解析；若会话绑定项目 ≠ 进程启动目录，journal 落点与 run 的会话项目不一致",
-                            runsDir);
+                    if (log.isDebugEnabled()) {
+                        log.debug("WorkflowPorts.journalStore: 创建按 runId 路由会话 runsDir 的 FileJournalStore（无全局回退）");
+                    }
                 }
             }
         }
@@ -376,15 +419,19 @@ public class WorkflowPortsImpl implements WorkflowPorts {
             RunBinding binding = new RunBinding(runId, taskId, setAppState, abortController,
                     opts.workflowName(), new ConcurrentHashMap<>());
             bindings.put(runId, binding);
+            String sessionId = (bundle.toolUseContext() != null
+                    && bundle.toolUseContext().sessionId() != null
+                    && !bundle.toolUseContext().sessionId().isBlank())
+                    ? bundle.toolUseContext().sessionId() : null;
+            if (sessionId != null) {
+                runSessionIds.put(runId, sessionId);
+            }
             // W-4b: 真 local_workflow 任务注册（对齐 ports.ts:98-105 registerLocalWorkflowTask +
             //   LocalWorkflowTask.tsx:53-83）—— description = summary ?? workflowName（ports.ts:99）。
             //   backgroundTaskRunner 未接线（测试直构）→ 仅落内存 RunBinding（P0 行为）。
             if (backgroundTaskRunner != null) {
                 String description = (opts.summary() != null && !opts.summary().isBlank())
                         ? opts.summary() : opts.workflowName();
-                String sessionId = (bundle.toolUseContext() != null
-                        && bundle.toolUseContext().sessionId() != null)
-                        ? bundle.toolUseContext().sessionId() : null;
                 backgroundTaskRunner.registerWorkflowTask(taskId, description, opts.workflowName(),
                         abortController, opts.toolUseId(), sessionId);
             }

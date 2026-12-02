@@ -352,13 +352,18 @@ public class ReadPermissionChecker {
         //   即"确定不在工作目录"⇒ 归因恒为 workingDir。read 分支
         //   （filesystem.ts:1426-1437）对目录 getDirectoryForPath → getPathsForPermissionCheck
         //   展开 → 逐条 createReadRuleSuggestion(dir,'session')，由 PermissionUpdates 统一承接。
+        // [批 C / P5] 对齐 CC 2.1.334（abs=343583951 Hir="Path is outside allowed working directories"；
+        //   abs=343934377/343937975 /add-dir & permissions.additionalDirectories）：
+        //   只补全工作目录外说明、具体路径与授权指引，保持 Ask 判定与 WorkingDir 归因不变。
         List<PermissionUpdate> readSuggestions = PermissionUpdates.generateSuggestions(
             expanded, PermissionUpdates.OperationType.READ, permCtx.mode(), true);
         if (log.isDebugEnabled()) {
-            log.debug("[ReadPermissionChecker] 兜底 → ask: path={} suggestions={}", path, readSuggestions);
+            log.debug("[ReadPermissionChecker] 工作目录外兜底 → ask: blockedPath={} expanded={} suggestions={}",
+                path, expanded, readSuggestions);
         }
         return new PermissionResult.Ask(
-            "NexusAI 请求读取 " + path + "，需要用户授权",
+            "NexusAI 请求读取 " + path + "，该路径在允许的工作目录外（Path is outside allowed working directories），"
+                + "需要用户授权；可使用 /add-dir 或 permissions.additionalDirectories 添加允许目录",
             new PermissionDecisionReason.WorkingDir("Path is outside allowed working directories"),
             readSuggestions, path, input, null, false, null, List.of());
     }

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 /**
@@ -15,22 +16,20 @@ import static org.mockito.Mockito.mock;
  *
  * <p><b>WHY (规则九)</b>: openai_compatible 默认路由到哪个实现决定线上每一笔请求走手写 HTTP
  * 还是官方 SDK。本测试锁死路由不变量：openai_compatible / 未知 / null / blank type 均走
- * OpenAiSdkProvider；config 不可用走 mock 兜底；anthropic 走 AnthropicSdkProvider（[DEC-RV-07]）。
+ * OpenAiSdkProvider；config 不可用<b>显式失败</b>（[2026-12-02 用户裁定] 移除 Mock 兜底）；
+ * anthropic 走 AnthropicSdkProvider（[DEC-RV-07]）。
  */
 class LlmProviderFactoryTest {
 
     private LlmProviderFactory factory;
-    private LlmProvider mockLlmProvider;
     private LlmProvider openAiSdkProvider;
     private AnthropicSdkProvider anthropicProvider;
 
     @BeforeEach
     void setUp() {
         factory = new LlmProviderFactory();
-        mockLlmProvider = mock(LlmProvider.class, "mockLlmProvider");
         openAiSdkProvider = mock(LlmProvider.class, "openAiSdkProvider");
         anthropicProvider = mock(AnthropicSdkProvider.class, "anthropicProvider");
-        ReflectionTestUtils.setField(factory, "mockLlmProvider", mockLlmProvider);
         ReflectionTestUtils.setField(factory, "openAiSdkProvider", openAiSdkProvider);
         ReflectionTestUtils.setField(factory, "anthropicProvider", anthropicProvider);
     }
@@ -40,21 +39,25 @@ class LlmProviderFactoryTest {
     }
 
     @Nested
-    @DisplayName("config 不可用 → mock 兜底（不变量：永不返回 null）")
+    @DisplayName("config 不可用 → 显式失败（[2026-12-02] 移除 Mock 兜底）")
     class UnusableConfig {
 
         @Test
-        @DisplayName("config == null → mockLlmProvider")
-        void nullConfig_returnsMock() {
-            assertThat(factory.getProvider(null, "openai_compatible"))
-                .isSameAs(mockLlmProvider);
+        @DisplayName("config == null → 抛 IllegalStateException（不回落 Mock）")
+        void nullConfig_throws() {
+            assertThatThrownBy(() -> factory.getProvider(null, "openai_compatible"))
+                .as("null 配置必须显式失败，绝不能静默回落 Mock 把『没配 key』伪装成成功")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未配置可用模型凭据");
         }
 
         @Test
-        @DisplayName("apiKey 空 → mockLlmProvider")
-        void blankApiKey_returnsMock() {
-            assertThat(factory.getProvider(ProviderConfig.empty(), "openai_compatible"))
-                .isSameAs(mockLlmProvider);
+        @DisplayName("apiKey 空 → 抛 IllegalStateException（不回落 Mock）")
+        void blankApiKey_throws() {
+            assertThatThrownBy(() -> factory.getProvider(ProviderConfig.empty(), "openai_compatible"))
+                .as("空 apiKey 必须显式失败，绝不能静默回落 Mock")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未配置可用模型凭据");
         }
     }
 

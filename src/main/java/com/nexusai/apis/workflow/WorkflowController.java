@@ -1,6 +1,7 @@
 package com.nexusai.apis.workflow;
 
 import com.nexusai.application.agent.workflow.WorkflowService;
+import com.nexusai.application.agent.workflow.WorkflowServiceImpl;
 import com.nexusai.application.agent.workflow.progress.RunProgress;
 import com.nexusai.infra.exception.NotFoundException;
 import org.slf4j.Logger;
@@ -30,9 +31,10 @@ import java.util.concurrent.CompletableFuture;
  *       读磁盘 state.json，getRunAsync）</td></tr>
  * </table>
  *
- * <p><b>架构定案（W-3b）</b>：CC workflow 模块无 {@code emitTaskProgress} 调用点，
- * {@code workflow_progress} 是预留缝（面板直读 store 不走 SDK 事件）。Java Web 前端经本
- * controller 拉取 store（对齐 CC 面板直读语义），不依赖 SDK {@code workflow_progress} 字段。
+ * <p><b>进度与 journal 口径（对齐 CC 2.1.334）</b>：journal（{@code journal.jsonl}）仅是 resume 记录/缓存，
+ * 不是进度出口；CC 2.1.334 运行中进度走 {@code task_progress.workflow_progress}（主区 abs=360,885,029）。
+ * 本仓 Web 前端经本 controller 的既有 REST 端点拉取 {@code ProgressStore}，不新增 HTTP 端点、不新增
+ * WorkflowStatus 工具、不改现有行为。
  *
  * <p><b>DTO 映射</b>：{@link WorkflowRunDto} 把后端 {@link RunProgress.Status} 大写枚举归一为
  * CC 小写值域（running/completed/failed/killed），前端按 CC 契约消费。
@@ -60,62 +62,70 @@ public class WorkflowController {
     @GetMapping("/runs")
     public List<WorkflowRunDto> listRuns(
             @RequestParam(name = "sessionId", required = false) String sessionId) {
-        // [2026-10-21 用户实测] 面板必须按会话/项目过滤：原实现固定水合**进程默认** runsDir
-        //   → 「租赁系统」会话里看到 nexusai 项目的 workflow（跨项目串台）。
-        //   传 sessionId → 按该会话 projectRoot 的 runsDir 过滤；不传 → 保持旧行为（进程默认）。
+        if (sessionId == null || sessionId.isBlank()) {
+            return List.of();
+        }
         List<RunProgress> runs = workflowService.listRunsForSession(sessionId);
         if (log.isDebugEnabled()) {
-            log.debug("WorkflowController.listRuns: sessionId={} 返回 {} 个 run（磁盘水合 + store，按项目过滤）",
+            log.debug("WorkflowController.listRuns: sessionId={} 返回 {} 个 run（按会话归属过滤）",
                     sessionId, runs.size());
         }
         return runs.stream().map(WorkflowRunDto::from).toList();
     }
 
     /**
-     * 单个 run 进度 · CC original: {@code getRunAsync(runId)}（内存命中直接返回；miss →
-     * 读磁盘 state.json，不注入内存）。
+     * 单个 run 进度（按会话归属校验；跨会话、缺少 sessionId 或旧 run 一律 404）。
      *
-     * @param runId 目标 run id
+     * @param runId     目标 run id
+     * @param sessionId 请求会话 id
      * @return 该 run 的进度 DTO
-     * @throws NotFoundException runId 内存 + 磁盘均未命中（404）
+     * @throws NotFoundException 未命中、跨会话或旧 run（404）
      */
     @GetMapping("/runs/{runId}")
-    public WorkflowRunDto getRun(@PathVariable String runId) {
-        CompletableFuture<RunProgress> future = workflowService.getRunAsync(runId);
-        RunProgress run = future.join();
-        if (run == null) {
-            log.warn("WorkflowController.getRun: runId={} 内存 + 磁盘均未命中（404）", runId);
-            throw new NotFoundException("Workflow run not found: " + runId);
-        }
+    public WorkflowRunDto getRun(
+            @PathVariable String runId,
+            @RequestParam(name = "sessionId", required = false) String sessionId) {
+        RunProgress run = resolveOwnedRun(runId, sessionId, "getRun");
         if (log.isDebugEnabled()) {
-            log.debug("WorkflowController.getRun: runId={} status={}（getRunAsync：mem miss → 磁盘，service.ts:285-289）",
-                    runId, run.status());
+            log.debug("WorkflowController.getRun: runId={} sessionId={} status={}（getRunAsync：mem miss → 磁盘，service.ts:285-289）",
+                    runId, sessionId, run.status());
         }
         return WorkflowRunDto.from(run);
     }
 
     /**
-     * 杀单个 run · POST /api/v1/workflows/runs/{runId}/kill · CC original: {@code kill(runId)}
-     * (service.ts:68) → taskRegistrar.kill。
+     * 杀单个 run · POST /api/v1/workflows/runs/{runId}/kill（按会话归属校验；跨会话、缺少 sessionId 或旧 run 一律 404）。
      *
-     * <p>前置用 {@link #getRun} 同款 {@code getRunAsync} 双 miss 判定 → 404（与 getRun 一致）；
-     * 命中后 {@link WorkflowService#kill} 为 void，已终态 run 调 kill 是幂等 no-op（CC
-     * taskRegistrar.kill 守卫），只返回 {@code {success: true}}，不加 409（计划决策 D5）。
-     *
-     * @param runId 目标 run id
+     * @param runId     目标 run id
+     * @param sessionId 请求会话 id
      * @return {@code {success: true}}
-     * @throws NotFoundException runId 内存 + 磁盘均未命中（404）
+     * @throws NotFoundException 未命中、跨会话或旧 run（404）
      */
     @PostMapping("/runs/{runId}/kill")
-    public Map<String, Object> killRun(@PathVariable String runId) {
-        CompletableFuture<RunProgress> future = workflowService.getRunAsync(runId);
-        RunProgress run = future.join();
-        if (run == null) {
-            log.warn("WorkflowController.killRun: runId={} 内存 + 磁盘均未命中（404）", runId);
+    public Map<String, Object> killRun(
+            @PathVariable String runId,
+            @RequestParam(name = "sessionId", required = false) String sessionId) {
+        resolveOwnedRun(runId, sessionId, "killRun");
+        workflowService.kill(runId);
+        log.info("WorkflowController.killRun: runId={} sessionId={} kill 已下发（CC service.ts:68 → taskRegistrar.kill）",
+                runId, sessionId);
+        return Map.of("success", true);
+    }
+
+    private RunProgress resolveOwnedRun(String runId, String sessionId, String action) {
+        if (sessionId == null || sessionId.isBlank()) {
+            log.warn("WorkflowController.{}: runId={} 缺少 sessionId，拒绝访问（404）", action, runId);
             throw new NotFoundException("Workflow run not found: " + runId);
         }
-        workflowService.kill(runId);
-        log.info("WorkflowController.killRun: runId={} kill 已下发（CC service.ts:68 → taskRegistrar.kill）", runId);
-        return Map.of("success", true);
+        CompletableFuture<RunProgress> future = (workflowService instanceof WorkflowServiceImpl impl)
+                ? impl.getRunAsync(runId, sessionId)
+                : workflowService.getRunAsync(runId);
+        RunProgress run = future != null ? future.join() : null;
+        if (run == null || !sessionId.equals(run.ownerSessionId())) {
+            log.warn("WorkflowController.{}: runId={} sessionId={} 未命中或无权访问（404）",
+                    action, runId, sessionId);
+            throw new NotFoundException("Workflow run not found: " + runId);
+        }
+        return run;
     }
 }

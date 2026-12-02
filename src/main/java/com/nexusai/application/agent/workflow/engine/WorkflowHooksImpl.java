@@ -220,6 +220,9 @@ public final class WorkflowHooksImpl implements WorkflowHooks {
             return first.value();
         }
         // dead 或非 abort throw → 重试一次；WorkflowAbortedError（kill）不重试（hooks.ts:191-193）
+        if (ctx.signal().isCancelled()) {
+            throw new WorkflowAbortedError();
+        }
         if (first.errored()) {
             ctx.ports().logger().warn("workflow({}) agent#{} threw ({}); retrying once",
                     ctx.runId(), agentId, first.errorMessage());
@@ -296,6 +299,9 @@ public final class WorkflowHooksImpl implements WorkflowHooks {
 
     @Override
     public CompletableFuture<List<Object>> parallel(List<Supplier<CompletableFuture<Object>>> thunks) {
+        if (ctx.signal().isCancelled()) {
+            return CompletableFuture.failedFuture(new WorkflowAbortedError());
+        }
         if (thunks.size() > WorkflowConstants.MAX_ITEMS_PER_CALL) {
             return CompletableFuture.failedFuture(new WorkflowError(
                     "parallel exceeds the per-call items cap (" + WorkflowConstants.MAX_ITEMS_PER_CALL + ")"));
@@ -314,20 +320,31 @@ public final class WorkflowHooksImpl implements WorkflowHooks {
             }
             futures.add(f.handle((v, e) -> {
                 if (e != null) {
-                    ctx.ports().logger().warn("parallel thunk #" + idx + " failed: " + messageOf(unwrap(e)));
+                    Throwable cause = unwrap(e);
+                    if (!(cause instanceof WorkflowAbortedError && ctx.signal().isCancelled())) {
+                        ctx.ports().logger().warn("parallel thunk #" + idx + " failed: " + messageOf(cause));
+                    }
                     return null;
                 }
                 return v;
             }));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(v -> futures.stream().map(CompletableFuture::join).collect(Collectors.toList()));
+                .thenApply(v -> {
+                    if (ctx.signal().isCancelled()) {
+                        throw new WorkflowAbortedError();
+                    }
+                    return futures.stream().map(CompletableFuture::join).collect(Collectors.toList());
+                });
     }
 
     // ─────────────────────────── pipeline() ───────────────────────────
 
     @Override
     public CompletableFuture<List<Object>> pipeline(List<Object> items, List<PipelineStage> stages) {
+        if (ctx.signal().isCancelled()) {
+            return CompletableFuture.failedFuture(new WorkflowAbortedError());
+        }
         if (items.size() > WorkflowConstants.MAX_ITEMS_PER_CALL) {
             return CompletableFuture.failedFuture(new WorkflowError(
                     "pipeline exceeds the per-call items cap (" + WorkflowConstants.MAX_ITEMS_PER_CALL + ")"));
@@ -337,7 +354,12 @@ public final class WorkflowHooksImpl implements WorkflowHooks {
             futures.add(runPipelineItem(items, stages, i));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(v -> futures.stream().map(CompletableFuture::join).collect(Collectors.toList()));
+                .thenApply(v -> {
+                    if (ctx.signal().isCancelled()) {
+                        throw new WorkflowAbortedError();
+                    }
+                    return futures.stream().map(CompletableFuture::join).collect(Collectors.toList());
+                });
     }
 
     /** 单个 item 顺序过 stages（prev 链）；失败 → log + null 占位（hooks.ts:298-311）。 */
@@ -356,7 +378,10 @@ public final class WorkflowHooksImpl implements WorkflowHooks {
         }
         return chain.handle((v, e) -> {
             if (e != null) {
-                ctx.ports().logger().warn("pipeline item #" + index + " failed: " + messageOf(unwrap(e)));
+                Throwable cause = unwrap(e);
+                if (!(cause instanceof WorkflowAbortedError && ctx.signal().isCancelled())) {
+                    ctx.ports().logger().warn("pipeline item #" + index + " failed: " + messageOf(cause));
+                }
                 return null;
             }
             return v;
