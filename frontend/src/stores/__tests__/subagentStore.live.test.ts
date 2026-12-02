@@ -35,8 +35,30 @@ describe('subagentStore · 子代理实时内容（liveBySession）', () => {
     const live = useSubagentStore.getState().liveBySession
     expect(live['s1']['a1'].text).toBe('你好，世界')
     expect(live['s1']['a1'].reasoning).toBe('先看目录')
-    expect(live['s1']['a1'].tools).toEqual([{ name: 'Bash', args: '{"command":"ls"}' }])
+    expect(live['s1']['a1'].tools).toEqual([
+      { id: null, name: 'Bash', args: '{"command":"ls"}', result: null, isError: null },
+    ])
     expect(live['s1']['a2'].text).toBe('另一个子代理')
+  })
+
+  it('tool_result 按 toolCallId 填回对应卡片；同 id 重发 tool 只更新不新增（WHY：右栏复用主对话 ToolCard，结果要挂回同一张卡）', () => {
+    const st = useSubagentStore.getState()
+    st.appendLive('s1', 'a1', 'tool', '{"command":"ls"}', 'Bash', 't-1')
+    st.appendLive('s1', 'a1', 'tool', '{"command":"ls -la"}', 'Bash', 't-1')
+    st.appendLive('s1', 'a1', 'tool_result', 'a.txt\nb.txt', null, 't-1', false)
+
+    const tools = useSubagentStore.getState().liveBySession['s1']['a1'].tools
+    expect(tools).toHaveLength(1)
+    expect(tools[0].id).toBe('t-1')
+    expect(tools[0].args).toBe('{"command":"ls -la"}')
+    expect(tools[0].result).toBe('a.txt\nb.txt')
+    expect(tools[0].isError).toBe(false)
+  })
+
+  it('tool_result 找不到对应卡 ⇒ 忽略（不凭空造一张没有工具上下文的卡；transcript 是权威）', () => {
+    const st = useSubagentStore.getState()
+    st.appendLive('s1', 'a1', 'tool_result', '孤儿结果', null, 't-404', false)
+    expect(useSubagentStore.getState().liveBySession['s1']['a1'].tools).toEqual([])
   })
 
   it('clearLive 按 agentId / 按会话两级清理；清不存在的键不炸、不改引用', () => {

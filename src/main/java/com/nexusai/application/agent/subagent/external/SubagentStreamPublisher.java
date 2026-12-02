@@ -69,6 +69,19 @@ public class SubagentStreamPublisher implements SubagentStreamSink {
     @Override
     public void stream(String sessionId, String agentId, String kind,
                        String delta, String toolName) {
+        send(sessionId, agentId, kind, new SubagentStreamEvent(sessionId, agentId, kind,
+                delta == null ? "" : delta, toolName));
+    }
+
+    /** 带 toolCallId 的工具事件（call / result）—— 前端按 id 把结果挂回对应卡片。 */
+    @Override
+    public void toolEvent(String sessionId, String agentId, String kind, String toolCallId,
+                          String toolName, String delta, Boolean isError) {
+        send(sessionId, agentId, kind, new SubagentStreamEvent(sessionId, agentId, kind,
+                delta == null ? "" : delta, toolName, toolCallId, isError));
+    }
+
+    private void send(String sessionId, String agentId, String kind, SubagentStreamEvent event) {
         if (wsTemplate == null) {
             if (log.isDebugEnabled()) {
                 log.debug("[SubagentStreamPublisher] wsTemplate 未注入，跳过推送 agentId={}", agentId);
@@ -79,8 +92,6 @@ public class SubagentStreamPublisher implements SubagentStreamSink {
                 || kind == null || kind.isBlank()) {
             return;
         }
-        SubagentStreamEvent event = new SubagentStreamEvent(sessionId, agentId, kind,
-                delta == null ? "" : delta, toolName);
         String topic = "/topic/sessions/" + sessionId + "/stream";
         try {
             StreamEventSeq.send(wsTemplate, topic, event);
@@ -97,7 +108,8 @@ public class SubagentStreamPublisher implements SubagentStreamSink {
             log.info("[SubagentStreamPublisher] 开始实时推送 topic={} 首个 kind={}", topic, kind);
         } else if (log.isDebugEnabled()) {
             log.debug("[SubagentStreamPublisher] push topic={} kind={} len={} tool={}",
-                    topic, kind, delta == null ? 0 : delta.length(), toolName);
+                    topic, kind, event.getDelta() == null ? 0 : event.getDelta().length(),
+                    event.getToolName());
         }
     }
 }

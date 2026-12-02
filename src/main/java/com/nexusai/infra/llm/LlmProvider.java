@@ -129,7 +129,9 @@ public interface LlmProvider {
      * （⊕C-1 blocks 唯一发送契约；单 block join 恒等，语义不变。未实现 thinking 语义的 provider /
      * mock 不破坏）；{@link OpenAiSdkProvider} 覆写为把
      * {@code thinking:{type:'disabled'}} 写入请求体（对齐 chatWithOptions :490-495 先例）。
-     * {@link AnthropicSdkProvider} 不覆写——其 API 省略 thinking 参数即 disabled（CC 等价）。
+     * {@link AnthropicSdkProvider} 同样覆写：把 thinkingConfig 折算为 effortValue 语义
+     * （disabled → off），因 {@code buildMessageParams} 现**恒发 adaptive**，
+     * 「省略 thinking 参数」已不再等价 disabled。
      *
      * @param effortValue    会话级 effort 值（可 null = 不注入；透传保持既有语义）
      * @param thinkingConfig 思考配置（可 null = 不发送；默认实现忽略）
@@ -171,9 +173,11 @@ public interface LlmProvider {
     /**
      * [CCJ-EXEC-08] 19-arg 流式 · blocks 重载 + <b>thinkingConfig 透传</b>。
      *
-     * <p>默认实现<b>忽略 thinkingConfig 委托既有 18-arg blocks 重载</b>——保留
-     * {@link AnthropicSdkProvider} 的 cache_control block 语义（其 API 省略 thinking
-     * 参数即 disabled，CC 等价）；{@link OpenAiSdkProvider} 覆写本重载为 blocks 连接后
+     * <p>默认实现<b>忽略 thinkingConfig 委托既有 18-arg blocks 重载</b>；
+     * <b>{@link AnthropicSdkProvider} 覆写本重载</b>——把 thinkingConfig 折算为 effortValue
+     * 语义（disabled → off；null → 原值，默认档位不变），原因是 buildMessageParams 现恒发
+     * adaptive，「省略 thinking 参数即 disabled」的旧前提已不成立；
+     * {@link OpenAiSdkProvider} 覆写本重载为 blocks 连接后
      * 走带 thinkingConfig 的 String 重载（openai-compatible 端点需显式
      * {@code thinking:{type:'disabled'}}，对齐 chatWithOptions :490-495 先例）。
      *

@@ -49,7 +49,31 @@ public final class AcpDangerousCommandPolicy {
     private AcpDangerousCommandPolicy() {
     }
 
-    /** 判定一次工具调用是否必须硬阻断。 */
+    /**
+     * 只做「危险命令清单」硬阻断（对齐 CC 子代理语义）。
+     *
+     * <p>路径不再在这里判越界：CC 的子代理 cwd 跟随主会话（`getCwd()` 取全局 STATE），
+     * 读项目外文件由权限管线决定（ask 弹窗 / allow 放行）。本仓 ACP 子代理同样跟随 cwd，
+     * 若再叠加「越界即硬阻断」，用户在一次 Bash `cd` 后派发的所有读都会失败 —— 那不是 CC 行为。
+     * 危险命令（rm -rf / 等）仍先于任何策略硬阻断。
+     */
+    public static Decision checkCommandOnly(JsonNode toolCall) {
+        if (toolCall == null || !toolCall.isObject()) {
+            return Decision.allow();
+        }
+        String command = extractCommand(toolCall);
+        if (command != null) {
+            String lower = command.toLowerCase();
+            for (String pattern : BLOCKED_COMMAND_PATTERNS) {
+                if (lower.contains(pattern)) {
+                    return Decision.block("命中危险命令清单: " + pattern);
+                }
+            }
+        }
+        return Decision.allow();
+    }
+
+    /** 判定一次工具调用是否必须硬阻断（命令清单 + 路径越界）。 */
     public static Decision check(JsonNode toolCall, Path cwd) {
         if (toolCall == null || !toolCall.isObject()) {
             return Decision.allow();

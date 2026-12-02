@@ -84,6 +84,26 @@ describe('chatStore 块级流式（契约 #1：chunk 带真实轮 id → 按轮�
     expect(blocks[0].toolCalls).toHaveLength(1)
     expect(blocks[0].toolCalls[0].name).toBe('Bash')
   })
+  it('addToolCall 同 id 重发只保留一张卡（WHY：ACP 会就同一 toolCallId 重发 tool_call，append 会让同一命令出现多张卡）', () => {
+    const s = createChatStore()
+    s.getState().ensureStreamBlock('sess-1', 'turn-a')
+    s.getState().addToolCall('sess-1', 'turn-a', { id: 'tc-1', name: 'Bash', arguments: '{"cmd":"ls"}', result: null, isError: null })
+    s.getState().addToolCall('sess-1', 'turn-a', { id: 'tc-1', name: 'Bash', arguments: '{"cmd":"ls -la"}', result: null, isError: null })
+    const tcs = (s.getState().streams['sess-1'] ?? [])[0].toolCalls
+    expect(tcs).toHaveLength(1)
+    expect(tcs[0].arguments).toBe('{"cmd":"ls -la"}')
+  })
+  it('addToolCall 同 id 重发不带字段时不清空已有值（WHY：状态推进事件可能只带 id，补缺而不是覆盖成 null）', () => {
+    const s = createChatStore()
+    s.getState().ensureStreamBlock('sess-1', 'turn-a')
+    s.getState().addToolCall('sess-1', 'turn-a', { id: 'tc-1', name: 'Bash', arguments: '{"cmd":"ls"}', result: null, isError: null })
+    s.getState().addToolCall('sess-1', 'turn-a', { id: 'tc-1', name: null, arguments: null, result: 'ok', isError: false })
+    const tcs = (s.getState().streams['sess-1'] ?? [])[0].toolCalls
+    expect(tcs).toHaveLength(1)
+    expect(tcs[0].name).toBe('Bash')
+    expect(tcs[0].arguments).toBe('{"cmd":"ls"}')
+    expect(tcs[0].result).toBe('ok')
+  })
   it('fillToolResult 按 toolCallId 匹配卡片填 result/isError（WHY：回放推 tool_call 与 tool_result 分属两事件，须用 toolCallId 跨块关联）', () => {
     const s = createChatStore()
     s.getState().ensureStreamBlock('sess-1', 'turn-a')

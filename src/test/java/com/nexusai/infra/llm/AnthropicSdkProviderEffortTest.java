@@ -335,6 +335,88 @@ class AnthropicSdkProviderEffortTest {
     }
 
     // ════════════════════════════════════════════════════════════════════
+    // [thinking-disabled-passthrough] 显式 thinkingConfig 必须真正到线
+    //   （hook agent / 子代理 fork 传 {type:'disabled'}；此前被默认实现丢弃 → adaptive）
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("thinkingConfig=disabled + effort='high' → 请求体 disabled，且不发 output_config.effort")
+    void thinkingConfigDisabled_overridesEffort() throws Exception {
+        JsonNode body = captureStreamBody(
+            "claude-sonnet-4-6", "high", LlmProvider.ChatRequestOptions.ThinkingConfig.disabled());
+
+        assertThat(body.get("thinking").path("type").asText())
+            .as("显式 disabled 必须覆盖会话 effort（关闭优先）").isEqualTo("disabled");
+        assertThat(body.has("output_config"))
+            .as("disabled 时不得注入 output_config.effort").isFalse();
+    }
+
+    @Test
+    @DisplayName("thinkingConfig=null + effort=null → 默认仍 adaptive（主对话默认档位不变）")
+    void thinkingConfigNull_keepsAdaptive() throws Exception {
+        JsonNode body = captureStreamBody("claude-sonnet-4-6", null, null);
+
+        assertThat(body.get("thinking").path("type").asText())
+            .as("未显式关闭时默认档位不得被本次改动带偏").isEqualTo("adaptive");
+    }
+
+    @Test
+    @DisplayName("ThinkingConfig 折算：disabled→off；adaptive 清 off；null 原样保留 effortValue")
+    void resolveEffortForThinking_mapping() {
+        assertThat(AnthropicSdkProvider.resolveEffortForThinking(
+            "high", LlmProvider.ChatRequestOptions.ThinkingConfig.disabled()))
+            .isEqualTo(EffortSupport.THINKING_OFF);
+        assertThat(AnthropicSdkProvider.resolveEffortForThinking(
+            "off", LlmProvider.ChatRequestOptions.ThinkingConfig.adaptive()))
+            .as("显式 adaptive 不被会话 off 压制").isNull();
+        assertThat(AnthropicSdkProvider.resolveEffortForThinking("high", null))
+            .as("null = 未显式设置，原样保留").isEqualTo("high");
+        assertThat(AnthropicSdkProvider.resolveEffortForThinking(null, null)).isNull();
+    }
+
+    /** 21 参 blocks+thinkingConfig stream 端到端：本地 HttpServer 捕获真实请求体。 */
+    private static JsonNode captureStreamBody(String model, String effortValue,
+                                              LlmProvider.ChatRequestOptions.ThinkingConfig thinkingConfig)
+            throws Exception {
+        AtomicReference<String> capturedBody = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/messages", exchange -> {
+            capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] sse = buildSseResponse();
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, sse.length);
+            exchange.getResponseBody().write(sse);
+            exchange.close();
+            latch.countDown();
+        });
+        server.start();
+        try {
+            ProviderConfig config = new ProviderConfig(
+                "http://127.0.0.1:" + server.getAddress().getPort(), "test-key");
+            AnthropicSdkProvider provider = new AnthropicSdkProvider();
+
+            CountDownLatch done = new CountDownLatch(1);
+            provider.stream(
+                config, model,
+                List.of(new com.nexusai.application.agent.prompt.SystemPromptBlock(
+                    "sys", com.nexusai.application.agent.prompt.CacheScope.ORG)),
+                List.of(userMsg("hi")), null,
+                null, null, effortValue, null, thinkingConfig,
+                c -> {}, m -> {}, (ToolUseBlock t) -> {}, r -> {}, () -> {},
+                null, e -> {}, done::countDown, null, null,
+                com.nexusai.infra.llm.StreamIdleControl.NONE);
+
+            assertThat(done.await(10, TimeUnit.SECONDS)).as("onComplete 必须触发（正常流结束）").isTrue();
+            assertThat(latch.await(10, TimeUnit.SECONDS)).as("server 必须收到请求").isTrue();
+            return JSON.readTree(capturedBody.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
     // helpers
     // ════════════════════════════════════════════════════════════════════
 

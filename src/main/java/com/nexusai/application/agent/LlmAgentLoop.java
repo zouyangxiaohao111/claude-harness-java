@@ -8139,8 +8139,9 @@ public class LlmAgentLoop implements AgentLoop {
                 effortValueForCall, // [C-31] 会话级 effort（null = 不注入 · CC query.ts:694）
                 // [CCJ-EXEC-08] thinkingConfig · 仅 hook agent 注入（CC execAgentHook.ts:134
                 //   thinkingConfig:{type:'disabled'} → query.ts:662 options.thinkingConfig）：
-                //   QueryParams 紧凑构造器默认 disabled（forLoop 未显式设置），主循环/子代理
-                //   请求 thinkingConfig=null → 零行为变化（Anthropic 省略参数=disabled 等价）。
+                //   QueryParams 紧凑构造器默认 disabled（forLoop 未显式设置）；主循环/子代理
+                //   传 null 时，Anthropic 侧由 effortValue 决定（默认 adaptive；会话 /effort off
+                //   仍经 effortValue 关闭）——不是「省略参数=disabled」（该前提已随恒发 adaptive 失效）。
                 params.querySource() == QuerySource.HOOK_AGENT ? params.thinkingConfig() : null,
                 chunk -> {
                     watchdogLastChunkNanos[0] = System.nanoTime(); watchdogWarned[0] = false;   // [看门狗] chunk 打点

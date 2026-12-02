@@ -41,6 +41,15 @@ public class ImChatService {
 
     @Autowired private ImChatMapper mapper;
 
+    /**
+     * 接线变化事件通道（STOMP 推送由 eventbus.ws 的监听器接管）。
+     *
+     * <p>{@code required=false}：单元测试里常只 new 出本服务，不装配 Spring 容器；
+     * 没有发布者时应保持「写库照常成功」，不能因为少一个可选依赖就炸。
+     */
+    @Autowired(required = false)
+    private org.springframework.context.ApplicationEventPublisher events;
+
     public List<ImChatEntry> list() {
         return mapper.selectAllOrdered().stream().map(ImChatRecord::toDomain).toList();
     }
@@ -330,6 +339,10 @@ public class ImChatService {
         r.setUpdatedAt(now());
         mapper.update(r);
         log.info("[ImChatService] 接线: chat={} {} → {}", chatId, prev == null ? "(未接)" : prev, sessionId);
+        // 重复绑定同一会话（幂等调用）不产生变更信号：否则会给模型反复注入「绑定变了」。
+        if (prev == null || !prev.equals(sessionId)) {
+            publishChanged(r, sessionId, prev, "bind");
+        }
         return r.toDomain();
     }
 
@@ -380,7 +393,32 @@ public class ImChatService {
                 .where(ImChatRecord::getId).eq(chatId)
                 .update();
         log.info("[ImChatService] 解绑: chat={} 原 session={}", chatId, r.getBoundSessionId());
+        if (r.getBoundSessionId() != null && !r.getBoundSessionId().isBlank()) {
+            publishChanged(r, null, r.getBoundSessionId(), "unbind");
+        }
         return findById(chatId).orElseThrow(() -> new ValidationException("聊天不存在: " + chatId));
+    }
+
+    /**
+     * 发布接线变化（best-effort）：写库已经成功，事件发布失败只记日志，
+     * 不能把「绑定成功」改报成失败。前端另有切页重拉兜底。
+     */
+    private void publishChanged(ImChatRecord r, String sessionId, String previousSessionId, String action) {
+        if (events == null) {
+            return;
+        }
+        try {
+            events.publishEvent(new ImChatBindingChangedEvent(
+                    r.getId(),
+                    r.getPeerName() == null || r.getPeerName().isBlank() ? r.getPeerId() : r.getPeerName(),
+                    r.getInstanceId(),
+                    sessionId,
+                    previousSessionId,
+                    action));
+        } catch (RuntimeException e) {
+            log.warn("[ImChatService] 接线变化事件发布失败（不影响接线结果）chat={} err={}",
+                    r.getId(), e.toString());
+        }
     }
 
     // ═══════════════ V310 · 回复令牌与出站时间（NXS-UC-CHN-020/021） ═══════════════

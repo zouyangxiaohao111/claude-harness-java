@@ -66,6 +66,13 @@ public final class AcpTransport implements AutoCloseable {
     private volatile NotificationHandler notificationHandler;
     private volatile RequestHandler requestHandler;
     private volatile Consumer<Throwable> failureListener;
+    /**
+     * 最近一次收到 server→client 帧的时刻（epoch ms）· 空闲超时的「活动」信号。
+     *
+     * <p>口径：任何合法 JSON 对象帧都算活动（{@code session/update}、权限请求、响应都说明
+     * 子进程在干活）。并发 steering 共享同一值 —— 同一连接的任意流都证明连接没死。
+     */
+    private volatile long lastActivityAt = System.currentTimeMillis();
 
     public AcpTransport(InputStream in, OutputStream out) {
         this.in = in;
@@ -139,6 +146,66 @@ public final class AcpTransport implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new AcpException("ACP 请求被中断: " + method);
         } catch (ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            throw new AcpException("ACP 请求失败: " + method + " — " + cause.getMessage(), cause);
+        }
+    }
+
+    /**
+     * 发一个<b>长任务</b>请求并等待响应 · <b>空闲超时</b>语义（{@code session/prompt}）。
+     *
+     * <p><b>WHY 与 {@link #request} 不同</b>：ACP 一轮 prompt 可能跑几十分钟，对端只要有
+     * {@code session/update}（正文/思考/工具）就说明它在推进 —— 用「总时长」当上限会把
+     * 正常的长任务杀掉（2026-12-01 真机：收拾半成品的任务超过 600s 被判超时，通道本身是通的）。
+     * 本方法只在<b>连续 {@code idleTimeoutMs} 没有任何帧</b>时才判失败；期间每来一帧就把
+     * deadline 顺延（与产品内流空闲超时同口径）。
+     *
+     * @param idleTimeoutMs 空闲上限（无任何流多久算死 · ⛔ 不是总时长）
+     */
+    public JsonNode requestStreaming(String method, Object params, long idleTimeoutMs) {
+        long id = nextId.getAndIncrement();
+        CompletableFuture<JsonNode> future = new CompletableFuture<>();
+        pending.put(id, future);
+        ObjectNode frame = JSON.createObjectNode();
+        frame.put("jsonrpc", "2.0");
+        frame.put("id", id);
+        frame.put("method", method);
+        if (params != null) {
+            frame.set("params", JSON.valueToTree(params));
+        }
+        long idle = Math.max(1L, idleTimeoutMs);
+        long sentAt = System.currentTimeMillis();
+        // 只认「发请求之后」的活动：同一连接上的旧流不能把 deadline 推远
+        lastActivityAt = sentAt;
+        try {
+            writeFrame(frame);
+        } catch (RuntimeException e) {
+            pending.remove(id);
+            throw e;
+        }
+        try {
+            while (true) {
+                if (future.isDone()) {
+                    return future.get();
+                }
+                long deadline = Math.max(sentAt, lastActivityAt) + idle;
+                long wait = deadline - System.currentTimeMillis();
+                if (wait <= 0) {
+                    pending.remove(id);
+                    throw new AcpException("ACP 请求空闲超时（" + idle + "ms 无任何流）: " + method);
+                }
+                try {
+                    return future.get(wait, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    // 回到循环顶端重算 deadline：期间若收到 session/update 就顺延
+                }
+            }
+        } catch (InterruptedException e) {
+            pending.remove(id);
+            Thread.currentThread().interrupt();
+            throw new AcpException("ACP 请求被中断: " + method);
+        } catch (ExecutionException e) {
+            pending.remove(id);
             Throwable cause = e.getCause() == null ? e : e.getCause();
             throw new AcpException("ACP 请求失败: " + method + " — " + cause.getMessage(), cause);
         }
@@ -225,6 +292,8 @@ public final class AcpTransport implements AutoCloseable {
                     log.warn("[AcpTransport] 跳过坏帧（非对象）: {}", abbreviate(line, 200));
                     continue;
                 }
+                // 任意合法帧 = 对端仍在干活 ⇒ 刷新空闲计时（长任务的 prompt 不能被「总时长」杀掉）
+                lastActivityAt = System.currentTimeMillis();
                 dispatch(frame);
             }
         } catch (IOException e) {
@@ -240,14 +309,18 @@ public final class AcpTransport implements AutoCloseable {
         JsonNode idNode = frame.get("id");
         JsonNode methodNode = frame.get("method");
         boolean hasMethod = methodNode != null && methodNode.isTextual();
-        boolean hasId = idNode != null && !idNode.isNull() && idNode.isIntegralNumber();
+        // JSON-RPC 2.0 的 id 允许 number 或 string。旧实现只认整数 ⇒ 对端用字符串 id 发
+        // session/request_permission 时，这一帧会被误判为「通知」丢掉，请求永不回写、
+        // 外部 agent 一直等（实测 agy 发 id:"1" ⇒ policy=allow 也卡满 600s）。
+        boolean hasId = idNode != null && !idNode.isNull()
+                && (idNode.isIntegralNumber() || idNode.isTextual());
 
         if (hasMethod) {
             String method = methodNode.asText();
             JsonNode params = frame.get("params");
             if (hasId) {
-                long id = idNode.asLong();
-                requestExec.submit(() -> handleServerRequest(id, method, params));
+                // 原样传 id（number/string 都要能回写成同一类型）
+                requestExec.submit(() -> handleServerRequest(idNode, method, params));
             } else {
                 notifyExec.submit(() -> handleNotification(method, params));
             }
@@ -283,7 +356,7 @@ public final class AcpTransport implements AutoCloseable {
         }
     }
 
-    private void handleServerRequest(long id, String method, JsonNode params) {
+    private void handleServerRequest(JsonNode id, String method, JsonNode params) {
         RequestHandler handler = this.requestHandler;
         if (handler == null) {
             writeError(id, AcpRpcException.METHOD_NOT_FOUND, "未注册的 client 方法: " + method);
@@ -302,7 +375,8 @@ public final class AcpTransport implements AutoCloseable {
         }
         ObjectNode frame = JSON.createObjectNode();
         frame.put("jsonrpc", "2.0");
-        frame.put("id", id);
+        // 原样回写 id：对端用字符串 id 时必须回字符串（JSON-RPC 2.0 §5）
+        frame.set("id", id);
         frame.set("result", result == null ? JSON.nullNode() : result);
         try {
             writeFrame(frame);
@@ -311,10 +385,10 @@ public final class AcpTransport implements AutoCloseable {
         }
     }
 
-    private void writeError(long id, int code, String message) {
+    private void writeError(JsonNode id, int code, String message) {
         ObjectNode frame = JSON.createObjectNode();
         frame.put("jsonrpc", "2.0");
-        frame.put("id", id);
+        frame.set("id", id);
         ObjectNode error = frame.putObject("error");
         error.put("code", code);
         error.put("message", message == null ? "ACP client error" : message);

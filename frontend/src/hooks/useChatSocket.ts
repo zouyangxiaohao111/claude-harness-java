@@ -1503,7 +1503,9 @@ export function useChatSocket(
       //   实时缓冲（subagentStore.liveBySession），⛔ 不进本会话的流式块 / 消息列表。
       //   高频（逐 delta）事件只做字符串累积，不触发主对话重渲染路径。
       if (evt.agentId && evt.kind) {
-        useSubagentStore.getState().appendLive(sid, evt.agentId, evt.kind, evt.delta ?? '', evt.toolName ?? null)
+        useSubagentStore.getState().appendLive(
+          sid, evt.agentId, evt.kind, evt.delta ?? '', evt.toolName ?? null,
+          evt.toolCallId ?? null, evt.isError ?? null)
       }
     } else if (isToolCall(evt)) {
       // TEMP 诊断：tool_call 目标 id vs 现有流式块 ids（确认是否同源匹配）

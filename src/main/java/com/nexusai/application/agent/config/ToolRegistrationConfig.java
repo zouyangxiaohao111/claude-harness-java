@@ -739,6 +739,10 @@ public class ToolRegistrationConfig {
     public SubagentExecutor subagentExecutor(
             @org.springframework.context.annotation.Lazy ToolRegistry toolRegistry,
             com.nexusai.application.agent.permission.hook.HookRegistry hookRegistry,
+            // [ACP 权限 2026-12-01] 审批门显式方法参数注入：ACP 分支要把 gate 传给 AcpPermissionBridge；
+            //   字段 @Autowired 在本 @Bean new 出的实例上实测恒 null（policy=ask 时一律「未注入默认拒绝」）。
+            //   与本类其它依赖同风格走参数 + setter。
+            com.nexusai.application.agent.permission.ToolPermissionGate permissionGate,
             com.nexusai.infra.llm.LlmProviderFactory llmProviderFactory,
             com.nexusai.application.agent.loop.AgentLoopContextFactory contextFactory,
             SkillPreloader skillPreloader,
@@ -788,6 +792,12 @@ public class ToolRegistrationConfig {
         // [A5-2] 协议分派 mapper 注入（null 安全，SubagentExecutor 内回落 anthropic 语义）
         executor.setModelMapper(modelMapper);
         executor.setProviderMapper(providerMapper);
+        // [ACP 权限 2026-12-01] 审批门落位：ACP ask 模式必须拿到非 null gate，
+        //   否则 AcpPermissionBridge 一律回「未注入 permissionGate 默认拒绝」。
+        executor.setPermissionGate(permissionGate);
+        // 诊断：确认 setter 真的拿到了非 null gate（2026-12-01 ACP ask 一律「未注入」时定位用）。
+        log.info("[subagentExecutor] permissionGate 注入: {}",
+                permissionGate == null ? "null" : permissionGate.getClass().getSimpleName());
         // [usage-gateway] 子代理用量并入父会话账目（子节点归属 + 账本绑定）· null 安全（未注入 →
         //   SubagentExecutor 不装配归属，等价改造前）
         executor.setUsageLedgerRegistry(usageLedgerRegistry);

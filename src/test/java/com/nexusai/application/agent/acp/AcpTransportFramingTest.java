@@ -98,6 +98,54 @@ class AcpTransportFramingTest {
     }
 
     @Test
+    @DisplayName("长任务请求：持续有 session/update ⇒ 空闲超时顺延（总时长超过上限也不杀）")
+    void streamingRequestRefreshesIdleTimeout() throws Exception {
+        try (FakeAcpServer server = new FakeAcpServer().start()) {
+            server.on("session/prompt", frame -> {
+                long id = frame.get("id").asLong();
+                Thread t = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 6; i++) {
+                            Thread.sleep(150);
+                            server.notifyClient("session/update", Map.of("n", i));
+                        }
+                        Thread.sleep(150);
+                        server.respond(id, Map.of("stopReason", "end_turn"));
+                    } catch (InterruptedException ignore) {
+                        Thread.currentThread().interrupt();
+                    }
+                }, "fake-acp-stream");
+                t.setDaemon(true);
+                t.start();
+                return List.of();
+            });
+            AcpTransport transport = server.clientTransport().start();
+
+            // 总耗时约 1.05s > idle=400ms：按「总时长」实现会抛超时，按空闲语义应正常返回
+            JsonNode result = transport.requestStreaming("session/prompt", Map.of(), 400);
+
+            assertThat(result.path("stopReason").asText()).isEqualTo("end_turn");
+            transport.close();
+        }
+    }
+
+    @Test
+    @DisplayName("长任务请求：连续空闲到上限 ⇒ 报「空闲超时」（⛔ 不永久挂住）")
+    void streamingRequestFailsWhenSilent() throws Exception {
+        try (FakeAcpServer server = new FakeAcpServer().start()) {
+            server.on("session/prompt", frame -> List.of());
+            AcpTransport transport = server.clientTransport().start();
+
+            long start = System.currentTimeMillis();
+            assertThatThrownBy(() -> transport.requestStreaming("session/prompt", Map.of(), 250))
+                    .isInstanceOf(AcpException.class)
+                    .hasMessageContaining("空闲超时");
+            assertThat(System.currentTimeMillis() - start).isLessThan(3_000);
+            transport.close();
+        }
+    }
+
+    @Test
     @DisplayName("对端 EOF ⇒ 在飞请求失败，不永久挂住")
     void eofFailsPending() throws Exception {
         FakeAcpServer server = new FakeAcpServer().start();

@@ -109,6 +109,23 @@ describe('AgentTranscriptView · 运行中实时内容', () => {
     expect(host.textContent).not.toContain('加载中')
   })
 
+  it('运行中工具结果实时显示（复用主对话 ToolCard 的 OUT 区，按 toolCallId 挂回）', async () => {
+    transcriptMock.mockRejectedValue(new ApiError('没有执行记录', { status: 404 }))
+    const st = useSubagentStore.getState()
+    st.appendLive(SID, AGENT, 'tool', '{"command":"ls"}', 'Bash', 't-1')
+    st.appendLive(SID, AGENT, 'tool_result', 'a.txt\nb.txt', null, 't-1', false)
+
+    await render(true, 'running')
+    await flush(20)
+    // 工具卡默认收起（与主对话一致）；点开 head 后 OUT 区应显示实时结果
+    const head = host.querySelector('button.head') as HTMLButtonElement | null
+    expect(head).not.toBeNull()
+    act(() => { head!.click() })
+    await flush(10)
+
+    expect(host.textContent).toContain('a.txt')
+  })
+
   it('结束后以 transcript 为准：实时缓冲不再渲染（同一段内容不重复）', async () => {
     transcriptMock.mockResolvedValue([
       msg({ role: 'user', content: '请统计仓库里的 TODO', uuid: 'u-user' }),

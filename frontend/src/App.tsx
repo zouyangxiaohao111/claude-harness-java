@@ -91,6 +91,7 @@ import { WorkspaceHeader } from '@/components/center/WorkspaceHeader'
 import type { PeerInboxPanelState } from '@/components/center/PeerInboxPanel'
 import { PeerPendingHint } from '@/components/center/PeerPendingHint'
 import { usePeerInboxFeed } from '@/hooks/usePeerInbox'
+import { useImChatsRealtime } from '@/hooks/useImChatsRealtime'
 import {
   isPendingHeldItem,
   peerHeldTitle,
@@ -3054,6 +3055,13 @@ const knownSessionIds = useMemo(() => {
   const rejectPeerHeld = usePeerInboxStore((s) => s.reject)
   const rejectAllPeerHeld = usePeerInboxStore((s) => s.rejectAll)
   usePeerInboxFeed(activeSessionId, clientRef)
+  // [IM 接线实时] 任一窗口 bind/unbind 后，本窗口立刻重拉聊天目录：
+  //   否则在 IM 频道页改绑、切回聊天页时，左栏「IM 会话」和渠道选择器仍显示旧归属。
+  useImChatsRealtime(clientRef, useCallback(() => {
+    void reloadImChats()
+    // 本会话可能因改绑获得/失去渠道（Brief/无人值守随之变化）⇒ 同步重拉会话模式
+    if (activeSessionId) void reloadSessionMode(activeSessionId)
+  }, [reloadImChats, reloadSessionMode, activeSessionId]))
   const closePeerInbox = useCallback(() => usePeerInboxStore.getState().closePanel(), [])
   /**
    * [peer] 标题**显式点击** → 跳到来源会话（唯一跳转入口）。

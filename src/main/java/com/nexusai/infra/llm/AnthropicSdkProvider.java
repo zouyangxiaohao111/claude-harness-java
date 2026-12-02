@@ -408,6 +408,112 @@ public class AnthropicSdkProvider implements LlmProvider {
     }
 
     // ════════════════════════════════════════════════════════════════════
+    // [thinking-disabled-passthrough] 显式 thinkingConfig 的 stream 重载
+    // ════════════════════════════════════════════════════════════════════
+    //
+    // LlmProvider 的默认实现「忽略 thinkingConfig、委托无 thinking 的重载」在 2026-10-10
+    // 之前是安全的（buildMessageParams 当时不发 thinking ⇒ 等价 disabled）；现在
+    // buildMessageParams **恒发 adaptive**，忽略 thinkingConfig 的等价物已变成 adaptive。
+    // 因此本 provider 必须覆写这两个重载，把 {type:'disabled'} 真正折算到请求体。
+
+    /**
+     * String 重载 + thinkingConfig · 折单 block 后委托 blocks 重载（⊕C-1 blocks 唯一发送契约）。
+     */
+    @Override
+    public void stream(ProviderConfig config,
+                       String modelName,
+                       String systemPrompt,
+                       List<ChatMessageDto> history,
+                       ArrayNode tools,
+                       Integer maxOutputTokensOverride,
+                       TaskBudgetParam taskBudget,
+                       String effortValue,
+                       LlmProvider.ChatRequestOptions.ThinkingConfig thinkingConfig,
+                       Consumer<String> onChunk,
+                       Consumer<AssistantMessage> onAssistantMessage,
+                       Consumer<ToolUseBlock> onToolCallComplete,
+                       Consumer<String> onReasoningChunk,
+                       Runnable onStreamingFallback,
+                       com.nexusai.application.agent.tool.AbortController abortController,
+                       Consumer<Throwable> onError,
+                       Runnable onComplete,
+                       Boolean skipCacheWrite,
+                       LlmCallScope scope,
+                       com.nexusai.infra.llm.StreamIdleControl streamIdleControl) {
+        stream(config, modelName,
+            systemPrompt == null ? null
+                : List.of(new SystemPromptBlock(systemPrompt, CacheScope.NULL)),
+            history, tools, maxOutputTokensOverride, taskBudget, effortValue, null, thinkingConfig,
+            onChunk, onAssistantMessage, onToolCallComplete, onReasoningChunk,
+            onStreamingFallback, abortController, onError, onComplete, skipCacheWrite,
+            scope, streamIdleControl);
+    }
+
+    /**
+     * blocks 重载 + thinkingConfig · 折算为 effortValue 语义后委托既有 19-arg 发送链。
+     *
+     * <p>请求体 thinking 的唯一判据在 {@link #buildMessageParams}：off → disabled，其余 → adaptive。
+     * 折算优先级（前端「关闭」必须生效）：
+     * <ul>
+     *   <li>{@code disabled} → {@code "off"}（覆盖任何会话档位）</li>
+     *   <li>{@code adaptive} → 显式自适应，清掉 off（不被会话 off 压制）</li>
+     *   <li>{@code null} → 原样保留 effortValue（默认档位行为零变化）</li>
+     * </ul>
+     * 生产侧 ThinkingConfig 只有 disabled/adaptive 两种来源（无 enabled 构造点），不引入
+     * budgetTokens 发送路径；将来若出现 enabled，需在此扩展。
+     */
+    @Override
+    public void stream(ProviderConfig config,
+                       String modelName,
+                       List<SystemPromptBlock> systemPromptBlocks,
+                       List<ChatMessageDto> history,
+                       ArrayNode tools,
+                       Integer maxOutputTokensOverride,
+                       TaskBudgetParam taskBudget,
+                       String effortValue,
+                       String querySource,
+                       LlmProvider.ChatRequestOptions.ThinkingConfig thinkingConfig,
+                       Consumer<String> onChunk,
+                       Consumer<AssistantMessage> onAssistantMessage,
+                       Consumer<ToolUseBlock> onToolCallComplete,
+                       Consumer<String> onReasoningChunk,
+                       Runnable onStreamingFallback,
+                       com.nexusai.application.agent.tool.AbortController abortController,
+                       Consumer<Throwable> onError,
+                       Runnable onComplete,
+                       Boolean skipCacheWrite,
+                       LlmCallScope scope,
+                       com.nexusai.infra.llm.StreamIdleControl streamIdleControl) {
+        stream(config, modelName, systemPromptBlocks, history, tools,
+            maxOutputTokensOverride, taskBudget,
+            resolveEffortForThinking(effortValue, thinkingConfig), querySource,
+            onChunk, onAssistantMessage, onToolCallComplete, onReasoningChunk,
+            onStreamingFallback, abortController, onError, onComplete, skipCacheWrite,
+            scope, streamIdleControl);
+    }
+
+    /**
+     * ThinkingConfig → effortValue 语义折算 · Anthropic 通道单点。
+     *
+     * <p>{@code thinkingConfig == null} 时原样返回 {@code effortValue}——保证主对话默认档位
+     * （adaptive）不受本次改动影响；只有显式 disabled 才覆盖成 off。
+     */
+    static String resolveEffortForThinking(String effortValue,
+                                           LlmProvider.ChatRequestOptions.ThinkingConfig thinkingConfig) {
+        if (thinkingConfig == null) {
+            return effortValue;
+        }
+        String type = thinkingConfig.type();
+        if ("disabled".equals(type)) {
+            return EffortSupport.THINKING_OFF;
+        }
+        if ("adaptive".equals(type)) {
+            return EffortSupport.isThinkingOff(effortValue) ? null : effortValue;
+        }
+        return effortValue;
+    }
+
+    // ════════════════════════════════════════════════════════════════════
     // doStream · SDK createStreaming + RawMessageStreamEvent 逐事件映射
     // ════════════════════════════════════════════════════════════════════
 
@@ -1546,7 +1652,12 @@ public class AnthropicSdkProvider implements LlmProvider {
                 options != null ? options.history() : null);
             AnthropicClient client = buildClient(config, sessionId);
             MessageCreateParams params = buildMessageParams(modelName, toSingleOrgBlock(systemPrompt), history, tools,
-                maxTokens, null, null, outputFormat, skipCacheWrite,
+                maxTokens, null,
+                // [thinking-disabled-passthrough] 非流式同样消费 options.thinkingConfig()
+                //   （此前写死 null ⇒ disabled 被静默升级成 adaptive）
+                resolveEffortForThinking(null,
+                    options != null ? options.thinkingConfig() : null),
+                outputFormat, skipCacheWrite,
                 options != null ? options.enablePromptCaching() : null,
                 StructuredOutputsSupport.isFirstPartyAnthropicBaseUrl(config.baseUrl()), config,
                 isClaudeOAuthToken(config.apiKey()));
@@ -1710,7 +1821,12 @@ public class AnthropicSdkProvider implements LlmProvider {
                 options != null ? options.history() : null);
             AnthropicClient client = buildClient(config, sessionId);
             MessageCreateParams params = buildMessageParams(modelName, toSingleOrgBlock(systemPrompt), history, tools,
-                maxTokens, null, null, outputFormat, skipCacheWrite,
+                maxTokens, null,
+                // [thinking-disabled-passthrough] 非流式同样消费 options.thinkingConfig()
+                //   （此前写死 null ⇒ disabled 被静默升级成 adaptive）
+                resolveEffortForThinking(null,
+                    options != null ? options.thinkingConfig() : null),
+                outputFormat, skipCacheWrite,
                 options != null ? options.enablePromptCaching() : null,
                 StructuredOutputsSupport.isFirstPartyAnthropicBaseUrl(config.baseUrl()), config,
                 isClaudeOAuthToken(config.apiKey()));

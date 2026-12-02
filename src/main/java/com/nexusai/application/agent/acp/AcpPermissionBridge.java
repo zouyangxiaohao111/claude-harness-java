@@ -30,8 +30,13 @@ import java.util.UUID;
  * {@code allow_once|allow_always} 的 optionId；拒绝 ⇒ {@code {outcome:"cancelled"}}。
  * 精确 optionId 往返（区分「仅此次 / 总是」）列为后续项。
  *
- * <p><b>危险命令先于策略</b>：{@link AcpDangerousCommandPolicy} 命中即回 cancelled，
- * <b>不弹窗、不受 allow/yolo 影响</b>。
+ * <p><b>危险命令先于策略</b>：{@link AcpDangerousCommandPolicy#checkCommandOnly} 命中即回
+ * cancelled，<b>不弹窗、不受 allow/yolo 影响</b>。
+ *
+ * <p><b>路径不在这里判越界（对齐 CC）</b>：ACP 子代理 cwd 跟随主会话（CC 的
+ * {@code getCwd()} 同样取全局 STATE），读项目外文件由权限管线决定 —— ask 弹窗、
+ * allow 放行。旧实现「越界即硬阻断」会让用户 Bash {@code cd} 后派发的子代理全部失败，
+ * 与 CC 行为不一致。
  */
 public final class AcpPermissionBridge {
 
@@ -60,7 +65,9 @@ public final class AcpPermissionBridge {
         JsonNode toolCall = params == null ? null : params.get("toolCall");
         JsonNode options = params == null ? null : params.get("options");
 
-        AcpDangerousCommandPolicy.Decision danger = AcpDangerousCommandPolicy.check(toolCall, cwd);
+        // 对齐 CC：只硬阻断危险命令；路径前缀不在此判越界（子代理 cwd 跟随主会话，
+//   读项目外文件交给下面的权限管线：ask 弹窗 / allow 放行）。
+        AcpDangerousCommandPolicy.Decision danger = AcpDangerousCommandPolicy.checkCommandOnly(toolCall);
         if (danger.blocked()) {
             log.warn("[AcpPermissionBridge] 硬阻断外部工具调用: {}", danger.reason());
             return AcpClient.cancelledOutcome();
@@ -71,13 +78,21 @@ public final class AcpPermissionBridge {
         }
         if (POLICY_ALLOW.equals(policy)) {
             String optionId = firstAllowOptionId(options);
+            if (optionId == null) {
+                // 对端没给 allow 类选项 ⇒ 我们只能 cancelled。以前这条静默返回，卡 600s 时
+                // 无法判断「没有请求」还是「选项不匹配」，故这里显式留痕（含 option kinds）。
+                log.warn("[AcpPermissionBridge] policy=allow 但对端 options 无 allow_once/allow_always: {}",
+                        optionKinds(options));
+            }
             return optionId != null ? AcpClient.selectedOutcome(optionId) : AcpClient.cancelledOutcome();
         }
 
         // ask：走既有审批管线
         if (gate == null || parentTuc == null) {
             // 没有审批通道 ⇒ 拒绝，绝不在无人确认时放行
-            log.warn("[AcpPermissionBridge] 未注入 permissionGate / 父 TUC，外部工具调用默认拒绝");
+            log.warn("[AcpPermissionBridge] 未注入 permissionGate / 父 TUC，外部工具调用默认拒绝"
+                    + "（gate={} parentTuc={}）",
+                    gate == null ? "null" : "ok", parentTuc == null ? "null" : "ok");
             return AcpClient.cancelledOutcome();
         }
         String callId = toolCall.path("toolCallId").asText("");
@@ -93,6 +108,8 @@ public final class AcpPermissionBridge {
                     input, parentTuc, parentTuc.permissionContext(), null);
             boolean allowed = result != null
                     && result.decision() == ToolPermissionGate.Decision.ALLOW;
+            log.info("[AcpPermissionBridge] ask 决策: tool={} callId={} allowed={}",
+                    toolName, callId, allowed);
             if (allowed) {
                 String optionId = firstAllowOptionId(options);
                 if (optionId != null) {
@@ -122,6 +139,22 @@ public final class AcpPermissionBridge {
             }
         }
         return null;
+    }
+
+    /** 诊断用：把对端权限选项压缩成 `kind:optionId` 列表（不含正文，防日志过长）。 */
+static String optionKinds(JsonNode options) {
+        if (options == null || !options.isArray()) {
+            return "[]";
+        }
+        StringBuilder sb = new StringBuilder("[");
+        for (JsonNode option : options) {
+            if (sb.length() > 1) {
+                sb.append(", ");
+            }
+            sb.append(option.path("kind").asText("")).append(':')
+              .append(option.path("optionId").asText(""));
+        }
+        return sb.append(']').toString();
     }
 
     static String normalizePolicy(String value) {

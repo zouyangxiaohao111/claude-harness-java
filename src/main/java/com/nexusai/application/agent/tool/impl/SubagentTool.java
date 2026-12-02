@@ -186,6 +186,15 @@ public class SubagentTool implements Tool {
     private SkillPreloader skillPreloader;
 
     /**
+     * [ACP 权限 2026-12-01] 工具审批门 · async 分支自己 new 的 {@link SubagentExecutor}
+     * （:3452 等构造站点）必须显式 set，否则 ACP 分支把 null 传给 AcpPermissionBridge，
+     * policy=ask 时一律「未注入 permissionGate 默认拒绝」（真机：agy 读文件被 deny）。
+     * 未注入（测试直构）→ 透传 null，行为与改造前一致。
+     */
+    @Autowired(required = false)
+    private com.nexusai.application.agent.permission.ToolPermissionGate permissionGate;
+
+    /**
      * [IMP-SP2-08] PROMPT_CACHE_BREAK_DETECTION feature 门 · 注入到 SubagentExecutor 4 个构造
      * 站点（sync / async / 降级 sync / resume async），供 finally cleanupAgentTracking 门控
      * （对齐 CC runAgent.ts:824-826）。{@code @Autowired(required=false)} 字段注入（对齐
@@ -3122,6 +3131,8 @@ public class SubagentTool implements Tool {
         // [IMP-SP2-08] PROMPT_CACHE_BREAK_DETECTION 门注入 → finally cleanupAgentTracking 真实接线
         //   （对齐 CC runAgent.ts:824-826；null-safe：未注入 → feature 恒关 = 默认关行为）
         executor.setFeatureFlags(featureFlags);
+        // [ACP 权限] new 实例不共享 Spring 注入，必须显式带 gate。
+        executor.setPermissionGate(permissionGate);
         // [usage-gateway] 子代理用量并入父会话账目（子节点归属 + 账本绑定）· null 安全（未注入 →
         //   SubagentExecutor 不装配归属，请求网关跳过记账，等价改造前）
         executor.setUsageLedgerRegistry(usageLedgerRegistry);
@@ -3459,6 +3470,9 @@ public class SubagentTool implements Tool {
                         // [IMP-SP2-08] PROMPT_CACHE_BREAK_DETECTION 门注入（异步 worker 路径同样
                         //   命中 finally cleanupAgentTracking；null-safe 默认关）
                         exec.setFeatureFlags(featureFlags);
+                        // [ACP 权限 2026-12-01] 审批门同一实例：new 出来的 executor 不吃 Spring 注入，
+                        //   不显式设置 ⇒ ACP ask 模式拿到 null gate 一律拒绝。
+                        exec.setPermissionGate(permissionGate);
                         // [usage-gateway] 子代理用量并入父会话账目（子节点归属 + 账本绑定）· null 安全
                         //   （未注入 → SubagentExecutor 不装配归属，等价改造前）
                         exec.setUsageLedgerRegistry(usageLedgerRegistry);
@@ -3619,6 +3633,8 @@ public class SubagentTool implements Tool {
         // [IMP-SP2-08] PROMPT_CACHE_BREAK_DETECTION 门注入（降级 sync 路径同样命中 finally
         //   cleanupAgentTracking；null-safe 默认关）
         executor.setFeatureFlags(featureFlags);
+        // [ACP 权限] new 实例不共享 Spring 注入，必须显式带 gate。
+        executor.setPermissionGate(permissionGate);
         // [usage-gateway] 子代理用量并入父会话账目（子节点归属 + 账本绑定）· null 安全（同 async 路径）
         executor.setUsageLedgerRegistry(usageLedgerRegistry);
         // [agent-summary-providerType] 摘要旁路协议解析来源（同 async 路径 · new 实例必须显式注入）
@@ -4013,6 +4029,8 @@ public class SubagentTool implements Tool {
                 // [IMP-SP2-08] PROMPT_CACHE_BREAK_DETECTION 门注入（resume 续跑路径同样命中
                 //   finally cleanupAgentTracking；null-safe 默认关）
                 exec.setFeatureFlags(featureFlags);
+                // [ACP 权限] new 实例不共享 Spring 注入，必须显式带 gate。
+                exec.setPermissionGate(permissionGate);
                 // [usage-gateway] 子代理用量并入父会话账目（子节点归属 + 账本绑定）· null 安全
                 //   （resume 续跑复用原 agentId → 归属解析优先复用账本已有节点，层级不漂移）
                 exec.setUsageLedgerRegistry(usageLedgerRegistry);

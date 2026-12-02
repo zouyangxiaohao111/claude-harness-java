@@ -344,6 +344,10 @@ public class SubagentExecutor {
      * (worktreeService / backgroundTaskRunner / mcpTransportFactory /
      * skillContentLoader) 都是 setter 注入, 保持现有风格 (CLAUDE.md 规则 11).
      */
+    // ⚠️ 必须有 Spring 注入：本字段被 ACP 分支直接传给 AcpPermissionBridge（:2031）。
+    //   此前只有 setter、全仓无生产调用点 ⇒ 恒 null ⇒ ACP ask 模式一律「未注入 gate 默认拒绝」
+    //   （2026-12-01 真机：policy=ask 时 agy 读文件得到 user denied）。setter 保留给单测直构。
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private volatile ToolPermissionGate permissionGate;
 
     /**
@@ -2022,8 +2026,10 @@ public class SubagentExecutor {
                         ? agentIdOverride
                         : com.nexusai.application.agent.subagent.external.ExternalAgentRunner
                                 .newAgentId();
-                log.info("[SubagentExecutor] 走 ACP 运行时: type={} cwd={} agentId={}",
-                        effectiveType, externalCwd, acpAgentId);
+                log.info("[SubagentExecutor] 走 ACP 运行时: type={} cwd={} agentId={} permissionGate={} parentTuc={}",
+                        effectiveType, externalCwd, acpAgentId,
+                        permissionGate == null ? "null" : "ok",
+                        effectiveParentTuc == null ? "null" : "ok");
                 return com.nexusai.application.agent.acp.AcpAgentRunner.run(
                         externalDef, prompt, modelOverride, externalCwd,
                         parentSessionId, acpAgentId,

@@ -86,6 +86,17 @@ public class SendMessageTool implements Tool {
 
     public static final String NAME = "SendMessage";
 
+    /**
+     * 后台续接执行器 · 虚拟线程。
+     *
+     * <p>对齐 CC {@code resumeAgentBackground} 的 fire-and-forget（resumeAgent.ts:230
+     * {@code void runWithAgentContext(...)}）：SendMessage 只同步等「启动动作」，prompt 整轮
+     * 甩后台，工具立即回执。旧实现同步 {@code conv.prompt(content)} 等整轮结算 ⇒ 长任务下
+     * 工具永不回复（2026-12-02 实测 agy 一轮 &gt;4min 未结算）。
+     */
+    private static final java.util.concurrent.ExecutorService RESUME_BG =
+            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+
     /** 结构化 shutdown_request 消息 type · 对齐 CC SendMessageTool.ts:49 + teammateMailbox.ts:721。 */
     private static final String TYPE_SHUTDOWN_REQUEST = "shutdown_request";
 
@@ -1051,35 +1062,158 @@ public class SendMessageTool implements Tool {
             return null;
         }
         // ACP 是独立运行时（不进 ExternalRuntimeCatalog）：用 session/resume + 一轮 prompt 续接。
+        // ⭐ 2026-12-02 对齐 CC resumeAgentBackground：同步只等「启动动作」（进程启动 + resume），
+        //   prompt 整轮甩后台，工具立即回执。⛔ 不再 conv.prompt(content) 同步等整轮（长任务卡死）。
         if ("acp".equalsIgnoreCase(ext.runtime())) {
             java.nio.file.Path acpCwd = meta.get().cwd() == null
                     ? null : java.nio.file.Path.of(meta.get().cwd());
+            com.nexusai.application.agent.acp.AcpConversation conv;
             try {
-                var conv = com.nexusai.application.agent.acp.AcpAgentRunner.resumeConversation(
+                conv = com.nexusai.application.agent.acp.AcpAgentRunner.resumeConversation(
                         ext, null, acpCwd, conversationId, sessionId, agentId, summary, ctx, null);
+            } catch (RuntimeException e) {
+                log.warn("[SendMessageTool] ACP 续接启动失败（回落原报错）: {}", e.getMessage());
+                return null;
+            }
+            String taskId = registerBackgroundResume(ext, sessionId, agentId, summary, content);
+            long startedMs = System.currentTimeMillis();
+            RESUME_BG.submit(() -> {
                 try {
                     var turn = conv.prompt(content);
-                    return ToolResult.success(call.id(), turn.text());
+                    completeBackgroundResume(taskId, agentId, turn.text(), turn.toolCount(),
+                            System.currentTimeMillis() - startedMs);
+                } catch (RuntimeException e) {
+                    failBackgroundResume(taskId, agentId, e.getMessage());
                 } finally {
                     conv.close();
                 }
-            } catch (RuntimeException e) {
-                log.warn("[SendMessageTool] ACP 续接失败（回落原报错）: {}", e.getMessage());
-                return null;
-            }
+            });
+            log.info("[SendMessageTool] ACP 后台续接已启动: to={} agentId={} taskId={}",
+                    to, agentId, taskId);
+            return backgroundResumeAccepted(call, to);
         }
         var preset = com.nexusai.application.agent.subagent.external.ExternalRuntimeCatalog
                 .find(ext.runtime());
         if (preset == null || !preset.supportsResume()) return null;
         java.nio.file.Path cwd = meta.get().cwd() == null
                 ? null : java.nio.file.Path.of(meta.get().cwd());
-        log.info("[SendMessageTool] 外部 CLI 续接: to={} agentId={} runtime={} conversation={}",
+        // ⭐ 2026-12-02 对齐 CC resumeAgentBackground：进程整轮甩后台，工具立即回执。
+        log.info("[SendMessageTool] 外部 CLI 后台续接: to={} agentId={} runtime={} conversation={}",
                 to, agentId, ext.runtime(), conversationId);
-        var result = com.nexusai.application.agent.subagent.external.ExternalAgentRunner.run(
-                ext, content, null, cwd, sessionId, agentId, summary, conversationId);
-        return ToolResult.success(call.id(),
-                "已续接外部 CLI 会话（runtime=" + ext.runtime()
-                        + ", conversation=" + conversationId + "）：\n" + result.summaryText());
+        String taskId = registerBackgroundResume(ext, sessionId, agentId, summary, content);
+        long startedMs = System.currentTimeMillis();
+        RESUME_BG.submit(() -> {
+            try {
+                var result = com.nexusai.application.agent.subagent.external.ExternalAgentRunner.run(
+                        ext, content, null, cwd, sessionId, agentId, summary, conversationId);
+                if (result != null && "failed".equals(result.status())) {
+                    failBackgroundResume(taskId, agentId, result.summaryText());
+                } else {
+                    completeBackgroundResume(taskId, agentId,
+                            result != null ? result.summaryText() : "",
+                            result != null ? result.totalToolUseCount() : 0,
+                            result != null ? result.totalDurationMs()
+                                    : System.currentTimeMillis() - startedMs);
+                }
+            } catch (RuntimeException e) {
+                failBackgroundResume(taskId, agentId, e.getMessage());
+            }
+        });
+        log.info("[SendMessageTool] 外部 CLI 后台续接已启动: agentId={} taskId={}", agentId, taskId);
+        return backgroundResumeAccepted(call, to);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 后台续接（2026-12-02 · 对齐 CC resumeAgentBackground 的 fire-and-forget）
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 注册后台续接任务（对齐 CC resumeAgentBackground → registerAsyncAgent）。
+     *
+     * <p>作用：让后台这一轮结束时可经 {@link com.nexusai.application.agent.tasks.BackgroundTaskRunner#completeAsyncAgent}
+     * / {@code failAsyncAgent} 写终态，从而复用既有「任务完成 → enqueue 通知父会话」链路
+     * （回执里的 "You'll be notified when it finishes."）。
+     *
+     * <p>未注入 runner（单测/直构）→ 返回 null：仍后台执行，transcript 与 subagent_stream 照常。
+     */
+    private String registerBackgroundResume(
+            com.nexusai.application.agent.subagent.AgentDefinition.ExternalAgentDefinition ext,
+            String sessionId, String agentId, String summary, String content) {
+        if (backgroundTaskRunner == null) {
+            return null;
+        }
+        try {
+            backgroundTaskRunner.registerAsyncAgent(agentId, summary, content, ext.agentType(),
+                    null, sessionId);
+            return agentId;
+        } catch (RuntimeException e) {
+            log.warn("[SendMessageTool] 后台续接 task 注册失败（仍后台执行）: agentId={} err={}",
+                    agentId, e.getMessage());
+            return null;
+        }
+    }
+
+    private void completeBackgroundResume(String taskId, String agentId, String summaryText,
+                                          int toolCount, long durationMs) {
+        log.info("[SendMessageTool] 后台续接完成: agentId={} taskId={} toolCalls={} durationMs={}",
+                agentId, taskId, toolCount, durationMs);
+        if (taskId == null) {
+            return;
+        }
+        try {
+            backgroundTaskRunner.completeAsyncAgent(taskId,
+                    com.nexusai.application.agent.tasks.AsyncAgentResult.success(
+                            summaryText, toolCount, durationMs, agentId));
+        } catch (RuntimeException e) {
+            log.warn("[SendMessageTool] 后台续接终态写入失败: taskId={} err={}",
+                    taskId, e.getMessage());
+        }
+    }
+
+    private void failBackgroundResume(String taskId, String agentId, String error) {
+        log.warn("[SendMessageTool] 后台续接失败: agentId={} taskId={} err={}", agentId, taskId, error);
+        if (taskId == null) {
+            return;
+        }
+        try {
+            backgroundTaskRunner.failAsyncAgent(taskId, error);
+        } catch (RuntimeException e) {
+            log.warn("[SendMessageTool] 后台续接失败态写入失败: taskId={} err={}",
+                    taskId, e.getMessage());
+        }
+    }
+
+    /**
+     * agent 是否有可续接的外部 CLI / ACP 会话（meta.conversationId 非空）。
+     *
+     * <p>用于「运行中」分支：外部运行时没有 pending 队列消费点，入队 = 永久滞留（假成功）。
+     */
+    private boolean hasResumableExternalConversation(String agentId, ToolUseContext ctx) {
+        if (agentId == null || ctx == null || ctx.sessionId() == null
+                || ctx.sessionId().isBlank()) {
+            return false;
+        }
+        try {
+            java.nio.file.Path dir = resolveSessionDirQuiet(ctx.sessionId());
+            if (dir == null) {
+                return false;
+            }
+            var meta = com.nexusai.application.agent.subagent.AgentTranscript.readMetadata(
+                    dir, ctx.sessionId(), transcriptKey(agentId));
+            return meta.isPresent() && meta.get().conversationId() != null
+                    && !meta.get().conversationId().isBlank();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** 后台续接回执 · 对齐 CC SendMessageTool.ts:834 原文（只等启动，不等本轮结算）。 */
+    private AgentToolResult backgroundResumeAccepted(ToolUseBlock call, String to) {
+        ObjectNode out = JsonNodeFactory.instance.objectNode();
+        out.put("success", true);
+        out.put("message", "Agent \"" + to + "\" was stopped; resumed it in the background "
+                + "with your message. You'll be notified when it finishes.");
+        return ToolResult.success(call.id(), out);
     }
 
     private AgentToolResult deliverToResolvedAgent(ToolUseBlock call, String to, String agentId,
@@ -1140,6 +1274,13 @@ public class SendMessageTool implements Tool {
                 // teammate 消费点是自己的常驻 wait 循环（AutonomousAgentLoop.pendingUserMessages），
                 // ⛔ 不是 AgentNameRegistry 队列（那条只被 SubagentExecutor 子代理循环 drain）。
                 return queueToTeammateNextToolRound(call, to, agentId, content, summary, ctx);
+            }
+            // 外部 CLI / ACP 后台续接中：没有 pending 队列消费点（queue 会永久滞留 = 假成功），
+            // 明确拒绝，等完成通知后再发。
+            if (hasResumableExternalConversation(agentId, ctx)) {
+                return failure(call, "Agent \"" + to + "\" is still running in the background; "
+                        + "wait for its completion notification before sending another message.",
+                    "still_running");
             }
             return queueForNextToolRound(call, to, agentId, content, summary, ctx);
         }

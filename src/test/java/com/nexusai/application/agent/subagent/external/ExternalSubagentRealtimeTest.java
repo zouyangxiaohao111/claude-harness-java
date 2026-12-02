@@ -114,6 +114,13 @@ class ExternalSubagentRealtimeTest {
         assertThat(toolNode.path("kind").asText()).isEqualTo("tool");
         assertThat(toolNode.path("toolName").asText()).isEqualTo("Bash");
         assertThat(toolNode.path("delta").asText()).isEqualTo("{\"command\":\"ls\"}");
+
+        SubagentStreamEvent result = SubagentStreamEvent.toolResult(SID, AGENT, "t-1", "a.txt", true);
+        JsonNode resultNode = JSON.readTree(JSON.writeValueAsString(result));
+        assertThat(resultNode.path("kind").asText()).isEqualTo("tool_result");
+        assertThat(resultNode.path("toolCallId").asText()).isEqualTo("t-1");
+        assertThat(resultNode.path("delta").asText()).isEqualTo("a.txt");
+        assertThat(resultNode.path("isError").asBoolean()).isTrue();
     }
 
     @Test

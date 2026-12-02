@@ -69,11 +69,22 @@ export type SubagentBySession = Record<string, Record<string, SubagentIdentity>>
  *
  * <p>⛔ 纯易失展示态：不进 localStorage（刷新后由 transcript 恢复），也不进主会话消息列表。
  */
+export interface SubagentLiveTool {
+  /** 工具调用 id（后端 subagent_stream.toolCallId）· 结果按它挂回同一张卡 */
+  id: string | null
+  name: string
+  /** 原始参数 JSON */
+  args: string
+  /** 结果文本（tool_result 到达后填充；未到 null = 运行中） */
+  result: string | null
+  isError: boolean | null
+}
+
 export interface SubagentLiveContent {
   text: string
   reasoning: string
-  /** 本次运行出现过的工具（name + 原始参数 JSON） */
-  tools: Array<{ name: string; args: string }>
+  /** 本次运行出现过的工具（call 到达即建卡；result 按 id 填回） */
+  tools: SubagentLiveTool[]
 }
 
 /** 会话 → 子代理 id → 实时内容 */
@@ -148,9 +159,11 @@ export interface SubagentState {
   liveBySession: SubagentLiveBySession
   /** 切换当前会话（App/useChatSocket 会话变化时调用；不删历史） */
   setSession: (id: string | null) => void
-  /** 追加一条实时增量（subagent_stream）· kind=text/reasoning 累加文本，tool 追加一张工具卡 */
-  appendLive: (sessionId: string, agentId: string, kind: 'text' | 'reasoning' | 'tool',
-    delta?: string | null, toolName?: string | null) => void
+  /** 追加一条实时增量（subagent_stream）· kind=text/reasoning 累加文本，tool 建卡，tool_result 按 id 填结果 */
+  appendLive: (sessionId: string, agentId: string,
+    kind: 'text' | 'reasoning' | 'tool' | 'tool_result',
+    delta?: string | null, toolName?: string | null,
+    toolCallId?: string | null, isError?: boolean | null) => void
   /** 清掉某会话（或其中某个子代理）的实时缓冲（子代理结束 / 进程关闭时调用） */
   clearLive: (sessionId: string, agentId?: string) => void
   /** task_started 事件登记子代理身份（toolUseId 为主 join key，taskId 兜底）+ 初始化活动时间线 */
@@ -178,16 +191,41 @@ export const useSubagentStore = create<SubagentState>()((set, get) => {
     bySession: loadSaved(),
     liveBySession: {},
     setSession: (id) => set({ sessionId: id }),
-    appendLive: (sessionId, agentId, kind, delta, toolName) => {
+    appendLive: (sessionId, agentId, kind, delta, toolName, toolCallId, isError) => {
       if (!sessionId || !agentId) return
       set((st) => {
         const session = st.liveBySession[sessionId] ?? {}
         const cur = session[agentId] ?? { text: '', reasoning: '', tools: [] }
-        const next: SubagentLiveContent = kind === 'reasoning'
-          ? { ...cur, reasoning: cur.reasoning + (delta ?? '') }
-          : kind === 'tool'
-            ? { ...cur, tools: [...cur.tools, { name: toolName ?? 'tool', args: delta ?? '' }] }
-            : { ...cur, text: cur.text + (delta ?? '') }
+        let next: SubagentLiveContent
+        if (kind === 'reasoning') {
+          next = { ...cur, reasoning: cur.reasoning + (delta ?? '') }
+        } else if (kind === 'tool') {
+          const card: SubagentLiveTool = {
+            id: toolCallId ?? null,
+            name: toolName ?? 'tool',
+            args: delta ?? '',
+            result: null,
+            isError: null,
+          }
+          // 同 id 重发 = 同一次调用的状态推进/参数补全 → 原地更新，⛔ 不 append 第二张卡。
+          const dup = card.id ? cur.tools.findIndex((t) => t.id === card.id) : -1
+          const tools = dup >= 0
+            ? cur.tools.map((t, i) => i === dup
+              ? { ...t, name: card.name, args: card.args || t.args }
+              : t)
+            : [...cur.tools, card]
+          next = { ...cur, tools }
+        } else if (kind === 'tool_result') {
+          // 结果按 toolCallId 填回对应卡；找不到（call 还没到）→ 忽略，transcript 是权威。
+          const tools = toolCallId
+            ? cur.tools.map((t) => t.id === toolCallId
+              ? { ...t, result: delta ?? '', isError: isError ?? false }
+              : t)
+            : cur.tools
+          next = { ...cur, tools }
+        } else {
+          next = { ...cur, text: cur.text + (delta ?? '') }
+        }
         return { liveBySession: { ...st.liveBySession, [sessionId]: { ...session, [agentId]: next } } }
       })
     },

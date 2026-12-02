@@ -42,10 +42,15 @@ export const isCancelled = (e: StreamEvent): e is MessageCancelledEvent => e.typ
 export interface SubagentStreamEvent extends StreamEventBase {
   type: 'subagent_stream'
   agentId?: string | null
-  kind?: 'text' | 'reasoning' | 'tool'
-  /** 增量内容；kind=tool 时为工具参数 JSON */
+  /** tool_result 为工具完成（按 toolCallId 把结果挂回同一张卡） */
+  kind?: 'text' | 'reasoning' | 'tool' | 'tool_result'
+  /** 增量内容；kind=tool 时为工具参数 JSON，kind=tool_result 时为结果文本 */
   delta?: string | null
   toolName?: string | null
+  /** 工具调用 id（kind=tool / tool_result）· 结果按它挂回卡片 */
+  toolCallId?: string | null
+  /** 工具结果是否失败（kind=tool_result） */
+  isError?: boolean | null
 }
 export const isSubagentStream = (e: StreamEvent): e is SubagentStreamEvent => e.type === 'subagent_stream'
 

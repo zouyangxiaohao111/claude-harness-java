@@ -931,6 +931,23 @@ const createChatStoreCreator = () => create<ChatState>()((set) => ({
     if (idx < 0) return st
     const next = [...blocks]
     const cur = next[idx]
+    // [2026-12-01 同 id 幂等] ACP 等运行时会就同一个 toolCallId 重发 tool_call（状态推进 /
+    //   参数补全）。同 id 必须原地更新（只补缺字段），⛔ 不能 append —— 否则同一命令在
+    //   气泡里出现多张卡（主代理显示错乱的表现之一）。
+    const dupIdx = tool.id ? cur.toolCalls.findIndex((t) => t.id === tool.id) : -1
+    if (dupIdx >= 0) {
+      const dup = cur.toolCalls[dupIdx]
+      const tcs = [...cur.toolCalls]
+      tcs[dupIdx] = {
+        ...dup,
+        name: tool.name ?? dup.name,
+        arguments: tool.arguments ?? dup.arguments,
+        result: tool.result ?? dup.result,
+        isError: tool.isError ?? dup.isError,
+      }
+      next[idx] = { ...cur, toolCalls: tcs }
+      return { streams: { ...st.streams, [sessionId]: next } }
+    }
     const firstTool = cur.toolCalls.length === 0
     next[idx] = {
       ...cur, toolCalls: [...cur.toolCalls, tool],

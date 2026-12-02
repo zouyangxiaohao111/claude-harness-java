@@ -6,7 +6,12 @@ import java.util.Map;
  * ACP 事件出口 · 把外部 agent 的实时增量转成前端可见的流事件。
  *
  * <p>抽成接口的目的只有一个：单测里换成记录型实现，不启动 Spring / WebSocket。
- * 生产实现是 {@link AcpStreamPublisher}（{@code @Component}）。
+ * 生产实现按「谁的气泡」分两种：
+ * <ul>
+ *   <li>主会话出口 —— {@link AcpStreamPublisher}（{@code @Component}，挂当前轮 assistantMessageId）；</li>
+ *   <li>子代理出口 —— {@link AcpSubagentEventSink}（AcpAgentRunner 生产入口使用，
+ *       转 {@code subagent_stream}，自带 agentId，⛔ 不进主会话消息列表）。</li>
+ * </ul>
  */
 public interface AcpEventSink {
 

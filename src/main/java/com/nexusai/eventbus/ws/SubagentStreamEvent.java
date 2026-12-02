@@ -16,7 +16,9 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  *   <li>{@code kind=text} —— 正文增量，{@code delta} 为增量文本</li>
  *   <li>{@code kind=reasoning} —— 思考增量，{@code delta} 为增量文本</li>
  *   <li>{@code kind=tool} —— 一次工具调用出现，{@code toolName} 工具名、{@code delta} 原始参数 JSON
- *       （可能为空串）</li>
+ *       （可能为空串）、{@code toolCallId} 工具调用 id</li>
+ *   <li>{@code kind=tool_result} —— 工具调用完成，{@code toolCallId} 关联到上面那张卡，
+ *       {@code delta} 为结果文本、{@code isError} 是否失败</li>
  * </ul>
  *
  * <p>topic：{@code /topic/sessions/{sessionId}/stream}（沿用会话级单流，靠 {@code type} 区分）。
@@ -40,13 +42,26 @@ public class SubagentStreamEvent extends StreamEvent {
     /** 工具名（仅 kind=tool 有值）。 */
     private final String toolName;
 
+    /** 工具调用 id（kind=tool / tool_result 有值）· 前端据此把结果挂回对应卡片。 */
+    private final String toolCallId;
+
+    /** 工具结果是否失败（仅 kind=tool_result 有值）。 */
+    private final Boolean isError;
+
     public SubagentStreamEvent(String sessionId, String agentId, String kind,
                                String delta, String toolName) {
+        this(sessionId, agentId, kind, delta, toolName, null, null);
+    }
+
+    public SubagentStreamEvent(String sessionId, String agentId, String kind,
+                               String delta, String toolName, String toolCallId, Boolean isError) {
         super(TYPE, sessionId, null);
         this.agentId = agentId;
         this.kind = kind;
         this.delta = delta;
         this.toolName = toolName;
+        this.toolCallId = toolCallId;
+        this.isError = isError;
     }
 
     public static SubagentStreamEvent text(String sessionId, String agentId, String delta) {
@@ -62,6 +77,12 @@ public class SubagentStreamEvent extends StreamEvent {
         return new SubagentStreamEvent(sessionId, agentId, "tool", arguments, toolName);
     }
 
+    public static SubagentStreamEvent toolResult(String sessionId, String agentId, String toolCallId,
+                                                 String result, boolean isError) {
+        return new SubagentStreamEvent(sessionId, agentId, "tool_result",
+                result == null ? "" : result, null, toolCallId, isError);
+    }
+
     @JsonProperty("agentId")
     public String getAgentId() { return agentId; }
 
@@ -70,4 +91,10 @@ public class SubagentStreamEvent extends StreamEvent {
     public String getDelta() { return delta; }
 
     public String getToolName() { return toolName; }
+
+    @JsonProperty("toolCallId")
+    public String getToolCallId() { return toolCallId; }
+
+    @JsonProperty("isError")
+    public Boolean getIsError() { return isError; }
 }

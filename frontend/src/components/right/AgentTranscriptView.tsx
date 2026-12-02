@@ -233,11 +233,12 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
       content: liveContent.text || null,
       reasoning: liveContent.reasoning || null,
       toolCalls: liveContent.tools.map((t, i) => ({
-        id: `live-tool-${i}`,
+        // 真实 toolCallId 优先：结果（tool_result）按 id 挂回；无 id 的旧事件按序兜底。
+        id: t.id ?? `live-tool-${i}`,
         name: t.name,
         arguments: t.args || null,
-        result: null,
-        isError: false,
+        result: t.result,
+        isError: t.isError,
       })) as ChatMessageDto['toolCalls'],
       finishReason: null,
       inputTokens: null,

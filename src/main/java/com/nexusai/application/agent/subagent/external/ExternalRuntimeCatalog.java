@@ -283,7 +283,12 @@ public final class ExternalRuntimeCatalog {
         //   的 outboundProxyEnv，值来自应用设置，不硬编码端口）。
         new RuntimePreset("agy", "Antigravity CLI", "agy", List.of("agy"),
                 "AGY_BIN",
-                List.of("-p", "{prompt}", "--output-format", "stream-json"),
+                // [agy headless 权限 2026-12-01] 一次性 CLI 没有权限弹窗通道：不带这个 flag 时
+                //   agy 会对工具调用 auto-deny（原文：headless mode cannot prompt for the "command"
+                //   permission, so it was auto-denied）。harness 的 bypassPermissions 传导不到 CLI 内部层，
+                //   必须在命令行落实（`agy --help`：Auto-approve all tool permission requests）。
+                List.of("--dangerously-skip-permissions",
+                        "-p", "{prompt}", "--output-format", "stream-json"),
                 "jsonl",
                 null, null,
                 // CLI 侧认 GEMINI_API_KEY（与 ACP authMethods 的 gemini-api-key 同源）

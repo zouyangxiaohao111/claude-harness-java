@@ -24,4 +24,18 @@ public interface SubagentStreamSink {
      * @param toolName  工具名；仅 {@code kind=tool} 非空
      */
     void stream(String sessionId, String agentId, String kind, String delta, String toolName);
+
+    /**
+     * 带工具调用 id 的工具事件（{@code kind=tool} 出现 / {@code kind=tool_result} 完成）。
+     *
+     * <p>WHY 需要 id：右栏复用主对话的工具卡（{@code ToolCard} 的 OUT 区），结果必须按
+     * {@code toolCallId} 挂回对应的那张卡；没有 id 只能按序猜，工具并发或重发时会挂错。
+     *
+     * <p>默认退化为 {@link #stream}（丢 id）：只产 call 不产 result 的实现（外部 CLI 一次性
+     * 解析器）无需改动；ACP 等能拿到 id 的实现重写本方法。
+     */
+    default void toolEvent(String sessionId, String agentId, String kind, String toolCallId,
+                           String toolName, String delta, Boolean isError) {
+        stream(sessionId, agentId, kind, delta, toolName);
+    }
 }

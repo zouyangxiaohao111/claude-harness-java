@@ -71,6 +71,19 @@ class AcpDangerousCommandPolicyTest {
     }
 
     @Test
+    @DisplayName("checkCommandOnly：越界路径不阻断（对齐 CC，交权限管线）")
+    void commandOnlyIgnoresPathEscape() {
+        Path outside = CWD.resolve("..").resolve("escape.txt");
+        assertThat(AcpDangerousCommandPolicy.checkCommandOnly(
+                toolCall("edit", Map.of("path", outside.toString()), null)).blocked()).isFalse();
+        assertThat(AcpDangerousCommandPolicy.checkCommandOnly(
+                toolCall("read", null, List.of(Map.of("path", outside.toString())))).blocked()).isFalse();
+        // 但危险命令仍硬阻断
+        assertThat(AcpDangerousCommandPolicy.checkCommandOnly(
+                toolCall("execute", Map.of("command", "rm -rf /"), null)).blocked()).isTrue();
+    }
+
+    @Test
     @DisplayName("无 rawInput ⇒ 放行；args 数组拼成命令参与匹配")
     void argsFallback() {
         assertThat(AcpDangerousCommandPolicy.check(toolCall("other", null, null), CWD).blocked()).isFalse();

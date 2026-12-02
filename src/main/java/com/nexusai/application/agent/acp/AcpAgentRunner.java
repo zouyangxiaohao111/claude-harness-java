@@ -5,6 +5,7 @@ import com.nexusai.application.agent.permission.ToolPermissionGate;
 import com.nexusai.application.agent.subagent.AgentDefinition;
 import com.nexusai.application.agent.subagent.AgentTranscript;
 import com.nexusai.application.agent.subagent.ResumeService;
+import com.nexusai.application.agent.subagent.external.SubagentStreamPublisher;
 import com.nexusai.application.agent.tool.AgentUsage;
 import com.nexusai.application.agent.tool.ToolUseContext;
 import com.nexusai.application.agent.tool.impl.SubagentExecutor;
@@ -47,13 +48,26 @@ public final class AcpAgentRunner {
     private AcpAgentRunner() {
     }
 
-    /** 生产入口 · 事件出口取 Spring 注册的 {@link AcpStreamPublisher}。 */
+    /**
+     * 生产入口 · 事件出口走<b>子代理实时通道</b>（{@code subagent_stream}，自带 agentId）。
+     *
+     * <p>⛔ 不能用 {@link AcpStreamPublisher}：它按父会话当前轮的 {@code assistantMessageId}
+     * 归属，ACP 子代理是异步执行 ⇒ 子代理的正文/工具卡会混进主代理气泡
+     * （2026-12-01 真机：主会话出现重复的 PowerShell 工具卡）。
+     */
     public static SubagentExecutor.SubagentResult run(
             AgentDefinition.ExternalAgentDefinition def, String prompt, String model, Path cwd,
             String sessionId, String agentId, String description,
             ToolUseContext parentTuc, ToolPermissionGate permissionGate) {
         return run(def, prompt, model, cwd, sessionId, agentId, description,
-                parentTuc, permissionGate, AcpStreamPublisher.current());
+                parentTuc, permissionGate, subagentSink(sessionId, agentId));
+    }
+
+    /**
+     * 子代理实时出口 · ACP 事件 → {@code subagent_stream}（前端写子代理视图，不进主消息列表）。
+     */
+    static AcpEventSink subagentSink(String sessionId, String agentId) {
+        return new AcpSubagentEventSink(SubagentStreamPublisher.current(), sessionId, agentId);
     }
 
     /** 可注入事件出口（单测用记录型 sink）。 */
@@ -201,7 +215,7 @@ public final class AcpAgentRunner {
         AcpRuntimeSpec spec = resolveSpecOrThrow(def, model, cwd);
         try {
             return AcpConversation.open(spec, def, sessionId, agentId, description,
-                    AcpStreamPublisher.current(), permissionGate, parentTuc);
+                    subagentSink(sessionId, agentId), permissionGate, parentTuc);
         } catch (java.io.IOException e) {
             throw new AcpException("ACP 会话启动失败: " + e.getMessage(), e);
         }
@@ -219,7 +233,7 @@ public final class AcpAgentRunner {
         AcpRuntimeSpec spec = resolveSpecOrThrow(def, model, cwd);
         try {
             return AcpConversation.resume(spec, acpSessionId, def, sessionId, agentId, description,
-                    AcpStreamPublisher.current(), permissionGate, parentTuc);
+                    subagentSink(sessionId, agentId), permissionGate, parentTuc);
         } catch (java.io.IOException e) {
             throw new AcpException("ACP 会话恢复失败: " + e.getMessage(), e);
         }

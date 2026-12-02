@@ -165,7 +165,8 @@ public final class AcpClient {
         block.put("text", text == null ? "" : text);
         blocks.add(block);
         params.put("prompt", blocks);
-        return transport.request("session/prompt", params, timeoutMs);
+        // 长任务用空闲超时：有 session/update 就顺延，只有连续 timeoutMs 无任何流才算死。
+        return transport.requestStreaming("session/prompt", params, timeoutMs);
     }
 
     /** 尽力取消当前轮（通知，无响应）；进程收尾仍以 {@link AcpProcess} 为准。 */
@@ -199,6 +200,12 @@ public final class AcpClient {
     }
 
     private JsonNode onRequest(String method, JsonNode params) {
+        // 诊断：外部 agent 到底有没有发权限请求（无这条日志 = 它自己放行了/SDK 侧不支持）。
+        // 一旦卡 600s，这行能区分「桥阻塞」与「对端根本没请求」。
+        log.info("[AcpClient] 收到外部 agent 的 server 请求: method={} toolCallId={} toolKind={}",
+                method,
+                params == null ? null : params.path("toolCall").path("toolCallId").asText(""),
+                params == null ? null : params.path("toolCall").path("kind").asText(""));
         if ("session/request_permission".equals(method)) {
             AcpPermissionBridge bridge = this.permissionBridge;
             if (bridge == null) {
