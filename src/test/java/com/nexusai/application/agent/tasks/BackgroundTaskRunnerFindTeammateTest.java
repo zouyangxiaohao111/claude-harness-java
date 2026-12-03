@@ -1,114 +1,177 @@
 package com.nexusai.application.agent.tasks;
 
+import com.nexusai.application.agent.subagent.AutonomousAgentLoop;
+import com.nexusai.application.agent.team.InProcessTeammateTaskRegistry;
+import com.nexusai.application.agent.team.InProcessTeammateTaskState;
+import com.nexusai.application.agent.team.SpawnInProcess;
+import com.nexusai.application.agent.team.TeammateIdentity;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
- * CRON-D4 · findTeammateByAgentId 对齐 CC findTeammateTaskByAgentId — 验证意图（WHY）：
+ * CRON-D4 / Fix-Cron · findTeammateByAgentId 对齐 CC findTeammateTaskByAgentId。
  *
- * <p>CC InProcessTeammateTask.tsx:92-108：遍历 tasks 找 agentId 匹配的 IN_PROCESS_TEAMMATE
- * 任务，<b>running 优先</b>（:98-99，旧 killed 任务未 evict 时避免注入死任务），首匹配兜底
- * （:102-104），无则 undefined（:107）。terminal 过滤由调用方 onFireTask 承担
- * （useScheduledTasks.ts:97 !isTerminalTaskStatus），本方法<b>允许</b>返回 terminal 兜底
- * 供调用方判定。
- *
- * <p>断言哪些字段：
+ * <p><b>Fix-Cron 回归重点</b>：
  * <ul>
- *   <li>running 优先：同 agentId 下 RUNNING 必须优先于已终态（CC :96-99 注释语义）</li>
- *   <li>terminal 兜底：仅终态匹配时返回该任务（调用方再判 terminal，CC :97 分工）</li>
- *   <li>无匹配返回 null（CC :107 undefined 等价）</li>
- *   <li>类型过滤：非 IN_PROCESS_TEAMMATE 任务即使 agentId 匹配也忽略（CC :95
- *       isInProcessTeammateTask）</li>
- *   <li>入参 null → null（fail-closed）</li>
+ *   <li>权威真源是 {@link TaskFrameworkService#listAll()}（生产 registry.register 落点），
+ *       ⛔ 不是 runner 私有 tasks；私有 map 仅作 legacy 兜底。</li>
+ *   <li>registry.register 写入真实 {@code BackgroundTask.agentId = name@team}，
+ *       RUNNING 与终态转换都保留（本测试用真实 registry + 真实 framework）。</li>
+ *   <li>task.agentId 为空时经 registry 真实 loop identity 回落命中。</li>
+ *   <li>running 优先；terminal 兜底；非 IN_PROCESS_TEAMMATE 过滤；无匹配/入参 null → null。</li>
  * </ul>
  */
 class BackgroundTaskRunnerFindTeammateTest {
 
-    private final BackgroundTaskRunner runner = new BackgroundTaskRunner(
-        mock(NotificationQueue.class), mock(TaskFrameworkService.class));
+    private TaskFrameworkService framework;
+    private InProcessTeammateTaskRegistry registry;
+    private BackgroundTaskRunner runner;
 
-    /** 直接注入 tasks map（不 spawn —— spawn 会覆盖终态/触发通知副作用，绕过用反射写私有 map） */
-    private void putTask(BackgroundTask task) {
-        @SuppressWarnings("unchecked")
+    @BeforeEach
+    void setUp() {
+        framework = new TaskFrameworkService();
+        registry = new InProcessTeammateTaskRegistry(framework);
+        runner = new BackgroundTaskRunner(mock(NotificationQueue.class), framework);
+        SpawnInProcess spawn = mock(SpawnInProcess.class);
+        when(spawn.registry()).thenReturn(registry);
+        runner.setSpawnInProcess(spawn);
+    }
+
+    /** 走真实 registry.register → TaskFrameworkService.store，loop 持有真实 taskState。 */
+    private InProcessTeammateTaskState register(String taskId, String agentName, String teamName,
+                                               String parentSessionId) {
+        TeammateIdentity identity = new TeammateIdentity(
+            agentName + "@" + teamName, agentName, teamName, null, false, parentSessionId);
+        InProcessTeammateTaskState state = new InProcessTeammateTaskState(
+            taskId, identity, "prompt-" + taskId, null, false, null, null,
+            new ArrayList<>(), new HashSet<>(), new ArrayList<>(), true, false, 0, 0,
+            null, null, () -> { }, new ArrayList<>());
+        AutonomousAgentLoop loop = new AutonomousAgentLoop();
+        loop.setTaskState(state);
+        registry.register(state, loop, "tool-" + taskId);
+        return state;
+    }
+
+    private BackgroundTask registered(String taskId) {
+        return framework.getTask(taskId).orElseThrow();
+    }
+
+    @SuppressWarnings("unchecked")
+    private void putLegacyTask(BackgroundTask task) {
         ConcurrentMap<String, BackgroundTask> tasks =
             (ConcurrentMap<String, BackgroundTask>) ReflectionTestUtils.getField(runner, "tasks");
         tasks.put(task.id(), task);
     }
 
-    private BackgroundTask teammate(String id, String agentId, BackgroundTaskStatus status) {
+    private BackgroundTask legacyTeammate(String id, String agentId, BackgroundTaskStatus status) {
         return new BackgroundTask(
             id, TaskType.IN_PROCESS_TEAMMATE, status, "teammate-" + id,
             null, System.currentTimeMillis(), null, null,
-            "/tmp/teammate-" + id + ".out", 0L, false,
-            agentId, true);
+            "/tmp/teammate-" + id + ".out", 0L, false, agentId, true);
     }
 
     @Test
-    @DisplayName("running 优先：同 agentId 存在已终态 + running 时返回 running（CC :98-99）")
-    void runningTaskPreferredOverTerminal() {
-        String agentId = com.nexusai.application.agent.subagent.AgentContext.createAgentId();
-        putTask(teammate("t-old", agentId, BackgroundTaskStatus.COMPLETED));
-        putTask(teammate("t-new", agentId, BackgroundTaskStatus.RUNNING));
+    @DisplayName("registry.register 写入权威 agentId=name@team 与 parentSessionId")
+    void registerWritesAuthoritativeAgentIdAndSession() {
+        register("t-auth", "alice", "teamA", "sess-1");
 
-        BackgroundTask found = runner.findTeammateByAgentId(agentId);
+        BackgroundTask stored = registered("t-auth");
+        assertThat(stored.agentId())
+            .as("toBackgroundTask 第 12 参必须写真实 name@team，否则权威查找命不中")
+            .isEqualTo("alice@teamA");
+        assertThat(stored.sessionId()).isEqualTo("sess-1");
+    }
 
-        assertThat(found).as("必须返回 running 任务而非已终态兜底（CC InProcessTeammateTask.tsx:98-99）")
+    @Test
+    @DisplayName("权威 framework store 命中 running；同名 terminal + running 时 running 优先")
+    void runningTaskPreferredOverTerminalFromFramework() {
+        register("t-old", "alice", "teamA", "sess-1");
+        framework.updateTaskState("t-old", registered("t-old").withStatus(BackgroundTaskStatus.COMPLETED));
+        register("t-new", "alice", "teamA", "sess-1");
+
+        BackgroundTask found = runner.findTeammateByAgentId("alice@teamA");
+
+        assertThat(found).as("必须返回 authority store 中的 running 任务")
             .isNotNull()
             .extracting(BackgroundTask::id)
             .isEqualTo("t-new");
+        assertThat(registered("t-old").status()).isEqualTo(BackgroundTaskStatus.COMPLETED);
     }
 
     @Test
-    @DisplayName("terminal 兜底：仅终态匹配时返回该任务（CC :102-104，terminal 过滤在调用方）")
+    @DisplayName("仅终态匹配时返回终态兜底（terminal 过滤由调用方承担）")
     void terminalTaskReturnedAsFallback() {
-        String agentId = com.nexusai.application.agent.subagent.AgentContext.createAgentId();
-        putTask(teammate("t-killed", agentId, BackgroundTaskStatus.KILLED));
+        register("t-killed", "alice", "teamA", "sess-1");
+        framework.updateTaskState("t-killed", registered("t-killed").withStatus(BackgroundTaskStatus.KILLED));
 
-        BackgroundTask found = runner.findTeammateByAgentId(agentId);
+        BackgroundTask found = runner.findTeammateByAgentId("alice@teamA");
 
-        assertThat(found).as("terminal 任务允许作为首匹配兜底（调用方 onFireTask 判 terminal）")
+        assertThat(found).isNotNull();
+        assertThat(found.status()).isEqualTo(BackgroundTaskStatus.KILLED);
+    }
+
+    @Test
+    @DisplayName("task.agentId 为空但 registry 可取真实身份 → 经 resolveTeammateAgentId 命中")
+    void nullTaskAgentIdResolvedFromRegistryIdentity() {
+        register("t-null-agent", "bob", "teamB", "sess-2");
+        framework.updateTaskState("t-null-agent",
+            registered("t-null-agent").withAgentId(null));
+
+        BackgroundTask found = runner.findTeammateByAgentId("bob@teamB");
+
+        assertThat(found).as("agentId 槽为空必须回落 registry identity，仍按权威任务命中")
             .isNotNull()
-            .extracting(BackgroundTask::status)
-            .isEqualTo(BackgroundTaskStatus.KILLED);
+            .extracting(BackgroundTask::id)
+            .isEqualTo("t-null-agent");
     }
 
     @Test
-    @DisplayName("无匹配返回 null（CC :107 undefined 等价）")
-    void noMatchReturnsNull() {
-        putTask(teammate("t-a", com.nexusai.application.agent.subagent.AgentContext.createAgentId(),
-            BackgroundTaskStatus.RUNNING));
+    @DisplayName("legacy 私有 tasks 兜底仍可命中（但不再作为唯一来源）")
+    void legacyPrivateTasksStillSupported() {
+        putLegacyTask(legacyTeammate("t-legacy", "legacy@teamL", BackgroundTaskStatus.RUNNING));
 
-        BackgroundTask found = runner.findTeammateByAgentId(
-            com.nexusai.application.agent.subagent.AgentContext.createAgentId());
+        BackgroundTask found = runner.findTeammateByAgentId("legacy@teamL");
 
-        assertThat(found).as("无 agentId 匹配必须返回 null").isNull();
+        assertThat(found).isNotNull();
+        assertThat(found.id()).isEqualTo("t-legacy");
     }
 
     @Test
-    @DisplayName("类型过滤：agentId 匹配但非 IN_PROCESS_TEAMMATE 忽略（CC :95 isInProcessTeammateTask）")
-    void nonTeammateTypeIgnored() {
-        String agentId = com.nexusai.application.agent.subagent.AgentContext.createAgentId();
-        // LOCAL_BASH 任务带同 agentId —— 不是 teammate，必须忽略
-        BackgroundTask bash = new BackgroundTask(
+    @DisplayName("非 IN_PROCESS_TEAMMATE 过滤；无匹配 null；入参 null null")
+    void filtersAndNulls() {
+        framework.registerTask(new BackgroundTask(
             "t-bash", TaskType.LOCAL_BASH, BackgroundTaskStatus.RUNNING, "bash",
             null, System.currentTimeMillis(), null, null,
-            "/tmp/bash.out", 0L, false, agentId, true);
-        putTask(bash);
+            "/tmp/bash.out", 0L, false, "alice@teamA", true));
+        register("t-alice", "alice", "teamA", "sess-1");
 
-        BackgroundTask found = runner.findTeammateByAgentId(agentId);
-
-        assertThat(found).as("非 IN_PROCESS_TEAMMATE 类型必须被过滤（CC :95）").isNull();
+        assertThat(runner.findTeammateByAgentId("alice@teamA").id()).isEqualTo("t-alice");
+        assertThat(runner.findTeammateByAgentId("nobody@teamZ")).isNull();
+        assertThat(runner.findTeammateByAgentId(null)).isNull();
     }
 
     @Test
-    @DisplayName("入参 null → null（fail-closed）")
-    void nullInputReturnsNull() {
-        assertThat(runner.findTeammateByAgentId(null)).as("agentId=null 必须返回 null").isNull();
+    @DisplayName("resolveTeammateIdentity 返回真实 agentName/teamName；未知 taskId → empty")
+    void resolveTeammateIdentityReadsRealLoop() {
+        register("t-id", "carol", "teamC", "sess-3");
+
+        Optional<TeammateIdentity> identity = runner.resolveTeammateIdentity("t-id");
+
+        assertThat(identity).isPresent();
+        assertThat(identity.get().agentName()).isEqualTo("carol");
+        assertThat(identity.get().teamName()).isEqualTo("teamC");
+        assertThat(identity.get().agentId()).isEqualTo("carol@teamC");
+        assertThat(runner.resolveTeammateIdentity("t-unknown")).isEmpty();
     }
 }

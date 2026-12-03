@@ -91,10 +91,11 @@ class TeammateStopMarkerTest {
         tool.setBackgroundTaskRunner(runner);
         tool.setSessionDirResolver(id -> tempDir);
         tool.setStopMarkers(markers);
-        tool.setTeammateRelauncher((name, team, session, agentType, prompt, resumeMessages) -> {
+        tool.setTeammateRelauncher(req -> {
             relaunchCalls.incrementAndGet();
             return com.nexusai.application.agent.subagent.TeammateRelauncher.TeammateRelaunchResult
-                .resumed(name + "@" + team, resumeMessages == null ? 0 : resumeMessages.size());
+                .resumed(req.agentName() + "@" + req.teamName(),
+                    req.resumeMessages() == null ? 0 : req.resumeMessages().size());
         });
     }
 

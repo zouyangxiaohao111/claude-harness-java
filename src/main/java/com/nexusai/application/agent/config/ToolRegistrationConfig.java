@@ -20,6 +20,7 @@ import com.nexusai.application.agent.compact.TokenCounter;
 import com.nexusai.application.agent.compact.TokenEstimator;
 import com.nexusai.application.agent.compact.fork.CacheSafeParams;
 import com.nexusai.application.agent.lsp.LspManager;
+import com.nexusai.application.agent.permission.hook.HookRegistry;
 import com.nexusai.application.agent.plugin.BuiltinPluginRegistry;
 import com.nexusai.application.agent.plugin.PluginLoader;
 import com.nexusai.application.agent.skill.CreateSkillCommand;
@@ -279,6 +280,9 @@ public class ToolRegistrationConfig {
      */
     @Autowired(required = false)
     private com.nexusai.application.agent.compact.PlanProvider planProvider;
+
+    @Autowired(required = false)
+    private HookRegistry hookRegistry;
 
     /**
      * 注册 TodoWrite 工具（V1 模式）
@@ -3236,6 +3240,7 @@ public class ToolRegistrationConfig {
                                                                        java.util.function.Consumer<
                                                                            com.nexusai.application.agent.compact.CompactProgressEvent> progressSink) {
         CompactConversationContext cc = new CompactConversationContext();
+        cc.setHookRegistry(hookRegistry);
         cc.setSessionId(sessionId);
         cc.setAgentId(agentId);
         // [批 5a] 摘要中断源 + 进度 sink 显式装箱（CC `context.abortController` compact.ts:418 与

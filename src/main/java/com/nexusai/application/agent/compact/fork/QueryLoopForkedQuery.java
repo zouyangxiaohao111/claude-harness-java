@@ -260,7 +260,9 @@ public class QueryLoopForkedQuery implements RunForkedAgent.ForkedQuery {
         //   {@code top(sessionId, sessionId, MAIN, null)}（与 LlmAgentLoop.doRun 主 agent 装配逐字一致）；
         //   无会话（null/空白）→ {@code unknown(null)}，不伪造层级。
         // 未注入 registry（测试直构 / 未接线）→ 不装配（行为等价改造前）。
-        if (usageLedgerRegistry != null) {
+        // 旁问（SIDE_QUESTION）明确不计入会话累计 usage（仅在本次响应中返回供展示/诊断）
+        if (usageLedgerRegistry != null
+                && p.querySource() != com.nexusai.application.agent.QuerySource.SIDE_QUESTION) {
             com.nexusai.application.agent.cost.SessionUsageLedger forkLedger =
                 usageLedgerRegistry.forSession(forkSessionId);
             String forkUsageAgentId = forkIdentity;
@@ -335,6 +337,7 @@ public class QueryLoopForkedQuery implements RunForkedAgent.ForkedQuery {
         // ── abort 关联（对齐 SubagentExecutor :4120-4128）──
         AbortController abort = forkCtx != null && forkCtx.abortController() != null
             ? forkCtx.abortController() : AbortController.NOOP;
+        state.attachAbortController(abort);
         abort.onCancel(ac -> {
             if (!state.cancelled()) {
                 state.cancel();
@@ -385,7 +388,23 @@ public class QueryLoopForkedQuery implements RunForkedAgent.ForkedQuery {
             totalUsage.cacheReadInputTokens(), totalUsage.cacheCreationInputTokens(),
             result.aborted(), providerType, System.currentTimeMillis() - startTime);
 
-        return new ForkedAgentResult(produced, totalUsage, providerType);
+        AgentState finalState = result.finalState();
+        boolean aborted = result.aborted()
+            || state.cancelled()
+            || (finalState != null && finalState.exitReason() == AgentState.ExitReason.ABORTED);
+        String errorMessage = null;
+        if (!aborted && finalState != null) {
+            AgentState.ExitReason exitReason = finalState.exitReason();
+            if (exitReason != null
+                    && exitReason != AgentState.ExitReason.NORMAL
+                    && exitReason != AgentState.ExitReason.MAX_TURNS) {
+                errorMessage = finalState.lastError();
+                if (errorMessage == null || errorMessage.isBlank()) {
+                    errorMessage = "LLM call exited with " + exitReason.name();
+                }
+            }
+        }
+        return new ForkedAgentResult(produced, totalUsage, providerType, errorMessage, aborted);
     }
 
     /**

@@ -1,6 +1,9 @@
 package com.nexusai.application.agent.compact;
 
+import com.nexusai.application.agent.permission.hook.CommandHook;
+import com.nexusai.application.agent.permission.hook.CommandHookExecutor;
 import com.nexusai.application.agent.permission.hook.GenericHook;
+import com.nexusai.application.agent.permission.hook.HookBlockingError;
 import com.nexusai.application.agent.permission.hook.HookEvent;
 import com.nexusai.application.agent.permission.hook.HookEventType;
 import com.nexusai.application.agent.permission.hook.HookRegistry;
@@ -249,5 +252,168 @@ class CompactHooksTest {
             .isEqualTo("summary line");
         assertThat(result.userDisplayMessage())
             .isEqualTo("PreCompact [?] completed successfully: summary line");
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // [Fix-PreCompact-Guard] CC 2.1.334 cwt 阻断语义 + 最新盘上 Hook 语义
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] 非 JSON exit 2（preventContinuation=false, message=null）仍判定阻断且无双括号")
+    void preCompact_plainExit2_messageNullAndPreventContinuationFalse_stillBlocksAndCarriesReason() {
+        CommandHook hook = new CommandHook("cmd", null, null, null, null, null, null, null);
+        GenericHook.HookResult plainExit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "policy deny", "policy deny", 2, false, false),
+            hook, "PreCompact");
+        // 锁死最新盘上 CommandHookExecutor 非 JSON exit 2 语义
+        assertThat(plainExit2.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(plainExit2.preventContinuation()).isFalse();
+        assertThat(plainExit2.message()).isNull();
+        assertThat(plainExit2.blockingError()).isNotNull();
+
+        HookRegistry registry = new HookRegistry();
+        registry.register("plain-exit2", event -> plainExit2, HookEventType.PRE_COMPACT);
+        CompactConversationContext ctx = new CompactConversationContext()
+            .setSessionId("s1").setHookRegistry(registry);
+
+        CompactHooks.PreCompactHookResult result =
+            CompactHooks.executePreCompactHooks(ctx, "manual", null);
+
+        assertThat(result.isBlocked()).isTrue();
+        assertThat(result.blockedBy()).isEqualTo("[cmd]: policy deny");
+        assertThat(result.blockedByOrganization()).isFalse();
+        assertThat(result.newCustomInstructions()).isNull();
+        assertThat(result.userDisplayMessage()).contains("policy deny");
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] exit 2 + 合法 JSON（无 decision:block）仍阻断且无双括号")
+    void preCompact_exit2WithValidJson_blocksAndCarriesReason() {
+        CommandHook hook = new CommandHook("gate.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2Json = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult(
+                "{\"continue\":false,\"systemMessage\":\"keep\"}", "json exit2 deny", "json exit2 deny", 2, false, false),
+            hook, "PreCompact");
+        assertThat(exit2Json.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(exit2Json.blockingError()).isNotNull();
+
+        HookRegistry registry = new HookRegistry();
+        registry.register("exit2-json", event -> exit2Json, HookEventType.PRE_COMPACT);
+        CompactConversationContext ctx = new CompactConversationContext()
+            .setSessionId("s1").setHookRegistry(registry);
+
+        CompactHooks.PreCompactHookResult result =
+            CompactHooks.executePreCompactHooks(ctx, "auto", null);
+
+        assertThat(result.isBlocked()).isTrue();
+        assertThat(result.blockedBy()).isEqualTo("[gate.sh]: json exit2 deny");
+        assertThat(result.newCustomInstructions()).isNull();
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] exit 0 + decision:block（outcome=SUCCESS）阻断且绝不并入 newCustomInstructions")
+    void preCompact_jsonDecisionBlock_outcomeSuccess_blocksAndExcludedFromInstructions() {
+        CommandHook blockingHook = new CommandHook("check.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult decisionBlock = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult(
+                "{\"decision\":\"block\",\"reason\":\"keep full log\"}", "", "", 0, false, false),
+            blockingHook, "PreCompact");
+        assertThat(decisionBlock.outcome()).isEqualTo(GenericHook.HookOutcome.SUCCESS);
+        assertThat(decisionBlock.preventContinuation()).isFalse();
+        assertThat(decisionBlock.blockingError()).isNotNull();
+
+        HookRegistry registry = new HookRegistry();
+        registry.register("ok-hook", event -> commandSuccessResult("keep key decisions"), HookEventType.PRE_COMPACT);
+        registry.register("block-hook", event -> decisionBlock, HookEventType.PRE_COMPACT);
+        CompactConversationContext ctx = new CompactConversationContext()
+            .setSessionId("s1").setHookRegistry(registry);
+
+        CompactHooks.PreCompactHookResult result =
+            CompactHooks.executePreCompactHooks(ctx, "manual", null);
+
+        assertThat(result.isBlocked()).isTrue();
+        assertThat(result.blockedBy()).isEqualTo("[check.sh]: keep full log");
+        assertThat(result.blockedByOrganization()).isFalse();
+        assertThat(result.newCustomInstructions())
+            .as("阻断项绝不得并入 newCustomInstructions，仅正常成功 hook 进入")
+            .isEqualTo("keep key decisions")
+            .doesNotContain("keep full log");
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] exit 0 + continue:false（无 decision:block）不触发 PreCompact 阻断")
+    void preCompact_jsonContinueFalseOnly_doesNotBlock() {
+        CommandHook hook = new CommandHook("stop-only.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult continueFalseOnly = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("{\"continue\":false}", "", "", 0, false, false),
+            hook, "PreCompact");
+        assertThat(continueFalseOnly.outcome()).isEqualTo(GenericHook.HookOutcome.SUCCESS);
+        assertThat(continueFalseOnly.preventContinuation()).isTrue();
+        assertThat(continueFalseOnly.blockingError()).isNull();
+
+        HookRegistry registry = new HookRegistry();
+        registry.register("continue-false-only", event -> continueFalseOnly, HookEventType.PRE_COMPACT);
+        CompactConversationContext ctx = new CompactConversationContext()
+            .setSessionId("s1").setHookRegistry(registry);
+
+        CompactHooks.PreCompactHookResult result =
+            CompactHooks.executePreCompactHooks(ctx, "manual", null);
+
+        assertThat(result.isBlocked()).isFalse();
+        assertThat(result.blockedBy()).isNull();
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] CANCELLED 跳过、NON_BLOCKING_ERROR 不阻断且计入 display failed")
+    void preCompact_cancelledAndNonBlockingError_doNotBlock() {
+        CommandHook errHook = new CommandHook("warn.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult nonBlockingErr = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "minor warning", "minor warning", 1, false, false),
+            errHook, "PreCompact");
+        CommandHook cancelHook = new CommandHook("slow.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult cancelled = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "Hook cancelled", "Hook cancelled", 1, true, false),
+            cancelHook, "PreCompact");
+        assertThat(nonBlockingErr.outcome()).isEqualTo(GenericHook.HookOutcome.NON_BLOCKING_ERROR);
+        assertThat(cancelled.outcome()).isEqualTo(GenericHook.HookOutcome.CANCELLED);
+
+        HookRegistry registry = new HookRegistry();
+        registry.register("non-blocking", event -> nonBlockingErr, HookEventType.PRE_COMPACT);
+        registry.register("cancelled", event -> cancelled, HookEventType.PRE_COMPACT);
+        CompactConversationContext ctx = new CompactConversationContext()
+            .setSessionId("s1").setHookRegistry(registry);
+
+        CompactHooks.PreCompactHookResult result =
+            CompactHooks.executePreCompactHooks(ctx, "manual", null);
+
+        assertThat(result.isBlocked()).isFalse();
+        assertThat(result.blockedBy()).isNull();
+        assertThat(result.userDisplayMessage())
+            .contains("PreCompact [warn.sh] failed")
+            .doesNotContain("slow.sh");
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] 不同 session owner 的 PreCompact hook 隔离，不跨会话泄漏")
+    void preCompact_differentOwnerHookIsolation_doesNotLeakAcrossSessions() {
+        CommandHook hook = new CommandHook("owner-a.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult ownerABlock = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "owner A only", "owner A only", 2, false, false),
+            hook, "PreCompact");
+
+        HookRegistry registry = new HookRegistry();
+        registry.register("owner-scoped-precompact", event ->
+            "sess-owner-A".equals(event.sessionId()) ? ownerABlock : GenericHook.HookResult.proceed(),
+            HookEventType.PRE_COMPACT);
+
+        CompactHooks.PreCompactHookResult resA = CompactHooks.executePreCompactHooks(
+            new CompactConversationContext().setSessionId("sess-owner-A").setHookRegistry(registry), "auto", null);
+        CompactHooks.PreCompactHookResult resB = CompactHooks.executePreCompactHooks(
+            new CompactConversationContext().setSessionId("sess-owner-B").setHookRegistry(registry), "auto", null);
+
+        assertThat(resA.isBlocked()).isTrue();
+        assertThat(resA.blockedBy()).isEqualTo("[owner-a.sh]: owner A only");
+        assertThat(resB.isBlocked()).isFalse();
+        assertThat(resB.blockedBy()).isNull();
     }
 }

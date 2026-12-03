@@ -131,6 +131,10 @@ public class CommandHookExecutor {
      *
      * @param failClosed {@code onFailure:"block"} 且事件未在忽略名单 → true
      */
+    /** [fix-hooks] CC bBo 缺脚本 stderr 正则 (/no such file|can't open/i, exe=360628104). */
+    private static final Pattern MISSING_SCRIPT_STDERR_PATTERN =
+        Pattern.compile("no such file|can't open", Pattern.CASE_INSENSITIVE);
+
     public record CommandHookResult(
         String stdout,
         String stderr,
@@ -138,17 +142,29 @@ public class CommandHookExecutor {
         int status,
         boolean aborted,
         boolean backgrounded,
-        boolean failClosed
+        boolean failClosed,
+        boolean pluginSource
     ) {
-        /** 兼容构造器 · {@code failClosed=false}（既有 21 处构点零改动）. */
+        /** 兼容构造器 · {@code failClosed=false, pluginSource=false}（既有构造点零改动）. */
         public CommandHookResult(String stdout, String stderr, String output, int status,
                                  boolean aborted, boolean backgrounded) {
-            this(stdout, stderr, output, status, aborted, backgrounded, false);
+            this(stdout, stderr, output, status, aborted, backgrounded, false, false);
+        }
+
+        /** 7 参兼容构造器 · {@code pluginSource=false}（Wave2-D 构造点零改动）. */
+        public CommandHookResult(String stdout, String stderr, String output, int status,
+                                 boolean aborted, boolean backgrounded, boolean failClosed) {
+            this(stdout, stderr, output, status, aborted, backgrounded, failClosed, false);
         }
 
         /** 同内容副本 · 仅置 {@code failClosed}。 */
         CommandHookResult withFailClosed() {
-            return new CommandHookResult(stdout, stderr, output, status, aborted, backgrounded, true);
+            return new CommandHookResult(stdout, stderr, output, status, aborted, backgrounded, true, pluginSource);
+        }
+
+        /** [fix-hooks] 同内容副本 · 仅置 {@code pluginSource}（供 bBo 判插件 UserPromptSubmit）。 */
+        CommandHookResult withPluginSource() {
+            return new CommandHookResult(stdout, stderr, output, status, aborted, backgrounded, failClosed, true);
         }
     }
 
@@ -480,6 +496,8 @@ public class CommandHookExecutor {
 
         // 3b. [Wave2-D] onFailure 语义可用性判定（执行点唯一有 hook + event 的地方）
         boolean failClosed = isFailClosedOnFailure(hook, hookEvent != null ? hookEvent.type() : null);
+        // [fix-hooks] 插件来源标记（对齐 CC bBo Boolean(pluginId)，实例值对象传递、无 static 槽）
+        boolean pluginSource = pluginId != null && !pluginId.isEmpty();
 
         // 4. timeout · 对齐 CC :877-879 · [IMP-HOOKS-S5 D-01] 缺省超时由调用方注入
         long hookTimeoutMs = resolveTimeoutMs(hook.timeout(), defaultTimeoutMs);
@@ -519,14 +537,26 @@ public class CommandHookExecutor {
             CommandHookResult r = runProcess(child, hook, hookName, jsonInput, hookTimeoutMs,
                 forceSyncExecution, shouldEmitDiag, diagStartMs,
                 hookEvent, pluginId, parentAbort, requestPrompt);
-            return failClosed ? r.withFailClosed() : r;
+            if (failClosed) {
+                r = r.withFailClosed();
+            }
+            if (pluginSource) {
+                r = r.withPluginSource();
+            }
+            return r;
         } catch (IOException e) {
             // spawn 失败 (ENOENT 等) → 等价 CC childErrorPromise reject (CC :1219-1221, :1283-1318)
             String errorMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             String errOutput = "Error occurred while executing hook command: " + errorMsg;
             log.error("CommandHook '{}' 进程启动失败: {}", hookName, errorMsg);
             CommandHookResult r = new CommandHookResult("", errOutput, errOutput, 1, false, false);
-            return failClosed ? r.withFailClosed() : r;
+            if (failClosed) {
+                r = r.withFailClosed();
+            }
+            if (pluginSource) {
+                r = r.withPluginSource();
+            }
+            return r;
         }
     }
 
@@ -1902,13 +1932,43 @@ public class CommandHookExecutor {
                 GenericHook.HookOutcome.SUCCESS, null, null, null, null, null, null, null, null);
         }
         if (result.status() == 2) {
-            // CC :2648-2668 blocking (stderr.trim() || 'No stderr output')
+            // [fix-hooks] CC bBo 缺脚本降级 (exe=360628104 / 360705955)：
+            //   仅 Stop/SubagentStop/TaskCompleted/TeammateIdle（或插件来源 UserPromptSubmit）
+            //   + stdout trim 为空 + stderr 命中 /no such file|can't open/i 时降级为 non_blocking_error；
+            //   本仓无 SCRIPT hookType（恒非 script）且无 stdioIncomplete/stdioClosedWithoutEnd 生产者（按 false）。
+            String effectiveHookEvent = hookEvent != null ? hookEvent : expectedHookEvent;
+            boolean missingScriptEvent = "Stop".equals(effectiveHookEvent)
+                || "SubagentStop".equals(effectiveHookEvent)
+                || "TaskCompleted".equals(effectiveHookEvent)
+                || "TeammateIdle".equals(effectiveHookEvent)
+                || (result.pluginSource() && "UserPromptSubmit".equals(effectiveHookEvent));
+            boolean missingScript = missingScriptEvent
+                && (result.stdout() == null || result.stdout().trim().isEmpty())
+                && MISSING_SCRIPT_STDERR_PATTERN.matcher(stderr).find();
+            if (missingScript) {
+                String downgradeMsg = "Hook script appears to be missing — \"" + hookCommand
+                    + "\" exited 2 with: " + stderr.trim();
+                if (log.isWarnEnabled()) {
+                    log.warn("HOOK command hook '{}' ({}) exit=2 缺脚本降级 non_blocking_error: {}",
+                        hookCommand, effectiveHookEvent, downgradeMsg);
+                }
+                return new GenericHook.HookResult(false, null, null, null,
+                    AttachmentMessageDto.hookNonBlockingError(
+                        hookName, toolUseID, hookEvent,
+                        downgradeMsg,
+                        result.stdout() != null ? result.stdout() : "", result.status(),
+                        hookCommand, durationMs),
+                    null, null, null, null,
+                    GenericHook.HookOutcome.NON_BLOCKING_ERROR, null, null, null, null, null, null, null, null);
+            }
+            // CC :2648-2668 / exe=360706300 blocking (stderr.trim() || 'No stderr output')
+            // [fix-hooks] 非 JSON exit=2 只产 blockingError，不置 preventContinuation（无 preventContinuation）
             String blockingText = stderr.trim().isEmpty() ? "No stderr output" : stderr.trim();
             String msg = "[" + hookCommand + "]: " + blockingText;
             if (log.isInfoEnabled()) {
                 log.info("HOOK command hook '{}' exit=2 阻断: {}", hookCommand, msg);
             }
-            return new GenericHook.HookResult(true,
+            return new GenericHook.HookResult(false,
                 new HookBlockingError(msg, hookCommand), null, null, null, null, null,
                 null, null, GenericHook.HookOutcome.BLOCKING, msg, null, null, null, null, null, null, null);
         }

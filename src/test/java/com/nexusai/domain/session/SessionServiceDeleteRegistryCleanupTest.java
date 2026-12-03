@@ -157,4 +157,97 @@ class SessionServiceDeleteRegistryCleanupTest {
         assertThat(LeaderPermissionBridge.getLeaderSetToolPermissionContext(id))
             .as("删会话必须摘除本会话的权限上下文 setter 桶").isNull();
     }
+
+    @Test
+    @DisplayName("[Fix-Lifecycle] delete → 原子关闭并清理本会话 NotificationQueue / TeammateMailbox ledger / SendMessageTool hop50，不伤及会话 B")
+    void delete_clearsOwnerNotificationQueueLedgerAndHopState_isolatedFromOtherSession() throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sess-del-lifecycle");
+        com.nexusai.application.agent.tasks.TaskSystemConfig.clearForTest();
+        com.nexusai.application.agent.team.TeammateMailbox.resetLedgerForTest();
+        System.setProperty("nexusai.task.config-dir", tmp.toString());
+        System.setProperty("nexusai.experimental.agent-teams", "true");
+        try {
+            String sessA = "sess-" + UUID.randomUUID().toString().substring(0, 8);
+            String sessB = "sess-" + UUID.randomUUID().toString().substring(0, 8);
+
+            // 1) 为 A 与 B 写入 Mailbox ledger（通过真实 writeToMailboxReturningId）
+            java.nio.file.Path teamA = tmp.resolve("teams").resolve("ta");
+            java.nio.file.Path teamB = tmp.resolve("teams").resolve("tb");
+            java.nio.file.Files.createDirectories(teamA);
+            java.nio.file.Files.createDirectories(teamB);
+            java.nio.file.Files.writeString(teamA.resolve("config.json"),
+                "{\"name\":\"ta\",\"leadAgentId\":\"team-lead@ta\",\"leadSessionId\":\"" + sessA
+                + "\",\"members\":[{\"agentId\":\"team-lead@ta\",\"name\":\"team-lead\",\"tmuxPaneId\":\"\"},"
+                + "{\"agentId\":\"alice@ta\",\"name\":\"alice\",\"tmuxPaneId\":\"in-process\"}]}");
+            java.nio.file.Files.writeString(teamB.resolve("config.json"),
+                "{\"name\":\"tb\",\"leadAgentId\":\"team-lead@tb\",\"leadSessionId\":\"" + sessB
+                + "\",\"members\":[{\"agentId\":\"team-lead@tb\",\"name\":\"team-lead\",\"tmuxPaneId\":\"\"},"
+                + "{\"agentId\":\"alice@tb\",\"name\":\"alice\",\"tmuxPaneId\":\"in-process\"}]}");
+            assertThat(com.nexusai.application.agent.team.TeammateMailbox.writeToMailboxReturningId(
+                "alice", com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage.of(
+                    "team-lead", "hi-a", com.nexusai.application.agent.team.TeammateMailbox.isoNow(), null),
+                "ta", sessA)).isPresent();
+            assertThat(com.nexusai.application.agent.team.TeammateMailbox.writeToMailboxReturningId(
+                "alice", com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage.of(
+                    "team-lead", "hi-b", com.nexusai.application.agent.team.TeammateMailbox.isoNow(), null),
+                "tb", sessB)).isPresent();
+
+            // 2) 为 A 与 B 累积 NotificationQueue 通知与 SendMessageTool hop50 计数
+            com.nexusai.application.agent.tasks.NotificationQueue queue =
+                new com.nexusai.application.agent.tasks.NotificationQueue();
+            queue.tryEnqueuePendingNotification(
+                com.nexusai.application.agent.tasks.NotificationQueue.createTrustedTeammateTerminatedItem(
+                    sessA, "ta", "alice@ta", "alice", "alice A terminated"));
+            queue.tryEnqueuePendingNotification(
+                com.nexusai.application.agent.tasks.NotificationQueue.createTrustedTeammateTerminatedItem(
+                    sessB, "tb", "alice@tb", "alice", "alice B terminated"));
+
+            com.nexusai.application.agent.tool.impl.SendMessageTool sendTool =
+                new com.nexusai.application.agent.tool.impl.SendMessageTool(
+                    new com.nexusai.application.agent.team.TeamHelpers());
+            Object guard = ReflectionTestUtils.getField(sendTool, "teammateHopGuard");
+            for (int i = 0; i < 50; i++) {
+                ReflectionTestUtils.invokeMethod(guard, "recordAndAdmit", sessA, "alice@ta", "bob@ta");
+                ReflectionTestUtils.invokeMethod(guard, "recordAndAdmit", sessB, "alice@tb", "bob@tb");
+            }
+            assertThat((Boolean) ReflectionTestUtils.invokeMethod(guard, "recordAndAdmit", sessA, "alice@ta", "bob@ta")).isFalse();
+            assertThat((Boolean) ReflectionTestUtils.invokeMethod(guard, "recordAndAdmit", sessB, "alice@tb", "bob@tb")).isFalse();
+
+            // 执行 delete(sessA)
+            SessionService service = newService(sessA);
+            ReflectionTestUtils.setField(service, "notificationQueue", queue);
+            ReflectionTestUtils.setField(service, "sendMessageTool", sendTool);
+            service.delete(sessA);
+
+            // 断言 A 全清理：NotificationQueue 关闭且空、ledger 遗忘（重新 classify 不再 VERIFIED）、hop50 重置
+            assertThat(queue.isSessionClosedForTaskNotifications(sessA)).isTrue();
+            assertThat(queue.drainForQuery(true, null, sessA)).isEmpty();
+            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> msgsA =
+                com.nexusai.application.agent.team.TeammateMailbox.readUnreadMessages("alice", "ta");
+            assertThat(com.nexusai.application.agent.team.TeammateMailbox.classifyProvenance(
+                    msgsA, "alice", "ta", sessA, java.util.Set.of("alice")).get(msgsA.get(0)))
+                .as("forgetSessionLedger 后 A 的账本必须已清")
+                .isNotEqualTo(com.nexusai.application.agent.team.TeammateMailbox.Provenance.VERIFIED);
+            assertThat((Boolean) ReflectionTestUtils.invokeMethod(guard, "recordAndAdmit", sessA, "alice@ta", "bob@ta"))
+                .as("clearHopStateForSession 后 A 的 hop 计数必须已清")
+                .isTrue();
+
+            // 断言 B 丝毫未受影响
+            assertThat(queue.isSessionClosedForTaskNotifications(sessB)).isFalse();
+            assertThat(queue.drainForQuery(true, null, sessB)).hasSize(1);
+            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> msgsB =
+                com.nexusai.application.agent.team.TeammateMailbox.readUnreadMessages("alice", "tb");
+            assertThat(com.nexusai.application.agent.team.TeammateMailbox.classifyProvenance(
+                    msgsB, "alice", "tb", sessB, java.util.Set.of("alice")).get(msgsB.get(0)))
+                .as("B 的账本必须保持 VERIFIED")
+                .isEqualTo(com.nexusai.application.agent.team.TeammateMailbox.Provenance.VERIFIED);
+            assertThat((Boolean) ReflectionTestUtils.invokeMethod(guard, "recordAndAdmit", sessB, "alice@tb", "bob@tb"))
+                .as("B 的 hop 计数不得被 A 的 delete 误清")
+                .isFalse();
+        } finally {
+            com.nexusai.application.agent.team.TeammateMailbox.resetLedgerForTest();
+            com.nexusai.application.agent.tasks.TaskSystemConfig.clearForTest();
+            System.clearProperty("nexusai.task.config-dir");
+        }
+    }
 }

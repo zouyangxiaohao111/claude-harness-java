@@ -13,6 +13,7 @@ import com.nexusai.model.session.dto.ChatMessageDto;
  * <ul>
  *   <li>{@link TurnStarted} - LLM 调用开始 (CC Continue)</li>
  *   <li>{@link Chunk} - 流式文本片段 (CC Continue, 用于 STOMP 推送)</li>
+ *   <li>{@link ReasoningChunk} - 推理（思考）流片段 (provider reasoning_content 增量)</li>
  *   <li>{@link ToolCalled} - 工具调用已完成 (CC Continue)</li>
  *   <li>{@link BoundaryMessage} - 压缩边界消息 (CC Continue, 对齐 query.ts:406-408 yield)</li>
  *   <li>{@link TurnCompleted} - 单 turn 结束 (CC Continue)</li>
@@ -34,9 +35,9 @@ import com.nexusai.model.session.dto.ChatMessageDto;
  * with permits + pattern matching.
  */
 public sealed interface AgentEvent
-    permits AgentEvent.TurnStarted, AgentEvent.Chunk, AgentEvent.ToolCalled,
-            AgentEvent.BoundaryMessage, AgentEvent.TurnCompleted, AgentEvent.TokenWarning,
-            AgentEvent.Terminal {
+    permits AgentEvent.TurnStarted, AgentEvent.Chunk, AgentEvent.ReasoningChunk,
+            AgentEvent.ToolCalled, AgentEvent.BoundaryMessage, AgentEvent.TurnCompleted,
+            AgentEvent.TokenWarning, AgentEvent.Terminal {
 
     /**
      * 会话 ID（short 形态 sess-xxx）。[session-id-short] 与 STOMP topic 段 / 前端订阅对齐。
@@ -48,6 +49,14 @@ public sealed interface AgentEvent
     record TurnStarted(String sessionId, int turnCount, String modelName) implements AgentEvent {}
 
     record Chunk(String sessionId, int turnCount, String text) implements AgentEvent {}
+
+    /**
+     * 推理（思考）流片段 · provider 的 {@code reasoning_content}（DeepSeek 等）增量。
+     *
+     * <p>与 {@link Chunk}（正文）分属两股流；⛔ 不进落库正文。
+     * 等价 STOMP：{@code MessageChunkEvent.ofReasoning}。
+     */
+    record ReasoningChunk(String sessionId, int turnCount, String text) implements AgentEvent {}
 
     record ToolCalled(String sessionId, int turnCount, String toolName, String toolCallId) implements AgentEvent {}
 

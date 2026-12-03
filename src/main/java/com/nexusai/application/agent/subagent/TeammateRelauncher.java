@@ -30,31 +30,70 @@ public interface TeammateRelauncher {
      * @param resumedMessageCount 实际重放的 transcript 消息条数（失败 → 0）
      * @param errorClass          失败分档：{@code session_full} / {@code resume_failed}（成功 → null）
      * @param errorMessage        失败原因（成功 → null）
+     * @param retryClass          失败重试分类（成功 → null）
+     * @param taskId              本次拉起生成的唯一 taskId（成功时透传，用于精确按代际清理，失败 → null）
      */
     record TeammateRelaunchResult(boolean success, String agentId, int resumedMessageCount,
-                                  String errorClass, String errorMessage) {
+                                  String errorClass, String errorMessage,
+                                  StrandedRetryClass retryClass,
+                                  String taskId) {
+        /** 5 参兼容构造：失败严格默认 TERMINAL（绝不降级为可重试），成功默认 null。 */
+        public TeammateRelaunchResult(boolean success, String agentId, int resumedMessageCount,
+                                      String errorClass, String errorMessage) {
+            this(success, agentId, resumedMessageCount, errorClass, errorMessage,
+                success ? null : StrandedRetryClass.TERMINAL, null);
+        }
+
+        /** 6 参兼容构造：保留原调用点，taskId 默认 null。 */
+        public TeammateRelaunchResult(boolean success, String agentId, int resumedMessageCount,
+                                      String errorClass, String errorMessage,
+                                      StrandedRetryClass retryClass) {
+            this(success, agentId, resumedMessageCount, errorClass, errorMessage, retryClass, null);
+        }
+
         public static TeammateRelaunchResult resumed(String agentId, int resumedMessageCount) {
+            return resumed(agentId, resumedMessageCount, null);
+        }
+
+        public static TeammateRelaunchResult resumed(String agentId, int resumedMessageCount, String taskId) {
             return new TeammateRelaunchResult(true, agentId,
-                Math.max(0, resumedMessageCount), null, null);
+                Math.max(0, resumedMessageCount), null, null, null, taskId);
         }
 
         public static TeammateRelaunchResult failed(String errorClass, String errorMessage) {
-            return new TeammateRelaunchResult(false, null, 0, errorClass, errorMessage);
+            return failed(errorClass, errorMessage, StrandedRetryClass.TERMINAL);
+        }
+
+        public static TeammateRelaunchResult failed(String errorClass, String errorMessage,
+                                                   StrandedRetryClass retryClass) {
+            return new TeammateRelaunchResult(false, null, 0, errorClass, errorMessage,
+                retryClass != null ? retryClass : StrandedRetryClass.TERMINAL, null);
         }
     }
 
     /**
-     * 重新拉起一个 in-process teammate。
+     * 权威单契约重拉请求（完整透传恢复元数据；不保留会静默丢字段的旧 6 参签名）。
+     */
+    record RelaunchRequest(
+        String agentName,
+        String teamName,
+        String parentSessionId,
+        String agentType,
+        String prompt,
+        List<AgentMessage> resumeMessages,
+        String color,
+        boolean planModeRequired,
+        String model,
+        String effort,
+        String permissionMode,
+        boolean modePickedByPerson
+    ) {}
+
+    /**
+     * 重新拉起一个 in-process teammate（唯一权威入口）。
      *
-     * @param agentName       原 teammate 名（{@code <agentName>@<teamName>} 的本地名部分）
-     * @param teamName        team 名
-     * @param parentSessionId Leader 会话 ID
-     * @param agentType       原 agent 类型（可空）
-     * @param prompt          本次要投递的消息（作为新一轮 prompt）
-     * @param resumeMessages  从 transcript 读出的历史（可为空 = {@code (no prior transcript)}）
+     * @param request 完整恢复请求（含元数据、过滤后权限模式、历史消息与本次 prompt）
      * @return 重拉结果（含实际重放条数 / 失败分档）
      */
-    TeammateRelaunchResult relaunch(String agentName, String teamName, String parentSessionId,
-                                    String agentType, String prompt,
-                                    List<AgentMessage> resumeMessages);
+    TeammateRelaunchResult relaunch(RelaunchRequest request);
 }

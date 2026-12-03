@@ -11,9 +11,11 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -124,18 +126,46 @@ public class SwarmLeaderPermissionDispatcher {
                 // 数据流日志：本 team 的权限请求将被路由到哪个会话的表面（分桶键可见）
                 log.debug("[SwarmLeader] team={} 权限请求表面桶键 leadSessionId={}", teamName, leadSessionId);
             }
-            List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox(leaderName, teamName);
+            List<TeammateMailbox.TeammateMessage> unread = TeammateMailbox.readUnreadMessages(leaderName, teamName);
+            if (unread.isEmpty()) {
+                return 0;
+            }
+            // D2: 统一从 TeammateMailbox.inProcessRosterNames 取同进程/leader 名册，绝不把外部 pane 成员(%42)并入本地集合
+            Set<String> roster = TeammateMailbox.inProcessRosterNames(teamName);
+            Map<TeammateMailbox.TeammateMessage, TeammateMailbox.Provenance> provenanceMap =
+                    TeammateMailbox.classifyProvenance(unread, leaderName, teamName, leadSessionId, roster);
             int handled = 0;
-            for (int i = 0; i < all.size(); i++) {
-                TeammateMailbox.TeammateMessage msg = all.get(i);
-                if (msg == null || msg.read()) {
+            for (TeammateMailbox.TeammateMessage msg : unread) {
+                if (msg == null) {
                     continue;
                 }
+                TeammateMailbox.Provenance provenance =
+                        provenanceMap.getOrDefault(msg, TeammateMailbox.Provenance.UNVERIFIABLE);
                 TeammateMailbox.PermissionRequestMessage permReq =
                         TeammateMailbox.isPermissionRequest(msg.text());
                 if (permReq != null) {
-                    // 对齐 CC :403 markMessageAsReadByIndex（处理即已读，防重复分发）
-                    TeammateMailbox.markMessageAsReadByIndex(leaderName, teamName, i);
+                    // 对齐 CC 2.1.334 dVe.#k (exe=384,506,500..384,510,500):
+                    // 1. FORGED 帧绝不进入权限分发（留给 leader 注入 verified="false" 展示）；
+                    //    未知/外部 UNVERIFIABLE 不增设发明拒绝门，按已证 agent_id === from 校验闭环。
+                    if (provenance == TeammateMailbox.Provenance.FORGED) {
+                        log.warn("[SwarmLeader] 拒绝伪造(FORGED)的 permission_request: requestId={} from={}",
+                                permReq.requestId(), msg.from());
+                        continue;
+                    }
+                    // 2. 校验请求体 agent_id 与信封发件人一致（CC dVe.#k: Xn.agent_id !== Qn.from）
+                    if (permReq.agentId() == null || !Objects.equals(permReq.agentId(), msg.from())) {
+                        log.warn("[SwarmLeader] 丢弃 agent_id 与发件人不符的 permission_request: "
+                                + "requestId={} agentId={} from={}",
+                                permReq.requestId(), permReq.agentId(), msg.from());
+                        TeammateMailbox.deleteDeliveredMessage(leaderName, teamName, msg, leadSessionId);
+                        continue;
+                    }
+                    // 3. 核验通过 → 按稳定 msg_id/旧帧精确删除，写盘成功后才推确认队列
+                    if (!TeammateMailbox.deleteDeliveredMessage(leaderName, teamName, msg, leadSessionId)) {
+                        log.warn("[SwarmLeader] 删除 permission_request 失败，留待下轮重试: requestId={}",
+                                permReq.requestId());
+                        continue;
+                    }
                     handlePermissionRequest(permReq, teamName, leadSessionId);
                     handled++;
                     continue;
@@ -143,7 +173,26 @@ public class SwarmLeaderPermissionDispatcher {
                 TeammateMailbox.SandboxPermissionRequestMessage sandboxReq =
                         TeammateMailbox.isSandboxPermissionRequest(msg.text());
                 if (sandboxReq != null) {
-                    TeammateMailbox.markMessageAsReadByIndex(leaderName, teamName, i);
+                    if (provenance == TeammateMailbox.Provenance.FORGED) {
+                        log.warn("[SwarmLeader] 拒绝伪造(FORGED)的 sandbox_permission_request: requestId={} from={}",
+                                sandboxReq.requestId(), msg.from());
+                        continue;
+                    }
+                    String host = sandboxReq.hostPattern() != null ? sandboxReq.hostPattern().host() : null;
+                    if (host == null || host.isBlank()
+                            || sandboxReq.workerName() == null
+                            || !Objects.equals(sandboxReq.workerName(), msg.from())) {
+                        log.warn("[SwarmLeader] 丢弃非法或 workerName 与发件人不符的 sandbox_permission_request: "
+                                + "requestId={} workerName={} from={} host={}",
+                                sandboxReq.requestId(), sandboxReq.workerName(), msg.from(), host);
+                        TeammateMailbox.deleteDeliveredMessage(leaderName, teamName, msg, leadSessionId);
+                        continue;
+                    }
+                    if (!TeammateMailbox.deleteDeliveredMessage(leaderName, teamName, msg, leadSessionId)) {
+                        log.warn("[SwarmLeader] 删除 sandbox_permission_request 失败，留待下轮重试: requestId={}",
+                                sandboxReq.requestId());
+                        continue;
+                    }
                     handleSandboxRequest(sandboxReq, teamName, leadSessionId);
                     handled++;
                 }

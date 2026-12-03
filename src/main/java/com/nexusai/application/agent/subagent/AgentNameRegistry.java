@@ -168,6 +168,13 @@ public class AgentNameRegistry {
     /** agentId → 待投递消息队列（FIFO）· 对齐 CC {@code queuePendingMessage} 待办队列 */
     private final Map<String, ArrayDeque<PendingAgentMessage>> pendingMessages = new ConcurrentHashMap<>();
 
+    /** [Fix-Recovery D5] 按 agentId 隔离的活跃实例/队列/注销线性化锁（无全局 JVM 锁）。 */
+    private final ConcurrentHashMap<String, Object> agentQueueLocks = new ConcurrentHashMap<>();
+
+    private Object queueLockFor(String agentId) {
+        return agentQueueLocks.computeIfAbsent(agentId, k -> new Object());
+    }
+
     /**
      * 已结束 agent 残留消息的补投通道（对齐 CC「a send resumes it from its transcript」）。
      * 可选注入：无 Spring（单测/POJO）→ null，unregister 只 WARN，不改变清理行为。
@@ -193,6 +200,24 @@ public class AgentNameRegistry {
     private com.nexusai.application.agent.tasks.BackgroundTaskRunner backgroundTaskRunner;
 
     /**
+     * [Fix-Recovery] Stranded pending 普通消息重试管理器（仅用于非 teammate 子代理退出残留兜底）。
+     * {@code @Lazy} 防与 {@code StrandedAgentRetryManager → AgentNameRegistry} 形成启动期循环依赖。
+     */
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private StrandedAgentRetryManager strandedAgentRetryManager;
+
+    /**
+     * {@link #queueWithOutcome} 回执枚举：仅目标确认活体并真实写入内存队列时返回
+     * {@link #QUEUED_FOR_LIVE_AGENT}，杜绝非活体假 {@code queued}。
+     */
+    public enum QueueOutcome {
+        QUEUED_FOR_LIVE_AGENT,
+        TARGET_NOT_LIVE,
+        INVALID_ARGS
+    }
+
+    /**
      * [agent-notice-persist] 会话目录解析缝 · 生产 = {@link ResumeService#resolveSessionDir}，
      * 单测可注入临时目录（⛔ 不写用户真实 config home）。
      */
@@ -203,6 +228,11 @@ public class AgentNameRegistry {
     public void setBackgroundTaskRunner(
             com.nexusai.application.agent.tasks.BackgroundTaskRunner backgroundTaskRunner) {
         this.backgroundTaskRunner = backgroundTaskRunner;
+    }
+
+    /** 测试/接线用 setter（Stranded 重试管理器）。 */
+    public void setStrandedAgentRetryManager(StrandedAgentRetryManager strandedAgentRetryManager) {
+        this.strandedAgentRetryManager = strandedAgentRetryManager;
     }
 
     /** 测试/接线用 setter（会话目录解析缝）· null → 回落生产实现。 */
@@ -250,9 +280,12 @@ public class AgentNameRegistry {
             log.debug("[AgentNameRegistry] 保留名/ID 形不可占用: name='{}'", name);
             return;
         }
-        String prev = nameToAgentId.put(name, agentId);
-        nameToSessionId.remove(name);
-        byAgentId.put(agentId, new AgentNameEntry(null, name, agentId));
+        String prev;
+        synchronized (queueLockFor(agentId)) {
+            prev = nameToAgentId.put(name, agentId);
+            nameToSessionId.remove(name);
+            byAgentId.put(agentId, new AgentNameEntry(null, name, agentId));
+        }
         if (log.isDebugEnabled()) {
             log.debug("[AgentNameRegistry] 注册 name→agentId（旧裸名 API）: name='{}' agentId={} 覆盖前={}",
                 name, agentId, prev);
@@ -291,10 +324,15 @@ public class AgentNameRegistry {
             return RegistrationOutcome.rejected("name is blank after normalization");
         }
         OwnerName key = new OwnerName(ownerSessionId, normalized);
-        String prev = ownerNameToAgentId.put(key, agentId);
-        byAgentId.put(agentId, new AgentNameEntry(ownerSessionId, normalized, agentId));
+        String prev;
+        synchronized (queueLockFor(agentId)) {
+            prev = ownerNameToAgentId.put(key, agentId);
+            byAgentId.put(agentId, new AgentNameEntry(ownerSessionId, normalized, agentId));
+        }
         if (prev != null && !prev.equals(agentId)) {
-            byAgentId.remove(prev);
+            synchronized (queueLockFor(prev)) {
+                byAgentId.remove(prev);
+            }
         }
         persistNameToMeta(ownerSessionId, normalized, agentId);
         if (log.isDebugEnabled()) {
@@ -332,14 +370,16 @@ public class AgentNameRegistry {
             return RegistrationOutcome.rejected("name is blank after normalization");
         }
         OwnerName key = new OwnerName(ownerSessionId, normalized);
-        String existing = ownerNameToAgentId.putIfAbsent(key, agentId);
-        if (existing != null) {
-            if (existing.equals(agentId)) {
-                return RegistrationOutcome.ok();
+        synchronized (queueLockFor(agentId)) {
+            String existing = ownerNameToAgentId.putIfAbsent(key, agentId);
+            if (existing != null) {
+                if (existing.equals(agentId)) {
+                    return RegistrationOutcome.ok();
+                }
+                return RegistrationOutcome.rejected("name already registered to agent " + existing);
             }
-            return RegistrationOutcome.rejected("name already registered to agent " + existing);
+            byAgentId.put(agentId, new AgentNameEntry(ownerSessionId, normalized, agentId));
         }
-        byAgentId.put(agentId, new AgentNameEntry(ownerSessionId, normalized, agentId));
         persistNameToMeta(ownerSessionId, normalized, agentId);
         if (log.isDebugEnabled()) {
             log.debug("[AgentNameRegistry] registerIfAbsent 写入: owner={} name='{}' agentId={}",
@@ -593,26 +633,40 @@ public class AgentNameRegistry {
         }
         String normalized = PeerAddressing.normalizeName(name);
         OwnerName key = new OwnerName(ownerSessionId, normalized);
+        String lockTargetId = expectedAgentId != null ? expectedAgentId : ownerNameToAgentId.get(key);
+        if (lockTargetId == null) {
+            return false;
+        }
         boolean[] removed = {false};
-        ownerNameToAgentId.computeIfPresent(key, (k, current) -> {
-            if (expectedAgentId != null && !expectedAgentId.equals(current)) {
-                return current;
+        boolean shouldRetire = false;
+        ArrayDeque<PendingAgentMessage> leftover = null;
+        synchronized (queueLockFor(lockTargetId)) {
+            ownerNameToAgentId.computeIfPresent(key, (k, current) -> {
+                if (expectedAgentId != null && !expectedAgentId.equals(current)) {
+                    return current;
+                }
+                if (!lockTargetId.equals(current)) {
+                    return current;
+                }
+                removed[0] = true;
+                return null;
+            });
+            if (removed[0]) {
+                AgentNameEntry entry = byAgentId.get(lockTargetId);
+                if (entry != null && ownerSessionId.equals(entry.ownerSessionId())) {
+                    shouldRetire = true;
+                    byAgentId.remove(lockTargetId);
+                }
+                leftover = pendingMessages.remove(lockTargetId);
             }
-            removed[0] = true;
-            return null;
-        });
-        if (removed[0] && expectedAgentId != null) {
-            AgentNameEntry entry = byAgentId.get(expectedAgentId);
-            if (entry != null && ownerSessionId.equals(entry.ownerSessionId())) {
-                // [retirement] 先写退役表（保留 name/agentId/终态/transcript/停止原因），再删活跃映射。
-                retireEntry(ownerSessionId, normalized, expectedAgentId);
-                byAgentId.remove(expectedAgentId);
+        }
+        if (removed[0]) {
+            if (shouldRetire) {
+                // [retirement] 写退役表（保留 name/agentId/终态/transcript/停止原因）
+                retireEntry(ownerSessionId, normalized, lockTargetId);
             }
-            // [agent-notice-persist] 终态残留补写 · 生产注销走本重载（SubagentTool finally），
-            //   而待办队列只被「下一轮 drain」消费 —— agent 恰在一轮结束后才收到消息时，队列
-            //   永远没有读者（旧实现只清映射、不动队列 ⇒ 内存泄漏 + 用户永远看不到）。
-            //   这里把它们写进子代理 transcript，至少留下可见的未消费通知。
-            flushLeftoverPending(expectedAgentId, ownerSessionId);
+            // [agent-notice-persist] 终态残留补写并交 stranded 重试（锁外执行 IO，且与 queueWithOutcome 严格线性化）
+            flushLeftoverPendingList(lockTargetId, ownerSessionId, leftover);
         }
         return removed[0];
     }
@@ -644,21 +698,26 @@ public class AgentNameRegistry {
         String normalized = PeerAddressing.normalizeName(name);
         OwnerName key = new OwnerName(ownerSessionId, normalized);
         boolean[] removed = {false};
-        ownerNameToAgentId.computeIfPresent(key, (k, current) -> {
-            if (!agentId.equals(current)) {
-                return current; // 旧代次不得删掉指向新 agentId 的活跃映射
+        AgentNameEntry entry;
+        ArrayDeque<PendingAgentMessage> leftover;
+        synchronized (queueLockFor(agentId)) {
+            ownerNameToAgentId.computeIfPresent(key, (k, current) -> {
+                if (!agentId.equals(current)) {
+                    return current; // 旧代次不得删掉指向新 agentId 的活跃映射
+                }
+                removed[0] = true;
+                return null;
+            });
+            entry = byAgentId.get(agentId);
+            if (entry != null && ownerSessionId.equals(entry.ownerSessionId())) {
+                byAgentId.remove(agentId);
             }
-            removed[0] = true;
-            return null;
-        });
-        AgentNameEntry entry = byAgentId.get(agentId);
-        if (entry != null && ownerSessionId.equals(entry.ownerSessionId())) {
-            byAgentId.remove(agentId);
+            leftover = pendingMessages.remove(agentId);
         }
-        flushLeftoverPending(agentId, ownerSessionId);
         retired.retire(new RetiredAgentRegistry.RetiredAgent(ownerSessionId, normalized, agentId,
             terminalStatus, resolveTranscriptPathSafe(ownerSessionId, agentId), stopReason,
             RetiredAgentRegistry.now()));
+        flushLeftoverPendingList(agentId, ownerSessionId, leftover);
         if (log.isDebugEnabled()) {
             log.debug("[AgentNameRegistry] [retirement] 终态退役: owner={} name='{}' agentId={} "
                     + "status={} stopReason={}", ownerSessionId, normalized, agentId,
@@ -671,8 +730,8 @@ public class AgentNameRegistry {
      * 终态残留待办补写（unregister / retireAgent 共用）· 待办队列只被「下一轮 drain」消费，
      * agent 恰在一轮结束后才收到消息时队列永远没有读者（旧实现只清映射 ⇒ 内存泄漏 + 用户看不到）。
      */
-    private void flushLeftoverPending(String agentId, String ownerSessionId) {
-        ArrayDeque<PendingAgentMessage> leftover = pendingMessages.remove(agentId);
+    private void flushLeftoverPendingList(String agentId, String ownerSessionId,
+                                          ArrayDeque<PendingAgentMessage> leftover) {
         if (leftover != null && !leftover.isEmpty()) {
             int visible = 0;
             for (PendingAgentMessage pm : leftover) {
@@ -680,9 +739,55 @@ public class AgentNameRegistry {
                     visible++;
                 }
             }
+            int scheduledStranded = 0;
+            // [Fix-Recovery P1-B] 仅非 teammate 子代理残留普通消息在非 user-stopped 且有效会话时交由 Stranded 重试
+            if (strandedAgentRetryManager != null
+                    && agentId != null && !agentId.isBlank() && !agentId.contains("@")
+                    && ownerSessionId != null && !ownerSessionId.isBlank()
+                    && !isStoppedByUserForStrandedFlush(agentId, ownerSessionId)) {
+                RetiredAgentRegistry.RetiredAgent retiredInfo = retired.findByAgentId(agentId);
+                String agentName = (retiredInfo != null && retiredInfo.name() != null && !retiredInfo.name().isBlank())
+                    ? retiredInfo.name() : agentId;
+                for (PendingAgentMessage pm : leftover) {
+                    if (pm == null || pm.text() == null || pm.text().isBlank()
+                            || com.nexusai.application.agent.team.TeammateMailbox.isStructuredProtocolMessage(pm.text())) {
+                        continue;
+                    }
+                    StrandedAgentRetryManager.StrandedMessage sm = new StrandedAgentRetryManager.StrandedMessage(
+                        pm.id(), ownerSessionId, agentId, agentName, null, false,
+                        pm.from(), pm.text(), pm.summary(), pm.origin(),
+                        System.currentTimeMillis(), null, true, null);
+                    if (strandedAgentRetryManager.enqueueAndSchedule(
+                            sm, StrandedRetryClass.STILL_STOPPING,
+                            "subagent exited with leftover pending message")) {
+                        scheduledStranded++;
+                    }
+                }
+            }
             log.info("[AgentNameRegistry] [agent-notice] 终态注销时残留 {} 条未消费通知，"
-                    + "已落子代理转录 {} 条 (agentId={} owner={})",
-                leftover.size(), visible, agentId, ownerSessionId);
+                    + "已落子代理转录 {} 条，已交 stranded 重试 {} 条 (agentId={} owner={})",
+                leftover.size(), visible, scheduledStranded, agentId, ownerSessionId);
+        }
+    }
+
+    private boolean isStoppedByUserForStrandedFlush(String agentId, String ownerSessionId) {
+        try {
+            if (stopMarkers != null && stopMarkers.isStopped(agentId)) {
+                return true;
+            }
+            RetiredAgentRegistry.RetiredAgent r = retired.findByAgentId(agentId);
+            if (r != null && r.stoppedByUser()) {
+                return true;
+            }
+            java.nio.file.Path dir = resolveSessionDirSafe(ownerSessionId);
+            if (dir == null) {
+                return false;
+            }
+            String key = transcriptKeyOf(agentId);
+            return AgentTranscript.isStoppedByUserOrMeta(dir, ownerSessionId, key)
+                || AgentTranscript.isStoppedByUserOrMeta(dir, ownerSessionId, agentId);
+        } catch (Exception e) {
+            return true;
         }
     }
 
@@ -774,16 +879,21 @@ public class AgentNameRegistry {
         String removed = nameToAgentId.remove(name);
         String owner = nameToSessionId.remove(name);
         if (removed != null) {
-            AgentNameEntry entry = byAgentId.get(removed);
-            if (entry != null && name.equals(entry.name())) {
-                // [retirement] 裸名 API 同样进退役表（owner 取登记时的会话，可能为 null）。
-                retireEntry(owner != null ? owner : (entry.ownerSessionId()),
-                    PeerAddressing.normalizeName(name), removed);
-                byAgentId.remove(removed);
+            AgentNameEntry entryToRetire = null;
+            ArrayDeque<PendingAgentMessage> dropped;
+            synchronized (queueLockFor(removed)) {
+                AgentNameEntry entry = byAgentId.get(removed);
+                if (entry != null && name.equals(entry.name())) {
+                    entryToRetire = entry;
+                    byAgentId.remove(removed);
+                }
+                dropped = pendingMessages.remove(removed);
             }
-        }
-        if (removed != null) {
-            ArrayDeque<PendingAgentMessage> dropped = pendingMessages.remove(removed);
+            if (entryToRetire != null) {
+                // [retirement] 裸名 API 同样进退役表（owner 取登记时的会话，可能为 null）。
+                retireEntry(owner != null ? owner : entryToRetire.ownerSessionId(),
+                    PeerAddressing.normalizeName(name), removed);
+            }
             if (dropped != null && !dropped.isEmpty()) {
                 // 对齐 CC：名字在 agent 完成后仍可寻址，发送会热启动它 —— 残留消息不静默丢。
                 redeliverOrWarn(removed, dropped);
@@ -882,6 +992,65 @@ public class AgentNameRegistry {
      * @param summary   SendMessage 的 UI 摘要（可空）
      * @param origin    {@code coordinator} / {@code peer}（可空）
      */
+    /**
+     * 带真实回执的待办消息入队（供 {@code SendMessageTool} / {@code StrandedAgentRetryManager} 使用）：
+     * <ul>
+     *   <li>入参非法 → {@link QueueOutcome#INVALID_ARGS}；</li>
+     *   <li>目标不再是 {@link #byAgentId} 当前活跃登记实例或非活体（{@code !isAgentLive(agentId)}）→
+     *       在同一 per-agent 线性化锁内立即返回 {@link QueueOutcome#TARGET_NOT_LIVE}，
+     *       <b>不提前写 transcript、不入内存队列、不伪造 queued</b>；</li>
+     *   <li>仅确认当前活跃实例且活体时原子写入内存队列并返回 {@link QueueOutcome#QUEUED_FOR_LIVE_AGENT}；
+     *       若 {@code queueWithOutcome} 先赢于并发 {@code unregister}，该消息随后必然由活体消费或被
+     *       {@code unregister} 的残留 flush 交由 {@code StrandedAgentRetryManager} 接管。</li>
+     * </ul>
+     */
+    public QueueOutcome queueWithOutcome(String agentId, String sessionId, String from, String message,
+                                         String summary, String origin) {
+        if (agentId == null || agentId.isBlank() || message == null) {
+            return QueueOutcome.INVALID_ARGS;
+        }
+        PendingAgentMessage rec = new PendingAgentMessage(
+            UUID.randomUUID().toString(), agentId, sessionId, from, summary, message,
+            origin, java.time.Instant.now().toString());
+        synchronized (queueLockFor(agentId)) {
+            if (!isActiveRegisteredInstance(agentId, sessionId) || !isAgentLive(agentId)) {
+                return QueueOutcome.TARGET_NOT_LIVE;
+            }
+            pendingMessages.computeIfAbsent(agentId, k -> new ArrayDeque<>()).addLast(rec);
+        }
+        boolean persisted = persistNotice(rec);
+        if (log.isDebugEnabled()) {
+            log.debug("[AgentNameRegistry] queueWithOutcome 已入队活体子代理: agentId={} id={} from={} "
+                    + "消息长度={} 已落库={}",
+                agentId, rec.id(), from, message.length(), persisted);
+        }
+        return QueueOutcome.QUEUED_FOR_LIVE_AGENT;
+    }
+
+    /**
+     * 判定 {@code agentId} 是否仍为 {@link #byAgentId} 中当前活跃实例且与活跃名映射一致。
+     * 调用方须持有 {@link #queueLockFor(String)} 以与 {@code unregister}/{@code retireAgent} 线性化。
+     */
+    private boolean isActiveRegisteredInstance(String agentId, String sessionId) {
+        if (agentId == null || agentId.isBlank()) {
+            return false;
+        }
+        AgentNameEntry entry = byAgentId.get(agentId);
+        if (entry == null) {
+            return false;
+        }
+        String entryOwner = entry.ownerSessionId();
+        if (entryOwner != null && !entryOwner.isBlank()) {
+            if (sessionId != null && !sessionId.isBlank() && !entryOwner.equals(sessionId)) {
+                return false;
+            }
+            String mapped = ownerNameToAgentId.get(new OwnerName(entryOwner, entry.name()));
+            return agentId.equals(mapped);
+        }
+        String mapped = nameToAgentId.get(entry.name());
+        return agentId.equals(mapped);
+    }
+
     public void queue(String agentId, String sessionId, String from, String message,
                       String summary, String origin) {
         if (agentId == null || message == null) {
@@ -894,14 +1063,16 @@ public class AgentNameRegistry {
         //   （GET /sessions/{sid}/subagents/{agentId}/transcript），不落盘则「没被消费 = 永远不可见」。
         //   落盘失败不阻断：仍进内存队列（有活消费点时下一轮 drain 会补落）。
         boolean persisted = persistNotice(rec);
-        if (persisted && !isAgentLive(agentId)) {
-            // 无活消费点（已结束/空闲）：落库即为终态可见通知，无需内存队列（无读者，且会泄漏）。
-            log.info("[AgentNameRegistry] [agent-notice] 目标无活消费点，通知已直接落子代理转录 "
-                    + "(agentId={} session={} from={} 消息长度={})",
-                agentId, sessionId, from, message.length());
-            return;
+        synchronized (queueLockFor(agentId)) {
+            if (persisted && !isAgentLive(agentId)) {
+                // 无活消费点（已结束/空闲）：落库即为终态可见通知，无需内存队列（无读者，且会泄漏）。
+                log.info("[AgentNameRegistry] [agent-notice] 目标无活消费点，通知已直接落子代理转录 "
+                        + "(agentId={} session={} from={} 消息长度={})",
+                    agentId, sessionId, from, message.length());
+                return;
+            }
+            pendingMessages.computeIfAbsent(agentId, k -> new ArrayDeque<>()).addLast(rec);
         }
-        pendingMessages.computeIfAbsent(agentId, k -> new ArrayDeque<>()).addLast(rec);
         if (log.isDebugEnabled()) {
             log.debug("[AgentNameRegistry] 投递待办消息: agentId={} id={} from={} 消息长度={} 已落库={} "
                     + "(CC queuePendingMessage)",
@@ -1099,7 +1270,10 @@ public class AgentNameRegistry {
         if (agentId == null) {
             return List.of();
         }
-        ArrayDeque<PendingAgentMessage> q = pendingMessages.remove(agentId);
+        ArrayDeque<PendingAgentMessage> q;
+        synchronized (queueLockFor(agentId)) {
+            q = pendingMessages.remove(agentId);
+        }
         if (q == null || q.isEmpty()) {
             return List.of();
         }
@@ -1110,8 +1284,13 @@ public class AgentNameRegistry {
      * 是否有待投递消息（路由层判定子 agent 是否被阻塞等待）。
      */
     public boolean hasPending(String agentId) {
-        ArrayDeque<PendingAgentMessage> q = agentId == null ? null : pendingMessages.get(agentId);
-        return q != null && !q.isEmpty();
+        if (agentId == null) {
+            return false;
+        }
+        synchronized (queueLockFor(agentId)) {
+            ArrayDeque<PendingAgentMessage> q = pendingMessages.get(agentId);
+            return q != null && !q.isEmpty();
+        }
     }
 
     /** 当前注册条目数（测试/观测）。 */

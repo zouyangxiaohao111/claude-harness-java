@@ -311,12 +311,21 @@ class InProcessTeammateSpawnTest {
             new SpawnInProcess.SpawnContext("sess-other", "tool-use-2"));
         spawnedTaskIds.add(other.taskId());
 
+        // [Fix-Lifecycle B4] cleanupSession 在 abort 后同步推进 KILLED 并立即逐出 loop / 框架记录
+        //   ⇒ 必须在清理前捕获 loop 引用，清理后按引用断言 abort（registry 此时已无该 taskId）。
+        AutonomousAgentLoop matched = spawner.registry().get(out.taskId()).orElseThrow();
         int aborted = spawner.registry().cleanupSession(rawSession);
 
         assertThat(aborted).as("raw 'sess-xxx' 必须命中同短形态 parentSessionId 的 teammate（05ebab75 裸 equals）")
             .isEqualTo(1);
-        AutonomousAgentLoop matched = spawner.registry().get(out.taskId()).orElseThrow();
         assertThat(matched.isAborted()).as("cleanup 必须 abort 生命周期控制器（spawnInProcess.ts:183-188）").isTrue();
+        assertThat(spawner.registry().get(out.taskId()))
+            .as("[B4] cleanupSession 必须同步推进 KILLED 并立即逐出 loop").isEmpty();
+        assertThat(taskFrameworkService.getTask(out.taskId()))
+            .as("[B4] 框架记录 KILLED 后同步逐出（不得残留 RUNNING）").isEmpty();
+        assertThat(taskFrameworkService.writes)
+            .as("[B4] cleanupSession 必须把框架任务写入 KILLED 终态").anyMatch(w ->
+                out.taskId().equals(w.id()) && w.status() == BackgroundTaskStatus.KILLED);
         AutonomousAgentLoop unmatched = spawner.registry().get(other.taskId()).orElseThrow();
         assertThat(unmatched.isAborted()).as("其他会话 teammate 不得被误 abort").isFalse();
     }
@@ -346,20 +355,29 @@ class InProcessTeammateSpawnTest {
     }
 
     @Test
-    @DisplayName("Fix B: appendTeamMember 返回 false（team 不存在）→ 不打'已写'误导日志、不 fail spawn（对齐当前 CC 不校验 team 文件）")
-    void appendTeamMember_false_logsWarnAndContinuesSpawn() {
-        // WHY: 修复前 appendTeamMember 返回值被忽略，无条件打"已写 config.json members"
-        //   （根因链误导：team=test-team 不存在 → 实际未写却谎报）。当前 CC 已移除 appendTeamMember、
-        //   spawn 入口只校验 teamName 非空（spawnMultiAgent.ts:858-862）→ append 失败不得 fail spawn；
-        //   且不得再谎报"已写"。行为断言：spawn 仍 success + registry 注册；日志断言：warn 含
-        //   "未能写入"且 info 不含"已写 config.json members"。
+    @DisplayName("owner 原子占位失败 → 硬拒 spawn、不启动、无残留")
+    void ownerReservationFailure_rollsBackAndRejectsSpawn() throws Exception {
+        // WHY: 旧用例断言「appendTeamMember 返回 false 仍 success」是已废止的旧契约。现契约
+        //   （SpawnInProcess:691-718）在锁内 owner 原子占位失败时必须硬拒、回滚、零残留，不得
+        //   吞错后继续 spawn。本用例显式提供合法 teamExists + leadSessionId 前置，确保真正打到
+        //   appendTeamMemberPlaceholderForOwner 失败分支，而不是停在 owner 早拒门（那会假测回滚）。
+        Files.createDirectories(tempDir.resolve("session-1"));
+        AgentNameRegistry names = new AgentNameRegistry();
+        names.setSessionDirResolver(s -> tempDir);
+        spawner.setAgentNameRegistry(names);
+        spawner.setSessionDirResolver(s -> tempDir);
+
         TeamHelpers th = org.mockito.Mockito.mock(TeamHelpers.class);
-        org.mockito.Mockito.when(th.appendTeamMember(
-                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any()))
-            .thenReturn(false);   // team 不存在 / 无 members 数组 → 返回 false
+        org.mockito.Mockito.when(th.teamExists("research-team")).thenReturn(true);
+        org.mockito.Mockito.when(th.leadSessionId("research-team")).thenReturn("session-1");
+        org.mockito.Mockito.when(th.appendTeamMemberPlaceholderForOwner(
+                org.mockito.ArgumentMatchers.eq("research-team"),
+                org.mockito.ArgumentMatchers.eq("session-1"),
+                org.mockito.ArgumentMatchers.any()))
+            .thenReturn(TeamHelpers.PlaceholderReservation.failed());
         spawner.setTeamHelpers(th);
 
-        // 日志捕获（SpawnInProcess logger 的 info/warn；append 块在主线程同步执行，spawn() 返回即可断言）
+        // 日志捕获（占位块在主线程同步执行，spawn 返回即可断言）
         Logger spawnLogger = (Logger) LoggerFactory.getLogger(SpawnInProcess.class);
         Level prevLevel = spawnLogger.getLevel();
         spawnLogger.setLevel(Level.INFO);
@@ -370,16 +388,64 @@ class InProcessTeammateSpawnTest {
         appender.start();
         spawnLogger.addAppender(appender);
         try {
-            SpawnInProcess.InProcessSpawnOutput out = spawn("researcher", "research-team", "do research", false);
+            // 直调（不经 spawn() 助手）：失败 taskId 不进入 tearDown 的 kill 列表
+            SpawnInProcess.InProcessSpawnOutput out = spawner.spawnInProcessTeammate(
+                new SpawnInProcess.InProcessSpawnConfig("researcher", "research-team", "do research",
+                    null, false, null),
+                new SpawnInProcess.SpawnContext("session-1", "tool-use-1"));
 
-            assertThat(out.success()).as("append 失败不得 fail spawn（对齐当前 CC 不校验 team 文件）").isTrue();
-            assertThat(spawner.registry().get(out.taskId())).as("spawn 仍须注册 loop").isPresent();
+            assertThat(out.success()).as("占位失败必须硬拒 spawn（不得吞错继续）").isFalse();
+            assertThat(out.taskId()).as("失败仍返回已生成的 taskId（调用方可见）").isNotNull();
+            assertThat(out.error()).as("失败原因必须可见")
+                .contains("failed to reserve member slot");
+
+            // runner 未启动、注册表零残留
+            assertThat(spawner.registry().get(out.taskId()))
+                .as("硬拒后不得注册 AutonomousAgentLoop（runner 不启动）").isEmpty();
+            assertThat(spawner.registry().findByAgentId("researcher@research-team"))
+                .as("硬拒后 registry 不得残留 agentId 映射").isEmpty();
+
+            // 名册零残留
+            assertThat(names.resolveEntry("session-1", "researcher"))
+                .as("硬拒后 AgentNameRegistry 不得残留名字").isNull();
+
+            // meta 零残留（session 目录已就绪 ⇒ 若继续 spawn 会真的落盘）
+            assertThat(AgentTranscript.readMetaExtras(tempDir, "session-1", "researcher@research-team")
+                    .taskKind())
+                .as("硬拒后不得写 meta sidecar").isNull();
+
+            // 日志：WARN 明示锁内占位失败；INFO 不得出现启动/写出成功
             assertThat(events.stream().filter(e -> e.getLevel() == Level.WARN))
-                .as("append 返回 false 必须打 warn 明示未写入（不得误导）")
-                .anyMatch(e -> e.getFormattedMessage().contains("未能写入 config.json members"));
+                .as("锁内占位失败必须 WARN 留痕")
+                .anyMatch(e -> e.getFormattedMessage().contains("锁内 owner/占位失败"));
             assertThat(events.stream().filter(e -> e.getLevel() == Level.INFO))
-                .as("不得再谎报'已写 config.json members'")
-                .noneMatch(e -> e.getFormattedMessage().contains("已写 config.json members"));
+                .as("硬拒后不得启动 runner").noneMatch(e ->
+                    e.getFormattedMessage().contains("Started agent execution"));
+            assertThat(events.stream().filter(e -> e.getLevel() == Level.INFO))
+                .as("硬拒后不得宣称已写 config.json members").noneMatch(e ->
+                    e.getFormattedMessage().contains("已写 config.json members"));
+
+            // 目标分支确被触达：owner 入口调用一次；零写入失败 ⇒ 不转正、不按成员删除回滚
+            org.mockito.ArgumentCaptor<TeamHelpers.TeamMemberRef> captor =
+                org.mockito.ArgumentCaptor.forClass(TeamHelpers.TeamMemberRef.class);
+            org.mockito.Mockito.verify(th, org.mockito.Mockito.times(1))
+                .appendTeamMemberPlaceholderForOwner(
+                    org.mockito.ArgumentMatchers.eq("research-team"),
+                    org.mockito.ArgumentMatchers.eq("session-1"), captor.capture());
+            TeamHelpers.TeamMemberRef ref = captor.getValue();
+            assertThat(ref.agentId()).isEqualTo("researcher@research-team");
+            assertThat(ref.name()).isEqualTo("researcher");
+
+            org.mockito.Mockito.verify(th, org.mockito.Mockito.never())
+                .removeMemberByAgentId(
+                    org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.anyLong());
+            org.mockito.Mockito.verify(th, org.mockito.Mockito.never())
+                .commitTeamMember(org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.anyString());
+            org.mockito.Mockito.verify(th, org.mockito.Mockito.never())
+                .syncTeamContextTeammates(org.mockito.ArgumentMatchers.anyString());
         } finally {
             spawnLogger.detachAppender(appender);
             spawnLogger.setLevel(prevLevel);
@@ -415,5 +481,52 @@ class InProcessTeammateSpawnTest {
             .isEqualTo("in_process_teammate");
         assertThat(extras.name()).isEqualTo("researcher");
         assertThat(extras.teamName()).isEqualTo("research-team");
+    }
+
+    @Test
+    @DisplayName("[D3] team 不存在时 spawnInProcessTeammate 硬拒绝且不注册 loop")
+    void spawn_missingTeam_refusedHard() {
+        TeamHelpers th = org.mockito.Mockito.mock(TeamHelpers.class);
+        org.mockito.Mockito.when(th.teamExists("ghost-team")).thenReturn(false);
+        spawner.setTeamHelpers(th);
+
+        SpawnInProcess.InProcessSpawnOutput out = spawner.spawnInProcessTeammate(
+            new SpawnInProcess.InProcessSpawnConfig("alice", "ghost-team", "work", null, false, null),
+            new SpawnInProcess.SpawnContext("session-1", "tool-use-1"));
+
+        assertThat(out.success()).isFalse();
+        assertThat(out.error()).contains("ghost-team");
+        assertThat(out.taskId()).isNull();
+        assertThat(spawner.registry().findByAgentId("alice@ghost-team")).isEmpty();
+    }
+
+    @Test
+    @DisplayName("[fix-resume] copyWithName 保真全部 12 字段且 deriveInheritedPermissionMode 对齐 CC d()")
+    void copyWithName_preservesAll12Fields_andDeriveMatchesCcD() {
+        SpawnInProcess.InProcessSpawnConfig orig = new SpawnInProcess.InProcessSpawnConfig(
+            "alice", "team-x", "do work", "blue", true, "opus-test",
+            "researcher", "/tmp/work", List.of(), "high", "acceptEdits", true);
+        SpawnInProcess.InProcessSpawnConfig renamed = SpawnInProcess.copyWithName(orig, "alice-renamed");
+
+        assertThat(renamed.name()).isEqualTo("alice-renamed");
+        assertThat(renamed.teamName()).isEqualTo("team-x");
+        assertThat(renamed.color()).isEqualTo("blue");
+        assertThat(renamed.planModeRequired()).isTrue();
+        assertThat(renamed.model()).isEqualTo("opus-test");
+        assertThat(renamed.agentType()).isEqualTo("researcher");
+        assertThat(renamed.cwd()).isEqualTo("/tmp/work");
+        assertThat(renamed.resumeMessages()).isEmpty();
+        assertThat(renamed.effort()).isEqualTo("high");
+        assertThat(renamed.permissionMode()).isEqualTo("acceptEdits");
+        assertThat(renamed.modePickedByPerson()).isTrue();
+
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("default", false)).isEqualTo("default");
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("default", true)).isEqualTo("plan");
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("plan", false)).isEqualTo("default");
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("dontAsk", false)).isEqualTo("default");
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("auto", false)).isEqualTo("auto");
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("bypassPermissions", false))
+            .isEqualTo("bypassPermissions");
+        assertThat(SpawnInProcess.deriveInheritedPermissionMode("bypassPermissions", true)).isEqualTo("plan");
     }
 }

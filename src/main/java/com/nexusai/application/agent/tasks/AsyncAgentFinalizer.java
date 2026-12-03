@@ -1,5 +1,7 @@
 package com.nexusai.application.agent.tasks;
 
+import com.nexusai.application.agent.tool.AbortController;
+import jakarta.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -8,41 +10,68 @@ import org.slf4j.LoggerFactory;
  *
  * <p>异步 sub-agent worker 完成后, 统一通过本类写入 BackgroundTaskRunner 终态:
  * <ul>
- *   <li>{@code result != null} → {@link BackgroundTaskRunner#completeAsyncAgent} (写 COMPLETED)</li>
- *   <li>{@code result == null} → {@link BackgroundTaskRunner#failAsyncAgent} (写 FAILED, reason="null result")</li>
- *   <li>{@link #finalizeKilled} → {@link BackgroundTaskRunner#killAsyncAgent} (写 KILLED, killed 三态)</li>
+ *   <li>{@code result != null} → {@link BackgroundTaskRunner#completeOwnedAsyncAgent} / {@link BackgroundTaskRunner#completeAsyncAgent}</li>
+ *   <li>{@code result == null} → {@link BackgroundTaskRunner#failOwnedAsyncAgent} / {@link BackgroundTaskRunner#failAsyncAgent}</li>
+ *   <li>{@link #finalizeKilled} / {@link #finalizeKilledOwned} → {@link BackgroundTaskRunner#killOwnedAsyncAgent} / {@link BackgroundTaskRunner#killAsyncAgent}</li>
  * </ul>
  *
- * <p>[S4 P1 差异项 6] runAsyncAgentLifecycle 三态路由 (CC agentToolUtils.ts:624/659/673):
- * completed / killed / failed 三态收敛. killed 路径 (CC :640-668 AbortError → killAsyncAgent +
- * extractPartialResult) 经 {@code finalizeKilled} 路由到 killAsyncAgent — task 终态 + 通知由
- * BackgroundTaskRunner.killAsyncAgent 内置 (buildEnqueueShellNotification), 部分结果承载在
- * {@link AsyncAgentResult#summary()} (对齐 CC extractPartialResult :658).
- *
- * <p>WHY 封装: sub-agent worker 路径里 try/catch 容易写出"成功/失败双路径重复 enqueue"
- * 或"忘记在失败路径 enqueue"的 bug. finalizer 把所有"已经走到终态"语义统一收敛.
- *
- * <p>本类为薄封装, 状态推进逻辑 (CAS / evict / enqueue) 仍在
- * {@link BackgroundTaskRunner#transitionToTerminal} 内 — finalizer 仅做路由.
+ * <p>[Fix-Recovery-Finalizer] 异步 worker 必须经 {@link #owned} 或 3 参构造器绑定本次注册的
+ * {@code (expectedOwnerSessionId, expectedAbortController)}，所有终态方法全部路由到 runner owned API，
+ * 绝不降级调用 unowned 方法。旧单参构造与旧 3 方法原样保留供非 worker 外部调用者使用。
  */
 public final class AsyncAgentFinalizer {
 
     private final BackgroundTaskRunner runner;
+    @Nullable
+    private final String expectedOwnerSessionId;
+    @Nullable
+    private final AbortController expectedAbortController;
+    private final boolean ownedMode;
 
     public AsyncAgentFinalizer(BackgroundTaskRunner runner) {
         if (runner == null) {
             throw new IllegalArgumentException("runner 不能为 null");
         }
         this.runner = runner;
+        this.expectedOwnerSessionId = null;
+        this.expectedAbortController = null;
+        this.ownedMode = false;
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 绑定代际所有权的 finalizer 构造器；异步 worker 必须使用本构造器。
+     */
+    public AsyncAgentFinalizer(BackgroundTaskRunner runner,
+                               @Nullable String expectedOwnerSessionId,
+                               AbortController expectedAbortController) {
+        if (runner == null) {
+            throw new IllegalArgumentException("runner 不能为 null");
+        }
+        if (expectedAbortController == null) {
+            throw new IllegalArgumentException("expectedAbortController 不能为 null");
+        }
+        this.runner = runner;
+        this.expectedOwnerSessionId = expectedOwnerSessionId;
+        this.expectedAbortController = expectedAbortController;
+        this.ownedMode = true;
+    }
+
+    /** 工厂方法：创建绑定代际所有权的 finalizer。 */
+    public static AsyncAgentFinalizer owned(BackgroundTaskRunner runner,
+                                            @Nullable String expectedOwnerSessionId,
+                                            AbortController expectedAbortController) {
+        return new AsyncAgentFinalizer(runner, expectedOwnerSessionId, expectedAbortController);
     }
 
     /**
      * 终态化入口 (completed / failed).
-     *
-     * @param taskId task id (= agentId.toString())
-     * @param result 非 null → completeAsyncAgent; null → failAsyncAgent("null result")
+     * 若本实例处于 owned 模式，自动走 {@link #finalizeOwned}，绝不降级到 unowned 方法。
      */
     public void finalize(String taskId, AsyncAgentResult result) {
+        if (ownedMode) {
+            finalizeOwned(taskId, result);
+            return;
+        }
         if (result == null) {
             log.info("AsyncAgentFinalizer: result=null, 走失败路径 task={}", taskId);
             runner.failAsyncAgent(taskId, "null result");
@@ -55,36 +84,58 @@ public final class AsyncAgentFinalizer {
     }
 
     /**
-     * [fix-toolcall-fault B] 失败终态路由 · 对齐 CC runAsyncAgentLifecycle catch →
-     * {@code failAsyncAgent(taskId, msg)} + 通知 {@code status:'failed'} / {@code error:msg}
-     * (agentToolUtils.ts:670-681)。
-     *
-     * <p><b>WHY 独立入口（而非复用 {@link #finalize}）</b>：{@code finalize} 对非 null result
-     * 一律走 {@code completeAsyncAgent}（写 COMPLETED）—— 失败的 async agent 会被掩成"完成"
-     * （CC 的失败通道是 {@code failAsyncAgent}，不是 complete）。失败必须落 FAILED 才能让父 Agent
-     * 看到 {@code <status>failed</status>} + error 文案。
-     *
-     * @param taskId task id (= agentId.toString())
-     * @param error  错误描述（写入 task.error + outputFile + 终态通知 failed 段）
+     * [Fix-Recovery-Finalizer] owned 终态化入口 (completed / failed)；代际/owner 不符返回 {@code false} 且零副作用。
+     */
+    public boolean finalizeOwned(String taskId, AsyncAgentResult result) {
+        requireOwned();
+        if (result == null) {
+            boolean failed = runner.failOwnedAsyncAgent(
+                taskId, expectedOwnerSessionId, expectedAbortController, "null result");
+            log.info("AsyncAgentFinalizer.finalizeOwned: result=null, 走失败路径 task={} transitioned={}",
+                taskId, failed);
+            return failed;
+        }
+        boolean completed = runner.completeOwnedAsyncAgent(
+            taskId, expectedOwnerSessionId, expectedAbortController, result);
+        log.info("AsyncAgentFinalizer.finalizeOwned: task={} transitioned={} summaryLen={} toolCount={} durationMs={} totalTokens={}",
+            taskId, completed, result.summary() != null ? result.summary().length() : 0,
+            result.totalToolUseCount(), result.totalDurationMs(), result.totalTokens());
+        return completed;
+    }
+
+    /**
+     * 失败终态路由 · 若本实例处于 owned 模式，自动走 {@link #finalizeFailedOwned}，绝不降级。
      */
     public void finalizeFailed(String taskId, String error) {
+        if (ownedMode) {
+            finalizeFailedOwned(taskId, error);
+            return;
+        }
         log.info("AsyncAgentFinalizer: 写入失败结果 task={} errLen={}",
             taskId, error != null ? error.length() : 0);
         runner.failAsyncAgent(taskId, error);
     }
 
     /**
-     * killed 三态路由 · 对齐 CC runAsyncAgentLifecycle AbortError 路径 (agentToolUtils.ts:640-668).
-     *
-     * <p>killAsyncAgent (CC killAsyncAgent) 原子推进 KILLED + enqueue killed 通知; 幂等
-     * (only-if-running 守卫, TaskStop 已置 killed 时短路). 部分结果 (CC extractPartialResult)
-     * 承载于 {@code result.summary()} 并经 2 参 killAsyncAgent 写入通知 {@code <result>} 段
-     * (CC LocalAgentTask.tsx:249 resultSection) — [S4-1 残差 ②] 收尾.
-     *
-     * @param taskId task id (= agentId.toString())
-     * @param result killed 结果 (summary = 部分结果文本)
+     * [Fix-Recovery-Finalizer] owned 失败终态路由；代际/owner 不符返回 {@code false} 且零副作用。
+     */
+    public boolean finalizeFailedOwned(String taskId, String error) {
+        requireOwned();
+        boolean failed = runner.failOwnedAsyncAgent(
+            taskId, expectedOwnerSessionId, expectedAbortController, error);
+        log.info("AsyncAgentFinalizer.finalizeFailedOwned: task={} transitioned={} errLen={}",
+            taskId, failed, error != null ? error.length() : 0);
+        return failed;
+    }
+
+    /**
+     * killed 三态路由 · 若本实例处于 owned 模式，自动走 {@link #finalizeKilledOwned}，绝不降级。
      */
     public void finalizeKilled(String taskId, AsyncAgentResult result) {
+        if (ownedMode) {
+            finalizeKilledOwned(taskId, result);
+            return;
+        }
         if (result == null) {
             log.info("AsyncAgentFinalizer.finalizeKilled: result=null, 走失败路径 task={}", taskId);
             runner.failAsyncAgent(taskId, "null result (killed path)");
@@ -94,6 +145,33 @@ public final class AsyncAgentFinalizer {
         log.info("AsyncAgentFinalizer.finalizeKilled: task={} killed={} partialLen={} totalTokens={}",
             taskId, killed, result.summary() != null ? result.summary().length() : 0,
             result.totalTokens());
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] owned killed 三态路由；代际/owner 不符返回 {@code false} 且零副作用。
+     */
+    public boolean finalizeKilledOwned(String taskId, AsyncAgentResult result) {
+        requireOwned();
+        if (result == null) {
+            boolean failed = runner.failOwnedAsyncAgent(
+                taskId, expectedOwnerSessionId, expectedAbortController, "null result (killed path)");
+            log.info("AsyncAgentFinalizer.finalizeKilledOwned: result=null, 走失败路径 task={} transitioned={}",
+                taskId, failed);
+            return failed;
+        }
+        boolean killed = runner.killOwnedAsyncAgent(
+            taskId, expectedOwnerSessionId, expectedAbortController, result);
+        log.info("AsyncAgentFinalizer.finalizeKilledOwned: task={} killed={} partialLen={} totalTokens={}",
+            taskId, killed, result.summary() != null ? result.summary().length() : 0,
+            result.totalTokens());
+        return killed;
+    }
+
+    private void requireOwned() {
+        if (!ownedMode || expectedAbortController == null) {
+            throw new IllegalStateException(
+                "AsyncAgentFinalizer is not bound to an owned generation (missing expectedAbortController)");
+        }
     }
 
     private static final Logger log = LoggerFactory.getLogger(AsyncAgentFinalizer.class);

@@ -80,7 +80,9 @@ class AutonomousAgentLoopWorkAbortTest {
                 Consumer<SubagentMessage> messageSink,
                 com.nexusai.application.agent.tool.AbortController abortControllerOverride,
                 com.nexusai.application.agent.tool.ToolUseContext parentTucOverride,
-                com.nexusai.application.agent.team.TeammateIdentity teammateIdentityOverride) {
+                com.nexusai.application.agent.team.TeammateIdentity teammateIdentityOverride,
+                String effortOverride,
+                com.nexusai.application.agent.permission.PermissionMode permissionModeOverride) {
             this.capturedSubagentType = subagentType;
             this.capturedAbort = abortControllerOverride;
             this.capturedLeaderParentTuc = parentTucOverride;

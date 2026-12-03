@@ -141,5 +141,105 @@ class TeammateMetaSidecarTest {
         assertThat(missingRoot.resolve("session-1")).as("不得凭空创建会话目录").doesNotExist();
         assertThat(AgentTranscript.metadataState(missingRoot, "session-1", "grace@team-b"))
             .isEqualTo(AgentTranscript.MetadataState.MISSING);
+        assertThat(spawner.getLastMetaPersistFailure())
+            .as("会话目录缺失时必须通过可观测失败字段暴露，不得静默伪成功")
+            .isNotNull()
+            .contains("grace@team-b");
+    }
+
+    @Test
+    @DisplayName("10 字段 MetaExtras 全量落盘 + 旧 4 键磁盘兼容 + 非对象 JSON 判 UNREADABLE")
+    void metaExtras_10FieldRoundTrip_andOld4KeyCompat_andNonObjectUnreadable() throws Exception {
+        SpawnInProcess.InProcessSpawnOutput out = spawner.spawnInProcessTeammate(
+            new SpawnInProcess.InProcessSpawnConfig(
+                "helen", "team-b", "inspect", "blue", true, "opus-test",
+                "code-reviewer", tempDir.toString(), null, "high", "acceptEdits", true),
+            new SpawnInProcess.SpawnContext("session-1", "tool-use-2"));
+        spawnedTaskIds.add(out.taskId());
+        assertThat(out.success()).isTrue();
+
+        AgentTranscript.MetaExtras extras = AgentTranscript.readMetaExtras(tempDir, "session-1", "helen@team-b");
+        assertThat(extras.agentType()).isEqualTo("code-reviewer");
+        assertThat(extras.taskKind()).isEqualTo("in_process_teammate");
+        assertThat(extras.name()).isEqualTo("helen");
+        assertThat(extras.teamName()).isEqualTo("team-b");
+        assertThat(extras.model()).isEqualTo("opus-test");
+        assertThat(extras.color()).isEqualTo("blue");
+        assertThat(extras.planModeRequired()).isTrue();
+        assertThat(extras.effort()).isEqualTo("high");
+        assertThat(extras.permissionMode()).isEqualTo("acceptEdits");
+        assertThat(extras.modePickedByPerson()).isTrue();
+
+        // writeMetadata 使用 "general-purpose" 不得覆写 teammate sidecar 原自定义 agentType 及扩展键
+        AgentTranscript.writeMetadata(tempDir, "session-1", "helen@team-b",
+            new AgentTranscript.AgentMetadata("general-purpose", null, "desc", tempDir.toString()));
+        AgentTranscript.MetaExtras afterWriteMeta = AgentTranscript.readMetaExtras(
+            tempDir, "session-1", "helen@team-b");
+        assertThat(afterWriteMeta.agentType()).isEqualTo("code-reviewer");
+        assertThat(afterWriteMeta.model()).isEqualTo("opus-test");
+        assertThat(afterWriteMeta.effort()).isEqualTo("high");
+
+        // writeMetaExtras 传入 null 身份键不得覆写既有 agentType/taskKind/name/teamName
+        boolean updated = AgentTranscript.writeMetaExtras(tempDir, "session-1", "helen@team-b",
+            new AgentTranscript.MetaExtras(null, null, null, null, "sonnet-next", "green",
+                false, "medium", "default", false));
+        assertThat(updated).isTrue();
+        AgentTranscript.MetaExtras preserved = AgentTranscript.readMetaExtras(tempDir, "session-1", "helen@team-b");
+        assertThat(preserved.agentType()).isEqualTo("code-reviewer");
+        assertThat(preserved.taskKind()).isEqualTo("in_process_teammate");
+        assertThat(preserved.name()).isEqualTo("helen");
+        assertThat(preserved.teamName()).isEqualTo("team-b");
+        assertThat(preserved.model()).isEqualTo("sonnet-next");
+
+        // 旧 4 键 .meta.json（含未知键）兼容读：缺失新键为 null
+        Path legacyMeta = metaPath("legacy", "team-b");
+        Files.createDirectories(legacyMeta.getParent());
+        Files.writeString(legacyMeta,
+            "{\"agentType\":\"Explore\",\"taskKind\":\"in_process_teammate\",\"name\":\"legacy\","
+                + "\"teamName\":\"team-b\",\"unknownFutureField\":123}");
+        assertThat(AgentTranscript.metadataState(tempDir, "session-1", "legacy@team-b"))
+            .isEqualTo(AgentTranscript.MetadataState.OK);
+        AgentTranscript.MetaExtras legacyExtras = AgentTranscript.readMetaExtras(
+            tempDir, "session-1", "legacy@team-b");
+        assertThat(legacyExtras.teammate()).isTrue();
+        assertThat(legacyExtras.agentType()).isEqualTo("Explore");
+        assertThat(legacyExtras.model()).isNull();
+        assertThat(legacyExtras.color()).isNull();
+        assertThat(legacyExtras.planModeRequired()).isNull();
+        assertThat(legacyExtras.effort()).isNull();
+        assertThat(legacyExtras.permissionMode()).isNull();
+        assertThat(legacyExtras.modePickedByPerson()).isNull();
+
+        // 非 ObjectNode（数组/数字/字符串）亦判 UNREADABLE
+        Path arrayMeta = metaPath("arr", "team-b");
+        Files.writeString(arrayMeta, "[1,2,3]");
+        assertThat(AgentTranscript.metadataState(tempDir, "session-1", "arr@team-b"))
+            .isEqualTo(AgentTranscript.MetadataState.UNREADABLE);
+    }
+
+    @Test
+    @DisplayName("持久化失败可见：损坏 sidecar 时 writeMetaExtras/writeTeammateMeta 返回 false 且告警回调可见、不覆写")
+    void corruptSidecar_writeFailsVisiblyWithoutOverwrite() throws Exception {
+        Path corrupt = metaPath("ivan", "team-b");
+        Files.createDirectories(corrupt.getParent());
+        Files.writeString(corrupt, "{broken-json");
+
+        List<String> warnings = new ArrayList<>();
+        spawner.setPersistenceWarningListener((agentId, reason) -> warnings.add(agentId + "|" + reason));
+
+        boolean directWritten = AgentTranscript.writeMetaExtras(tempDir, "session-1", "ivan@team-b",
+            new AgentTranscript.MetaExtras("general-purpose", "in_process_teammate", "ivan", "team-b",
+                "m1", "red", false, "low", "default", false));
+        assertThat(directWritten).isFalse();
+        assertThat(Files.readString(corrupt)).isEqualTo("{broken-json");
+
+        boolean metaOk = spawner.writeTeammateMeta("session-1",
+            new SpawnInProcess.InProcessSpawnConfig("ivan", "team-b", "work", "red", false, "m1",
+                "general-purpose", tempDir.toString(), null, "low", "default", false),
+            "ivan@team-b", "default", false);
+        assertThat(metaOk).isFalse();
+        assertThat(warnings).anyMatch(w -> w.startsWith("ivan@team-b|"));
+        assertThat(spawner.getLastMetaPersistFailure()).contains("ivan@team-b");
+        assertThat(Files.readString(corrupt)).isEqualTo("{broken-json");
     }
 }

@@ -8,6 +8,7 @@ import com.nexusai.application.agent.subagent.AgentTranscript;
 import com.nexusai.application.agent.subagent.AutonomousAgentLoop;
 import com.nexusai.application.agent.subagent.ResumeQuota;
 import com.nexusai.application.agent.subagent.ResumeService;
+import com.nexusai.application.agent.tasks.NotificationQueue;
 import com.nexusai.application.agent.tasks.SdkEventQueue;
 import com.nexusai.application.agent.tasks.TaskFrameworkService;
 import com.nexusai.application.agent.tasks.TaskService;
@@ -16,6 +17,7 @@ import com.nexusai.application.agent.tool.ToolUseContext;
 import com.nexusai.application.agent.tool.impl.SubagentExecutor;
 import com.nexusai.common.SessionKeys;
 import com.nexusai.infra.util.AbortControllerFactory;
+import com.nexusai.repository.session.entity.SessionRecord;
 import com.nexusai.repository.session.mapper.SessionMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,7 +30,13 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -105,11 +113,27 @@ public class SpawnInProcess {
      */
     @Autowired(required = false) private ResumeQuota resumeQuota;
 
+    /** [Fix-Lifecycle] 受信终态通知队列（复用现有 NotificationQueue，生产注入给每个 teammate loop）。 */
+    @Autowired(required = false) private NotificationQueue notificationQueue;
+    @Autowired(required = false) private com.nexusai.application.agent.compact.AutoCompactor autoCompactor;
+    @Autowired(required = false) private com.nexusai.application.agent.compact.CompactThresholdSystem compactThresholdSystem;
+    @Autowired(required = false) private com.nexusai.application.agent.permission.hook.HookRegistry hookRegistry;
+
+    /** 允许从 sidecar 恢复的非 bypass 权限模式白名单 · 对齐 CC Bs 守卫。 */
+    private static final Set<String> RESUMABLE_PERMISSION_MODES =
+        Set.of("default", "acceptEdits", "plan", "dontAsk", "auto");
+
     /**
      * [B1 meta] 会话目录解析缝 · 生产 = {@link ResumeService#resolveSessionDir}，
      * 单测可注入临时目录（⛔ 不写用户真实 config home）。
      */
     private volatile Function<String, Path> sessionDirResolver = ResumeService::resolveSessionDir;
+
+    /** 最近一次 sidecar 持久化失败详情（实例字段，非 static；对调用方/诊断可见）。 */
+    private volatile String lastMetaPersistFailure;
+
+    /** 可选 sidecar 持久化失败告警监听器（非 static，便于调用方/测试观测失败而非静默吞错）。 */
+    private volatile BiConsumer<String, String> persistenceWarningListener;
 
     /**
      * 测试/接线用构造器：注入 TaskFrameworkService（BackgroundTask 状态层）。
@@ -187,10 +211,53 @@ public class SpawnInProcess {
         this.resumeQuota = resumeQuota;
     }
 
+    /** 测试/接线用 setter（notificationQueue · 受信 teammate_terminated 通道）。 */
+    public void setNotificationQueue(NotificationQueue notificationQueue) {
+        this.notificationQueue = notificationQueue;
+    }
+
+    /**
+     * [Fix-Lifecycle] JVM 退出钩子：仅中止全部活跃 teammate 的内存生命周期控制器，
+     * 绝不删除任何持久化会话的磁盘 team 目录（JVM 多会话铁律）。
+     */
+    @jakarta.annotation.PreDestroy
+    public void shutdownActiveTeammatesOnJvmExit() {
+        InProcessTeammateTaskRegistry r = this.registry;
+        if (r == null) {
+            return;
+        }
+        int aborted = 0;
+        for (AutonomousAgentLoop loop : r.listLoops()) {
+            if (loop == null) continue;
+            try {
+                InProcessTeammateTaskState st = loop.taskState();
+                if (st != null && st.abortController() != null) {
+                    st.abortController().abort();
+                    aborted++;
+                }
+            } catch (Exception e) {
+                log.warn("[SpawnInProcess] @PreDestroy abort teammate 异常: {}", e.toString());
+            }
+        }
+        if (aborted > 0) {
+            log.info("[SpawnInProcess] @PreDestroy 已中止 {} 个活跃 teammate 内存线程（未删任何磁盘目录）", aborted);
+        }
+    }
+
     /** 测试/接线用 setter（会话目录解析缝 · meta sidecar 落盘位置）. */
     public void setSessionDirResolver(Function<String, Path> sessionDirResolver) {
         this.sessionDirResolver = sessionDirResolver != null
             ? sessionDirResolver : ResumeService::resolveSessionDir;
+    }
+
+    /** 最近一次 sidecar 持久化失败说明（成功写入后清空为 null）。 */
+    public String getLastMetaPersistFailure() {
+        return lastMetaPersistFailure;
+    }
+
+    /** 注册 sidecar 持久化失败告警监听器（agentId, reason）。 */
+    public void setPersistenceWarningListener(BiConsumer<String, String> listener) {
+        this.persistenceWarningListener = listener;
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -215,21 +282,28 @@ public class SpawnInProcess {
         /**
          * [B3 重拉] 从 transcript 读出的历史（teammate 重拉时非空）· 对齐 CC
          * {@code spawnInProcessTeammate({resumableAgentId, resumeMessages})}。
-         * null / 空 = 首次 spawn（或 {@code (no prior transcript)} 重拉）。
+         * null = 首次 spawn；非 null（可为空列表）= resume 重拉。
          */
-        java.util.List<AgentMessage> resumeMessages
+        java.util.List<AgentMessage> resumeMessages,
+        /** 绝对 effort 档位（可空；忽略相对档 lower/higher）。 */
+        String effort,
+        /** 恢复/显式指定的非 bypass 权限模式（可空 → 按 leaderMode 经 d() 推导）。 */
+        String permissionMode,
+        /** 是否由用户显式选择的权限模式（仅当 permissionMode 有效恢复时保留）。 */
+        boolean modePickedByPerson
     ) {
         /**
-         * 8 参便捷构造器 · 原有调用点（首次 spawn）不带历史（最小改动，非兼容壳）。
+         * 8 参首次 spawn 便利构造器（以正确初启默认值派生）。
          */
         public InProcessSpawnConfig(String name, String teamName, String prompt, String color,
                                     boolean planModeRequired, String model, String agentType,
                                     String cwd) {
-            this(name, teamName, prompt, color, planModeRequired, model, agentType, cwd, null);
+            this(name, teamName, prompt, color, planModeRequired, model, agentType, cwd,
+                null, null, null, false);
         }
 
         /**
-         * 6 参便捷构造器 · 既有测试/调用点缺省 agentType/cwd=null（最小改动，非兼容壳）。
+         * 6 参首次 spawn 便利构造器（缺省 agentType/cwd=null）。
          */
         public InProcessSpawnConfig(String name, String teamName, String prompt, String color,
                                     boolean planModeRequired, String model) {
@@ -254,8 +328,23 @@ public class SpawnInProcess {
         String agentId,
         String taskId,
         AbortControllerFactory.AbortControllerRef abortController,
-        String error
-    ) {}
+        String error,
+        String failureCode,
+        com.nexusai.application.agent.subagent.StrandedRetryClass retryClass
+    ) {
+        /** 5 参兼容构造：仅服务既有外部/测试构造点；失败严格默认 TERMINAL（绝不降级为可重试）。 */
+        public InProcessSpawnOutput(
+            boolean success,
+            String agentId,
+            String taskId,
+            AbortControllerFactory.AbortControllerRef abortController,
+            String error
+        ) {
+            this(success, agentId, taskId, abortController, error,
+                success ? null : "resume_failed",
+                success ? null : com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+        }
+    }
 
     // ════════════════════════════════════════════════════════════════════
     // spawnInProcessTeammate
@@ -286,51 +375,293 @@ public class SpawnInProcess {
     /** CC {@code u(i)} 的清洗正则（连续非法段 → 单个 '-'）。 */
     private static final Pattern INVALID_NAME_CHARS = Pattern.compile("[^A-Za-z0-9_-]+");
 
-    /** 名字分配结果（{@code rejectedReason} 非 null ⇒ 不可注册，spawn 失败）。 */
-    record TeammateNameAllocation(String name, String rejectedReason) {}
+    /** 撞名自动递增后缀上限（防极端异常死循环）。 */
+    private static final int MAX_NAME_SUFFIX_ATTEMPTS = 10_000;
 
-    /** 名字冲突时的统一拒绝文案（[批单 D4] 不再自动追加 -2 后缀，由调用方提示用户更换名字）。 */
-    private static final String NAME_ALREADY_IN_USE_REASON = "name already in use, choose another name";
+    /** 按 ownerSessionId 隔离的并发 spawn/resume 在途名字预留表（实例级，无全 JVM 全局锁）。 */
+    private final ConcurrentHashMap<String, Set<String>> inflightNamesByOwner = new ConcurrentHashMap<>();
 
-    /**
-     * 校验并规范化 teammate 名字（[批单 D4] 删除 -2/-3 自动改名逻辑）：
-     * <ul>
-     *   <li>保留名 / agent id 形 / session id 形 ⇒ 直接拒绝（不改名绕过）。</li>
-     *   <li>名字已被活代理占用 ⇒ 直接返回冲突错误（{@value #NAME_ALREADY_IN_USE_REASON}），不再自动加 -2 后缀。</li>
-     *   <li>首次合法且未占用 ⇒ 保留规范化原名，不影响正常首次命名与按 agentId 的 resume。</li>
-     * </ul>
-     *
-     * <p>纯查询：只读注册表，不写任何映射（写点在 {@link #registerTeammateIdentity}，
-     * 保证 spawn 中途失败不残留注册）。
-     */
-    private TeammateNameAllocation allocateTeammateName(String ownerSessionId, String requestedName) {
-        String rejection = AgentNameRegistry.registrationRejectionReason(requestedName);
-        if (rejection != null) {
-            return new TeammateNameAllocation(requestedName, rejection);
+    /** 名字分配与在途预留结果（{@code rejectedReason} 非 null ⇒ 不可注册，spawn 失败）。 */
+    record TeammateNameAllocation(
+        String name,
+        String reservedNormKey,
+        String rejectedReason,
+        String failureCode,
+        com.nexusai.application.agent.subagent.StrandedRetryClass retryClass
+    ) {
+        static TeammateNameAllocation ok(String name, String reservedNormKey) {
+            return new TeammateNameAllocation(name, reservedNormKey, null, null, null);
         }
-        if (agentNameRegistry == null) {
-            // 无注册表（单测直构）⇒ 无撞名可言，保持原名。
-            return new TeammateNameAllocation(requestedName, null);
+
+        static TeammateNameAllocation rejected(
+                String name, String reason, String failureCode,
+                com.nexusai.application.agent.subagent.StrandedRetryClass retryClass) {
+            return new TeammateNameAllocation(name, null, reason, failureCode,
+                retryClass != null ? retryClass
+                    : com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
         }
-        String candidate = autoNameBase(requestedName);
-        if (candidate.isEmpty()) {
-            candidate = "agent";
-        }
-        String candidateRejection = AgentNameRegistry.registrationRejectionReason(candidate);
-        if (candidateRejection != null) {
-            return new TeammateNameAllocation(requestedName, candidateRejection);
-        }
-        if (agentNameRegistry.resolveActiveEntry(ownerSessionId, candidate) != null) {
-            return new TeammateNameAllocation(requestedName, NAME_ALREADY_IN_USE_REASON);
-        }
-        return new TeammateNameAllocation(candidate, null);
     }
 
-    /** 换名副本（record 不可变）· 自动改名后让下游 identity / meta / members 用真名。 */
+    private static boolean containsControlChars(String s) {
+        if (s == null) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch < 0x20 || ch == 0x7F || Character.isISOControl(ch)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String formatSuffixedCandidate(String base, int suffix) {
+        String suffixStr = "-" + suffix;
+        int maxBaseLen = 64 - suffixStr.length();
+        String truncated = base.length() > maxBaseLen ? base.substring(0, maxBaseLen) : base;
+        return truncated + suffixStr;
+    }
+
+    private static String normalizeInflightKey(String name) {
+        return com.nexusai.application.agent.messaging.PeerAddressing.normalizeName(name);
+    }
+
+    private boolean hasLiveLoopForOwner(String ownerSessionId, String candidateAgentId) {
+        if (candidateAgentId == null || candidateAgentId.isBlank() || registry == null) {
+            return false;
+        }
+        return registry.findByAgentId(candidateAgentId)
+            .filter(loop -> loop.taskState() != null && loop.taskState().identity() != null
+                && ownerSessionId.equals(loop.taskState().identity().parentSessionId()))
+            .filter(loop -> !loop.isAborted()
+                && (taskFrameworkService == null || loop.isRunningInProcessTeammate()))
+            .isPresent();
+    }
+
+    private void releaseInflightName(String ownerSessionId, String reservedNormKey) {
+        if (ownerSessionId == null || ownerSessionId.isBlank()
+                || reservedNormKey == null || reservedNormKey.isBlank()) {
+            return;
+        }
+        inflightNamesByOwner.computeIfPresent(ownerSessionId, (k, active) -> {
+            active.remove(reservedNormKey);
+            return active.isEmpty() ? null : active;
+        });
+    }
+
+    private Set<String> collectTeamMemberNamesLower(String teamName) {
+        Set<String> occupied = new HashSet<>();
+        if (teamHelpers != null && teamName != null && !teamName.isBlank()) {
+            for (String member : teamHelpers.listMemberNames(teamName)) {
+                if (member != null && !member.isBlank()) {
+                    occupied.add(member.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return occupied;
+    }
+
+    /**
+     * 原子分配并预留 teammate 名字（对齐 CC {@code oe}/{@code SUi} 与 {@code Bs}）：
+     * <ul>
+     *   <li>空白 / 控制字符 / 保留名（main/team-lead/user/system 任意拼写）/ agent-id 形 / session-id UUID 形 / 非法格式 ⇒ 硬拒（绝不靠 -2 绕过）。</li>
+     *   <li>{@code isResume == true}（真 resume，含历史缺失降级 resume）：绝不因 {@code team.members} 历史条目改名；若被同会话活体/在途占用则硬拒，保原名与原 agentId。</li>
+     *   <li>{@code isResume == false}（新 spawn）：在同 {@code ownerSessionId} 原子临界区内综合校验磁盘 {@code team.members}（大小写不敏感）、{@code agentNameRegistry}、活体 loop 与在途预留表，撞名时自动分配 {@code base-2}/{@code base-3}… 并完成在途预留（释放前确保磁盘/注册表/loop 全部落位或回滚），并发双 spawn 恒唯一。</li>
+     * </ul>
+     */
+    private TeammateNameAllocation allocateAndReserveTeammateName(
+            String ownerSessionId, String teamName, String requestedName, boolean isResume) {
+        if (requestedName == null || requestedName.isBlank()) {
+            return TeammateNameAllocation.rejected(requestedName, "name is required",
+                "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+        }
+        if (containsControlChars(requestedName)) {
+            return TeammateNameAllocation.rejected(requestedName,
+                "control characters are not allowed in agent names",
+                "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+        }
+        String rejection = AgentNameRegistry.registrationRejectionReason(requestedName);
+        if (rejection != null) {
+            return TeammateNameAllocation.rejected(requestedName, rejection,
+                "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+        }
+        String base = autoNameBase(requestedName);
+        String baseRejection = AgentNameRegistry.registrationRejectionReason(base);
+        if (baseRejection != null) {
+            return TeammateNameAllocation.rejected(requestedName, baseRejection,
+                "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+        }
+        if (!AgentNameRegistry.isValidAgentName(base)) {
+            return TeammateNameAllocation.rejected(requestedName, AgentNameRegistry.NAME_FORMAT_HINT,
+                "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+        }
+
+        if (isResume) {
+            String normBase = normalizeInflightKey(base);
+            String expectedAgentId = formatAgentId(base, teamName);
+            String[] rejectHolder = {null};
+            String[] codeHolder = {null};
+            com.nexusai.application.agent.subagent.StrandedRetryClass[] retryHolder = {null};
+            inflightNamesByOwner.compute(ownerSessionId, (k, existing) -> {
+                Set<String> active = existing != null ? existing : new HashSet<>();
+                if (active.contains(normBase)) {
+                    rejectHolder[0] = "name \"" + base + "\" is already being resumed; concurrent resume in progress";
+                    codeHolder[0] = "in_progress";
+                    retryHolder[0] = com.nexusai.application.agent.subagent.StrandedRetryClass.IN_PROGRESS;
+                    return existing;
+                }
+                if (registry != null) {
+                    AutonomousAgentLoop existingLoop = registry.findByAgentId(expectedAgentId)
+                        .filter(loop -> loop.taskState() != null && loop.taskState().identity() != null
+                            && ownerSessionId.equals(loop.taskState().identity().parentSessionId()))
+                        .orElse(null);
+                    if (existingLoop != null) {
+                        if (existingLoop.isAborted()) {
+                            rejectHolder[0] = "teammate \"" + expectedAgentId + "\" is still stopping";
+                            codeHolder[0] = "still_stopping";
+                            retryHolder[0] = com.nexusai.application.agent.subagent.StrandedRetryClass.STILL_STOPPING;
+                            return existing;
+                        }
+                        if (taskFrameworkService == null || existingLoop.isRunningInProcessTeammate()) {
+                            rejectHolder[0] = "name \"" + base + "\" is already occupied; refusing to spawn a renamed duplicate";
+                            codeHolder[0] = "in_progress";
+                            retryHolder[0] = com.nexusai.application.agent.subagent.StrandedRetryClass.IN_PROGRESS;
+                            return existing;
+                        }
+                    }
+                }
+                if (agentNameRegistry != null) {
+                    AgentNameRegistry.AgentNameEntry activeEntry =
+                        agentNameRegistry.resolveActiveEntry(ownerSessionId, base);
+                    if (activeEntry != null) {
+                        if (expectedAgentId.equalsIgnoreCase(activeEntry.agentId())) {
+                            rejectHolder[0] = "name \"" + base + "\" is already occupied; refusing to spawn a renamed duplicate";
+                            codeHolder[0] = "in_progress";
+                            retryHolder[0] = com.nexusai.application.agent.subagent.StrandedRetryClass.IN_PROGRESS;
+                        } else {
+                            rejectHolder[0] = "name \"" + base + "\" is already occupied by \""
+                                + activeEntry.agentId() + "\"; refusing to spawn a renamed duplicate";
+                            codeHolder[0] = "name_conflict";
+                            retryHolder[0] = com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL;
+                        }
+                        return existing;
+                    }
+                }
+                active.add(normBase);
+                return active;
+            });
+            if (rejectHolder[0] != null) {
+                return TeammateNameAllocation.rejected(base, rejectHolder[0], codeHolder[0], retryHolder[0]);
+            }
+            return TeammateNameAllocation.ok(base, normBase);
+        }
+
+        Set<String> occupiedTeamMembers = collectTeamMemberNamesLower(teamName);
+        for (int attempt = 0; attempt < 32; attempt++) {
+            String[] chosen = {null, null};
+            inflightNamesByOwner.compute(ownerSessionId, (k, existing) -> {
+                Set<String> active = existing != null ? existing : new HashSet<>();
+                for (int suffix = 1; suffix <= MAX_NAME_SUFFIX_ATTEMPTS; suffix++) {
+                    String candidate = (suffix == 1) ? base : formatSuffixedCandidate(base, suffix);
+                    if (AgentNameRegistry.registrationRejectionReason(candidate) != null
+                            || !AgentNameRegistry.isValidAgentName(candidate)) {
+                        continue;
+                    }
+                    String lower = candidate.toLowerCase(Locale.ROOT);
+                    String norm = normalizeInflightKey(candidate);
+                    if (occupiedTeamMembers.contains(lower) || active.contains(norm)) {
+                        continue;
+                    }
+                    if (agentNameRegistry != null
+                            && agentNameRegistry.resolveActiveEntry(ownerSessionId, candidate) != null) {
+                        continue;
+                    }
+                    if (hasLiveLoopForOwner(ownerSessionId, formatAgentId(candidate, teamName))) {
+                        continue;
+                    }
+                    active.add(norm);
+                    chosen[0] = candidate;
+                    chosen[1] = norm;
+                    return active;
+                }
+                return existing;
+            });
+
+            if (chosen[0] == null) {
+                return TeammateNameAllocation.rejected(requestedName,
+                    "no available suffixed teammate name for \"" + base + "\"",
+                    "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+            }
+
+            // 预留后复查磁盘名册（消除 pre-read 与 compute 之间的极窄落盘窗口）
+            if (teamHelpers != null && teamName != null && !teamName.isBlank()) {
+                Set<String> refreshed = collectTeamMemberNamesLower(teamName);
+                if (refreshed.contains(chosen[0].toLowerCase(Locale.ROOT))) {
+                    occupiedTeamMembers.addAll(refreshed);
+                    releaseInflightName(ownerSessionId, chosen[1]);
+                    continue;
+                }
+            }
+            return TeammateNameAllocation.ok(chosen[0], chosen[1]);
+        }
+        return TeammateNameAllocation.rejected(requestedName,
+            "failed to reserve unique teammate name after retries",
+            "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+    }
+
+    /** 换名副本（record 不可变）· 必须显式保真全部 12 字段，不得丢 effort/permissionMode/modePickedByPerson。 */
     static InProcessSpawnConfig copyWithName(InProcessSpawnConfig config, String name) {
         return new InProcessSpawnConfig(name, config.teamName(), config.prompt(), config.color(),
             config.planModeRequired(), config.model(), config.agentType(), config.cwd(),
-            config.resumeMessages());
+            config.resumeMessages(), config.effort(), config.permissionMode(),
+            config.modePickedByPerson());
+    }
+
+    /**
+     * CC 2.1.334 {@code d(leaderMode, planModeRequired)} 权限继承推导（exe 392,330,900..392,330,980）：
+     * {@code if (planModeRequired) return "plan"; if ("plan".equals(leaderMode) || "dontAsk".equals(leaderMode)) return "default"; return leaderMode ?? "default";}
+     */
+    public static String deriveInheritedPermissionMode(String leaderMode, boolean planModeRequired) {
+        if (planModeRequired) {
+            return "plan";
+        }
+        if ("plan".equals(leaderMode) || "dontAsk".equals(leaderMode)) {
+            return "default";
+        }
+        return (leaderMode == null || leaderMode.isBlank()) ? "default" : leaderMode.trim();
+    }
+
+    /** 仅保留绝对 effort 档位（忽略 relative "lower"/"higher"）。 */
+    public static String normalizeAbsoluteEffort(String effort) {
+        if (effort == null || effort.isBlank()) {
+            return null;
+        }
+        String trimmed = effort.trim();
+        if ("lower".equalsIgnoreCase(trimmed) || "higher".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        return trimmed;
+    }
+
+    /** 按显式 parentSessionId 解析当前 leader 会话生效权限模式（无全局状态；缺省 "default"）。 */
+    String resolveLeaderPermissionMode(String parentSessionId) {
+        if (sessionMapper == null || parentSessionId == null || parentSessionId.isBlank()
+                || SessionKeys.isNoSession(parentSessionId)) {
+            return "default";
+        }
+        try {
+            SessionRecord record = sessionMapper.selectOneById(parentSessionId);
+            if (record == null) {
+                return "default";
+            }
+            String literal = SessionPermissionOverlay.effectiveModeCcLiteral(
+                record.getSessionPermissionRules(), record.getPermissionMode());
+            return (literal != null && !literal.isBlank()) ? literal.trim() : "default";
+        } catch (Exception e) {
+            log.warn("[spawnInProcessTeammate] 读取 leader 会话权限模式失败 session={}: {}",
+                parentSessionId, e.getMessage());
+            return "default";
+        }
     }
 
     /**
@@ -363,6 +694,20 @@ public class SpawnInProcess {
      * @return SpawnOutput（success/agentId/taskId/abortController/teammateContext）
      */
     public InProcessSpawnOutput spawnInProcessTeammate(InProcessSpawnConfig config, SpawnContext context) {
+        return spawnOrResume(config, context, false);
+    }
+
+    /**
+     * Resume 一个已结束的 in-process teammate（对齐 CC {@code resumeInProcessTeammate}）：
+     * 复用与 {@link #spawnInProcessTeammate} 完全一致的 Leader 会话校验、D3 + owner 前置硬门、
+     * 锁内 owner 占位与 12 字段初始化路径，但显式标定 {@code isResume=true}，绝不因 {@code team.members}
+     * 历史条目而自动追加 {@code -2} 后缀造副本（即使历史缺失降级 resume 亦保原名与原 agentId）。
+     */
+    public InProcessSpawnOutput resumeInProcessTeammate(InProcessSpawnConfig config, SpawnContext context) {
+        return spawnOrResume(config, context, true);
+    }
+
+    private InProcessSpawnOutput spawnOrResume(InProcessSpawnConfig config, SpawnContext context, boolean isResume) {
         // parentSessionId = Leader's session（CC :125 getSessionId）
         // ── [fail-loud · 2026-09-22 用户裁定] 取不到 Leader 真实会话键 ⇒ 直接抛，⛔ 不回落 ──
         // WHY（改前缺陷 · 已读码复核）: 改前本行是
@@ -385,53 +730,159 @@ public class SpawnInProcess {
         //   workflow worker / standalone fork 子代理）仍走 SessionKeys.NO_SESSION + CwdResolution 命名出口。
         String parentSessionId = requireLeaderSessionId(context, config);
 
-        // ── [批单 D4] 校验名字合法性与唯一性：冲突不再自动追加 -2 后缀，直接返回明确错误 ──
-        TeammateNameAllocation allocation = allocateTeammateName(parentSessionId, config.name());
-        if (allocation.rejectedReason() != null) {
-            String failedAgentId = formatAgentId(config.name(), config.teamName());
-            boolean isNameConflict = NAME_ALREADY_IN_USE_REASON.equals(allocation.rejectedReason());
-            String errorMsg = isNameConflict
-                ? "Teammate name \"" + config.name() + "\" is already in use, choose another name."
-                : "Teammate name \"" + config.name() + "\" cannot be registered: "
-                    + allocation.rejectedReason();
-            log.warn("[spawnInProcessTeammate] 拒绝 spawn {}: {}", failedAgentId, errorMsg);
-            return new InProcessSpawnOutput(false, failedAgentId, null, null, errorMsg);
-        }
-        if (!allocation.name().equals(config.name())) {
-            config = copyWithName(config, allocation.name());
-        }
-        String agentId = formatAgentId(config.name(), config.teamName());
-        String taskId = generateTaskId();
-        log.info("[spawnInProcessTeammate] Spawning {} (taskId: {})", agentId, taskId);
-
-        // ── [B3 配额门] 会话级并发槽 · 对齐 CC 启动门 {@code Ar}（偏移 334098803）——
-        //   {@code if (getConcurrentSubagents() >= Tr()) return "Concurrent subagent limit reached..."}。
-        //   满 → 直接拒（⛔ 不排队）；槽句柄在成功后交 registry，由终态逐出管线释放（只释放一次）。
-        ResumeQuota.Release quotaSlot = null;
-        if (resumeQuota != null) {
-            quotaSlot = resumeQuota.tryAcquire(parentSessionId);
-            if (quotaSlot == null) {
-                String limitText = ResumeQuota.concurrentLimitText(resumeQuota.max());
-                log.warn("[spawnInProcessTeammate] 并发槽已满，拒绝 spawn {} (taskId={}) session={} "
-                    + "occupied={}/{}（CC subagent_concurrency_cap，不排队）", agentId, taskId,
-                    parentSessionId, resumeQuota.inUse(parentSessionId), resumeQuota.max());
-                return new InProcessSpawnOutput(false, agentId, taskId, null, limitText);
+        // ── [Fix-Recovery D1] 复用 NotificationQueue 精确 owner 关闭/可取消 dispatch lease，
+        //   与 SessionService.delete -> closeSessionForTaskNotifications 严格线性化：
+        //   - 关闭先赢：拒绝注册与起线程，仅回滚本次资源到原状态，0 loop / 0 task / 0 roster / 0 meta / 0 Provider；
+        //   - 启动先赢：已注册实例可被 onSessionClose 精确按本次 taskId 中止并逐出，绝不误杀后来同 agentId 实例、绝不毁旧历史。
+        final Object startupLock = new Object();
+        final AtomicBoolean cancelledBySessionClose = new AtomicBoolean(false);
+        final AtomicReference<AutonomousAgentLoop> startedLoopRef = new AtomicReference<>();
+        final AtomicReference<String> startedTaskIdRef = new AtomicReference<>();
+        final AtomicReference<AbortControllerFactory.AbortControllerRef> createdAcRef = new AtomicReference<>();
+        AutoCloseable sessionCloseLease = null;
+        if (notificationQueue != null) {
+            sessionCloseLease = notificationQueue.registerActiveTaskNotificationDispatch(parentSessionId, () -> {
+                AutonomousAgentLoop loopToTerminate;
+                String tidToEvict;
+                AbortControllerFactory.AbortControllerRef acToAbort = null;
+                synchronized (startupLock) {
+                    cancelledBySessionClose.set(true);
+                    loopToTerminate = startedLoopRef.get();
+                    tidToEvict = startedTaskIdRef.get();
+                    if (loopToTerminate == null) {
+                        acToAbort = createdAcRef.get();
+                    }
+                }
+                if (loopToTerminate != null) {
+                    try {
+                        loopToTerminate.terminateForSessionCleanup();
+                    } catch (Exception e) {
+                        log.warn("[spawnInProcessTeammate] 会话关闭中止在途 teammate 异常 taskId={}: {}",
+                            tidToEvict, e.toString());
+                    }
+                    if (tidToEvict != null) {
+                        try {
+                            registry().evictTerminalTask(tidToEvict);
+                        } catch (Exception e) {
+                            log.warn("[spawnInProcessTeammate] 会话关闭逐出在途 teammate 异常 taskId={}: {}",
+                                tidToEvict, e.toString());
+                        }
+                    }
+                } else if (acToAbort != null) {
+                    try {
+                        acToAbort.abort();
+                    } catch (Exception ignore) {
+                        // best-effort abort before runner start
+                    }
+                }
+            });
+            if (sessionCloseLease == null) {
+                String failedAgentId = formatAgentId(config.name(), config.teamName());
+                log.warn("[spawnInProcessTeammate] 拒绝 {} {} (owner 会话已关闭): session={}",
+                    isResume ? "resume" : "spawn", failedAgentId, parentSessionId);
+                return new InProcessSpawnOutput(false, failedAgentId, null, null,
+                    "Cannot spawn teammate: owner session is closed.",
+                    "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
             }
         }
-        boolean quotaHandedOff = false;
-        boolean placeholderWritten = false;
-        long placeholderJoinedAt = -1L;
-        boolean identityRegistered = false;
-        boolean taskRegistered = false;
-        boolean spawnStarted = false;
-        AbortControllerFactory.AbortControllerRef abortController = null;
-        Path metaPath = resolveTeammateMetaPath(parentSessionId, agentId);
-        boolean metaExistedBefore = metaPath != null && java.nio.file.Files.exists(metaPath);
 
         try {
-            // 独立 AbortController（不受 leader 中断，CC :122）
-            final AbortControllerFactory.AbortControllerRef ac = AbortControllerFactory.create();
-            abortController = ac;
+            // ── [D3 + owner 前置硬门] team 不存在或 leadSessionId 不属于 parentSessionId → 早拒（零副作用）──
+            if (teamHelpers != null) {
+                if (config.teamName() == null || config.teamName().isBlank()
+                        || !teamHelpers.teamExists(config.teamName())) {
+                    String failedAgentId = formatAgentId(config.name(), config.teamName());
+                    String errorMsg = "Cannot spawn teammate: team \"" + config.teamName() + "\" does not exist.";
+                    log.warn("[spawnInProcessTeammate] 拒绝 spawn {} (D3 team 不存在): {}", failedAgentId, errorMsg);
+                    return new InProcessSpawnOutput(false, failedAgentId, null, null, errorMsg,
+                        "team_missing", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+                }
+                String actualLeadSessionId = teamHelpers.leadSessionId(config.teamName());
+                if (actualLeadSessionId == null || actualLeadSessionId.isBlank()
+                        || !parentSessionId.equals(actualLeadSessionId)) {
+                    String failedAgentId = formatAgentId(config.name(), config.teamName());
+                    String errorMsg = "Cannot spawn teammate: team \"" + config.teamName()
+                        + "\" is not owned by this session.";
+                    log.warn("[spawnInProcessTeammate] 拒绝 spawn {} (team owner 不匹配): team={}",
+                        failedAgentId, config.teamName());
+                    return new InProcessSpawnOutput(false, failedAgentId, null, null, errorMsg,
+                        "owner_mismatch", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+                }
+            }
+
+            if (cancelledBySessionClose.get() || isOwnerSessionClosed(parentSessionId)) {
+                String failedAgentId = formatAgentId(config.name(), config.teamName());
+                log.warn("[spawnInProcessTeammate] 拒绝 {} {} (owner 会话在校验期关闭): session={}",
+                    isResume ? "resume" : "spawn", failedAgentId, parentSessionId);
+                return new InProcessSpawnOutput(false, failedAgentId, null, null,
+                    "Cannot spawn teammate: owner session is closed.",
+                    "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+            }
+
+            // ── [Fix-Hop-Name] 原子校验/分配并预留名字：新 spawn 撞名自动 -2/-3，真 resume 保原名不造副本 ──
+            TeammateNameAllocation allocation = allocateAndReserveTeammateName(
+                parentSessionId, config.teamName(), config.name(), isResume);
+            if (allocation.rejectedReason() != null) {
+                String failedAgentId = formatAgentId(config.name(), config.teamName());
+                String errorMsg = "Teammate name \"" + config.name() + "\" cannot be registered: "
+                    + allocation.rejectedReason();
+                log.warn("[spawnInProcessTeammate] 拒绝 {} {}: {}",
+                    isResume ? "resume" : "spawn", failedAgentId, errorMsg);
+                return new InProcessSpawnOutput(false, failedAgentId, null, null, errorMsg,
+                    allocation.failureCode() != null ? allocation.failureCode() : "name_conflict",
+                    allocation.retryClass() != null ? allocation.retryClass()
+                        : com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+            }
+            final String reservedNormKey = allocation.reservedNormKey();
+            if (!allocation.name().equals(config.name())) {
+                config = copyWithName(config, allocation.name());
+            }
+            String agentId = formatAgentId(config.name(), config.teamName());
+            String taskId = generateTaskId();
+            log.info("[spawnInProcessTeammate] {} {} (taskId: {})",
+                isResume ? "Resuming" : "Spawning", agentId, taskId);
+
+            // ── [B3 配额门] 会话级并发槽 · 对齐 CC 启动门 {@code Ar}（偏移 334098803）——
+            //   {@code if (getConcurrentSubagents() >= Tr()) return "Concurrent subagent limit reached..."}。
+            //   满 → 直接拒（⛔ 不排队）；槽句柄在成功后交 registry，由终态逐出管线释放（只释放一次）。
+            ResumeQuota.Release quotaSlot = null;
+            boolean quotaHandedOff = false;
+            boolean placeholderWritten = false;
+            long placeholderJoinedAt = -1L;
+            boolean identityRegistered = false;
+            boolean taskRegistered = false;
+            boolean spawnStarted = false;
+            AbortControllerFactory.AbortControllerRef abortController = null;
+            Path metaPath = resolveTeammateMetaPath(parentSessionId, agentId);
+            boolean metaExistedBefore = metaPath != null && java.nio.file.Files.exists(metaPath);
+
+            try {
+                if (cancelledBySessionClose.get() || isOwnerSessionClosed(parentSessionId)) {
+                    return new InProcessSpawnOutput(false, agentId, taskId, null,
+                        "Cannot spawn teammate: owner session is closed.",
+                        "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+                }
+                if (resumeQuota != null) {
+                    quotaSlot = resumeQuota.tryAcquire(parentSessionId);
+                    if (quotaSlot == null) {
+                        String limitText = ResumeQuota.concurrentLimitText(resumeQuota.max());
+                        log.warn("[spawnInProcessTeammate] 并发槽已满，拒绝 spawn {} (taskId={}) session={} "
+                            + "occupied={}/{}（CC subagent_concurrency_cap，不排队）", agentId, taskId,
+                            parentSessionId, resumeQuota.inUse(parentSessionId), resumeQuota.max());
+                        return new InProcessSpawnOutput(false, agentId, taskId, null, limitText,
+                            "session_full", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+                    }
+                }
+                // 独立 AbortController（不受 leader 中断，CC :122）
+                final AbortControllerFactory.AbortControllerRef ac = AbortControllerFactory.create();
+                abortController = ac;
+                createdAcRef.set(ac);
+                if (cancelledBySessionClose.get() || isOwnerSessionClosed(parentSessionId)) {
+                    ac.abort();
+                    return new InProcessSpawnOutput(false, agentId, taskId, null,
+                        "Cannot spawn teammate: owner session was closed during spawn.",
+                        "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+                }
 
             // ── [T1 · 消除 no-session] Leader 归属（sessionId + cwd）物化为「最小父 TUC」 ──
             // WHY（改前断链）: 本条链上 Leader 归属**本来就算出来了**，但只喂给「元数据 / 任务键」——
@@ -490,11 +941,27 @@ public class SpawnInProcess {
             String description = config.name() + ": "
                 + (prompt.length() > 50 ? prompt.substring(0, 50) + "..." : prompt);
 
-            // taskState 全量初始化（CC :157-180）
+            // [fix-resume] 按显式 parentSessionId 现解当前 leader 模式，并应用 CC SUi/d() 权限推导与 modePickedByPerson 门
+            String leaderMode = resolveLeaderPermissionMode(parentSessionId);
+            String effectivePermissionMode;
+            boolean effectiveModePickedByPerson;
+            String rawConfigMode = config.permissionMode() != null ? config.permissionMode().trim() : null;
+            if (rawConfigMode != null
+                    && !"bypassPermissions".equalsIgnoreCase(rawConfigMode)
+                    && RESUMABLE_PERMISSION_MODES.contains(rawConfigMode)) {
+                effectivePermissionMode = rawConfigMode;
+                effectiveModePickedByPerson = config.modePickedByPerson();
+            } else {
+                effectivePermissionMode = deriveInheritedPermissionMode(leaderMode, config.planModeRequired());
+                effectiveModePickedByPerson = false;
+            }
+            String effectiveEffort = normalizeAbsoluteEffort(config.effort());
+
+            // taskState 全量初始化（CC :157-180 + SUi permissionMode: e.permissionMode ?? d(J(E).mode, a)）
             InProcessTeammateTaskState taskState = new InProcessTeammateTaskState(
                 taskId, identity, prompt, config.model(),
                 false, // awaitingPlanApproval（CC :170）
-                config.planModeRequired() ? "plan" : "default", // permissionMode（CC :173）
+                effectivePermissionMode,
                 null, // error
                 new ArrayList<>(), // messages（CC :179）
                 new HashSet<>(),   // inProgressToolUseIDs
@@ -540,12 +1007,18 @@ public class SpawnInProcess {
             }
             loop.setAbortController(abortController);
             loop.setModel(config.model());
+            loop.setEffort(effectiveEffort);
+            loop.setModePickedByPerson(effectiveModePickedByPerson);
+            loop.setSessionDirResolver(sessionDirResolver);
             loop.setTaskState(taskState);
             if (taskFrameworkService != null) loop.setTaskFrameworkService(taskFrameworkService);
             if (sdkEventQueue != null) loop.setSdkEventQueue(sdkEventQueue);
             if (taskService != null) loop.setTaskService(taskService);
             if (subagentExecutor != null) loop.setSubagentExecutor(subagentExecutor);
             if (teamHelpers != null) loop.setTeamHelpers(teamHelpers);
+            if (teamStatusPublisher != null) loop.setTeamStatusPublisher(teamStatusPublisher);
+            if (notificationQueue != null) loop.setNotificationQueue(notificationQueue);
+            wireAutoCompactDependencies(loop);
 
             // W8-04 REWORK（反射器 E4）: 生产接线 outboundSink —— teammate 终端转换（completed/
             // failed/killed）产出的 task_status attachment 经 sink 落父会话消息库，使 GET /messages
@@ -570,79 +1043,171 @@ public class SpawnInProcess {
             // toolUseId 透传（CC spawnInProcess.ts:162 context.toolUseId）
             String toolUseId = context != null ? context.toolUseId() : null;
 
-            // ── [B2 占位] spawn 前在 config.json 文件锁内先写占位成员（pending=true，状态可辨识）──
-            //   spawn 失败则回滚移除成员并释放名字/任务/meta/配额；runner.start() 成功后再转正。
+            // ── [B2 + owner 原子占位] 必须在 config.json 同一文件锁内再次核验 leadSessionId == parentSessionId 并写占位；
+            //   失败/不匹配即硬拒并回滚（不得吞错后继续 spawn，根治 TOCTOU 竞态）。──
             if (teamHelpers != null) {
+                TeamHelpers.PlaceholderReservation reservation;
                 try {
-                    TeamHelpers.PlaceholderReservation reservation = teamHelpers.appendTeamMemberPlaceholder(
+                    reservation = teamHelpers.appendTeamMemberPlaceholderForOwner(
                         config.teamName(),
+                        parentSessionId,
                         new TeamHelpers.TeamMemberRef(agentId, config.name(), config.agentType(),
                             config.model(), config.prompt(), config.color(), config.planModeRequired(),
                             "in-process", leaderCwd, "in-process"));
-                    if (reservation != null && reservation.written()) {
-                        placeholderWritten = true;
-                        placeholderJoinedAt = reservation.joinedAt();
-                    } else {
-                        log.warn("[spawnInProcessTeammate] 未能写入 config.json members: team={} "
-                            + "不存在或无 members 数组（CC spawnMultiAgent.ts:988-993 抛错；Java 放宽为 "
-                            + "warn 不阻断 spawn）", config.teamName());
-                    }
-                } catch (Exception e) {
-                    log.warn("[spawnInProcessTeammate] appendTeamMemberPlaceholder 异常 agent={}: {}",
+                } catch (com.nexusai.application.agent.tasks.TaskLock.LockAcquisitionException e) {
+                    log.warn("[spawnInProcessTeammate] appendTeamMemberPlaceholderForOwner 锁竞争 agent={}: {}",
                         agentId, e.getMessage());
+                    reservation = TeamHelpers.PlaceholderReservation.failed(
+                        TeamHelpers.PlaceholderReservation.FailureReason.LOCK_CONTENTION);
+                } catch (Exception e) {
+                    log.warn("[spawnInProcessTeammate] appendTeamMemberPlaceholderForOwner 异常 agent={}: {}",
+                        agentId, e.getMessage());
+                    reservation = TeamHelpers.PlaceholderReservation.failed(
+                        TeamHelpers.PlaceholderReservation.FailureReason.IO_OR_INTERNAL);
+                }
+                if (reservation == null || !reservation.written()) {
+                    TeamHelpers.PlaceholderReservation.FailureReason reason = reservation != null
+                        && reservation.failureReason() != null
+                        ? reservation.failureReason()
+                        : TeamHelpers.PlaceholderReservation.FailureReason.IO_OR_INTERNAL;
+                    String failureCode;
+                    com.nexusai.application.agent.subagent.StrandedRetryClass retryClass;
+                    switch (reason) {
+                        case LOCK_CONTENTION:
+                            failureCode = "config_lock_contention";
+                            retryClass = com.nexusai.application.agent.subagent.StrandedRetryClass.TRANSIENT;
+                            break;
+                        case TEAM_MISSING:
+                            failureCode = "team_missing";
+                            retryClass = com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL;
+                            break;
+                        case OWNER_MISMATCH:
+                            failureCode = "owner_mismatch";
+                            retryClass = com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL;
+                            break;
+                        default:
+                            failureCode = "resume_failed";
+                            retryClass = com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL;
+                            break;
+                    }
+                    String errorMsg = "Cannot spawn teammate: failed to reserve member slot in team \""
+                        + config.teamName() + "\" under this session (" + reason + ").";
+                    log.warn("[spawnInProcessTeammate] 锁内 owner/占位失败，硬拒 spawn {} (taskId={}): team={} reason={} retryClass={}",
+                        agentId, taskId, config.teamName(), reason, retryClass);
+                    rollbackFailedSpawn(config.teamName(), parentSessionId, config.name(), agentId, taskId,
+                        abortController, false, -1L, false, false, false, metaPath, metaExistedBefore);
+                    return new InProcessSpawnOutput(false, agentId, taskId, null, errorMsg,
+                        failureCode, retryClass);
+                }
+                placeholderWritten = true;
+                placeholderJoinedAt = reservation.joinedAt();
+            }
+
+            // ── [Fix-Recovery D1] 线性化关闭判定与真实注册/写 meta/起线程边界 ──
+            if (cancelledBySessionClose.get() || isOwnerSessionClosed(parentSessionId)) {
+                log.warn("[spawnInProcessTeammate] owner 会话在占位后关闭，回滚并取消启动 {} (taskId={})",
+                    agentId, taskId);
+                rollbackFailedSpawn(config.teamName(), parentSessionId, config.name(), agentId, taskId,
+                    abortController, placeholderWritten, placeholderJoinedAt,
+                    false, false, false, metaPath, metaExistedBefore);
+                return new InProcessSpawnOutput(false, agentId, taskId, null,
+                    "Cannot spawn teammate: owner session was closed during spawn.",
+                    "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+            }
+
+            String identityError = null;
+            boolean closedBeforeStart = false;
+            synchronized (startupLock) {
+                // [Fix-Recovery-Close BLOCKER-1] startupLock 内严禁反向调用 NotificationQueue（如 isOwnerSessionClosed），
+                // 仅检查原子 cancelledBySessionClose 标志：
+                // - 预关闭会话已在入口 registerActiveTaskNotificationDispatch 返回 null 时拦截；
+                // - 并发关闭经 NQ 锁外触发 onSessionClose -> synchronized(startupLock) 置位 cancelledBySessionClose；
+                // - 由此彻底消除 startupLock <-> NotificationQueue.this AB-BA 锁环。
+                if (cancelledBySessionClose.get()) {
+                    closedBeforeStart = true;
+                } else {
+                    // ── [B1 身份] teammate 注册（owner = Lead 会话，对齐 CC roster/taskRegistry）──
+                    //   必须在起线程之前完成：否则「已跑起来但没有名字」的 teammate 会既不可达、
+                    //   又会在崩溃后无法退役。冲突/保留名 ⇒ 回滚占位成员并拒绝 spawn。
+                    identityError = registerTeammateIdentity(parentSessionId, config, agentId);
+                    if (identityError == null) {
+                        identityRegistered = agentNameRegistry != null;
+                        // 终态管线（CC evictAfter=now+30000）：task evict → registry remove → retire → release quota
+                        if (agentNameRegistry != null) {
+                            registry().setAgentNameRegistry(agentNameRegistry);
+                        }
+                        loop.setTerminalSink(registry()::onTerminal);
+
+                        // Fix 0（NPE）: Spring 路径走无参构造，registry 字段为 null —— 改用 registry() 惰性创建。
+                        registry().register(taskState, loop, toolUseId);
+                        taskRegistered = true;
+                        // ── [B3 配额] 槽句柄交给逐出管线（task evict → registry remove → retire → release quota）──
+                        if (quotaSlot != null) {
+                            registry().registerQuotaRelease(taskId, quotaSlot);
+                            quotaHandedOff = true;
+                            log.info("[spawnInProcessTeammate] [B3] 并发槽已登记释放句柄: taskId={} session={} "
+                                + "occupied={}/{}", taskId, parentSessionId, resumeQuota.inUse(parentSessionId),
+                                resumeQuota.max());
+                        }
+                        // ── [B3 重拉] 历史重放列表交给运行循环（仅第一轮消费一次；空 = 首次 spawn）──
+                        loop.setResumeMessages(config.resumeMessages());
+                        // ── [B1 + fix-resume meta] sidecar：全量 10 字段落盘 + 复活清 finished 写 revivedAt；失败对调用方可见 ──
+                        boolean metaPersisted = writeTeammateMeta(parentSessionId, config, agentId,
+                            effectivePermissionMode, effectiveModePickedByPerson,
+                            metaExistedBefore || isResume || config.resumeMessages() != null);
+                        if (!metaPersisted) {
+                            log.warn("[spawnInProcessTeammate] meta sidecar 持久化未成功（不阻断 spawn，失败已标记可见）: "
+                                + "agentId={} detail={}", agentId, lastMetaPersistFailure);
+                        }
+                        log.info("[spawnInProcessTeammate] Registered {} in task store (taskId={})", agentId, taskId);
+
+                        // 启动运行循环（fire-and-forget，对齐 CC InProcessBackend.spawn startInProcessTeammate）。
+                        Thread runner = new Thread(() -> {
+                            if (cancelledBySessionClose.get() || loop.isAborted()
+                                    || isOwnerSessionClosed(parentSessionId)) {
+                                return;
+                            }
+                            loop.runTeammateLoop(prompt);
+                        }, "teammate-" + agentId);
+                        runner.setDaemon(true);
+                        startedLoopRef.set(loop);
+                        startedTaskIdRef.set(taskId);
+                        runner.start();
+                        spawnStarted = true;
+                    }
                 }
             }
 
-            // ── [B1 身份] teammate 注册（owner = Lead 会话，对齐 CC roster/taskRegistry）──
-            //   必须在起线程之前完成：否则「已跑起来但没有名字」的 teammate 会既不可达、
-            //   又会在崩溃后无法退役。冲突/保留名 ⇒ 回滚占位成员并拒绝 spawn。
-            String identityError = registerTeammateIdentity(parentSessionId, config, agentId);
+            if (closedBeforeStart) {
+                log.warn("[spawnInProcessTeammate] owner 会话在起线程前关闭，回滚本次分配 {} (taskId={})",
+                    agentId, taskId);
+                rollbackFailedSpawn(config.teamName(), parentSessionId, config.name(), agentId, taskId,
+                    abortController, placeholderWritten, placeholderJoinedAt,
+                    false, false, false, metaPath, metaExistedBefore);
+                return new InProcessSpawnOutput(false, agentId, taskId, null,
+                    "Cannot spawn teammate: owner session was closed before start.",
+                    "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
+            }
             if (identityError != null) {
                 log.warn("[spawnInProcessTeammate] 身份注册失败，拒绝 spawn {} (taskId={}): {}",
                     agentId, taskId, identityError);
                 rollbackFailedSpawn(config.teamName(), parentSessionId, config.name(), agentId, taskId,
                     abortController, placeholderWritten, placeholderJoinedAt,
                     false, false, false, metaPath, metaExistedBefore);
-                return new InProcessSpawnOutput(false, agentId, taskId, null, identityError);
+                return new InProcessSpawnOutput(false, agentId, taskId, null, identityError,
+                    "name_conflict", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
             }
-            identityRegistered = agentNameRegistry != null;
-            // 终态管线（CC evictAfter=now+30000）：task evict → registry remove → retire → release quota
-            if (agentNameRegistry != null) {
-                registry().setAgentNameRegistry(agentNameRegistry);
+            if (cancelledBySessionClose.get() || isOwnerSessionClosed(parentSessionId)) {
+                try {
+                    loop.terminateForSessionCleanup();
+                    registry().evictTerminalTask(taskId);
+                } catch (Exception ignore) {
+                    // already terminated/evicted by onSessionClose
+                }
+                return new InProcessSpawnOutput(false, agentId, taskId, null,
+                    "Cannot spawn teammate: owner session was closed during start.",
+                    "session_closed", com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL);
             }
-            loop.setTerminalSink(registry()::onTerminal);
-
-            // Fix 0（NPE）: Spring 路径走无参构造（:74-76），registry 字段为 null —— 直接字段访问
-            //   registry.register 必 NPE（主工作区 20:33 前实证）。改用 registry() 惰性创建（:82-94）：
-            //   Spring 字段注入完成后 taskFrameworkService 已就绪，首次调用才建 InProcessTeammateTaskRegistry。
-            registry().register(taskState, loop, toolUseId);
-            taskRegistered = true;
-            // ── [B3 配额] 槽句柄交给逐出管线（task evict → registry remove → retire → release quota）──
-            //   交出去之后本方法的 finally 不再释放；由 registry 在终态逐出时释放且只释放一次。
-            if (quotaSlot != null) {
-                registry().registerQuotaRelease(taskId, quotaSlot);
-                quotaHandedOff = true;
-                log.info("[spawnInProcessTeammate] [B3] 并发槽已登记释放句柄: taskId={} session={} "
-                    + "occupied={}/{}", taskId, parentSessionId, resumeQuota.inUse(parentSessionId),
-                    resumeQuota.max());
-            }
-            // ── [B3 重拉] 历史重放列表交给运行循环（仅第一轮消费一次；空 = 首次 spawn）──
-            loop.setResumeMessages(config.resumeMessages());
-            // ── [B1 meta] sidecar：taskKind=in_process_teammate + name + teamName + agentType ──
-            //   CC 仅认 taskKind 判定 teammate（偏移 356099285）；无 meta 的旧数据按「不存在」分档。
-            writeTeammateMeta(parentSessionId, config, agentId);
-            log.info("[spawnInProcessTeammate] Registered {} in task store (taskId={})", agentId, taskId);
-
-            // 启动运行循环（fire-and-forget，对齐 CC InProcessBackend.spawn startInProcessTeammate）。
-            // [S1-T4] 原 GAP-R1 的「线程包裹 teammate 上下文 → runTeammateLoop」
-            //   线程包裹已删：身份不再经 ThreadLocal 承载 —— 唯一来源是 taskState.identity()
-            //   （纯数据），由 AutonomousAgentLoop 显式传给下游（TaskService.getTaskListId /
-            //   SubagentExecutor 的 TUC 装配链），无需任何跨线程回放（用户铁律：回放不算合规）。
-            Thread runner = new Thread(() -> loop.runTeammateLoop(prompt),
-                "teammate-" + agentId);
-            runner.setDaemon(true);
-            runner.start();
-            spawnStarted = true;
             log.info("[spawnInProcessTeammate] Started agent execution for {}", agentId);
 
             // ── [B2 转正] 线程已启动，将占位成员转正（移除 pending）并发布成员加入 / 同步 teamContext ──
@@ -666,7 +1231,7 @@ public class SpawnInProcess {
                 }
             }
 
-            return new InProcessSpawnOutput(true, agentId, taskId, abortController, null);
+            return new InProcessSpawnOutput(true, agentId, taskId, abortController, null, null, null);
         } catch (Exception e) {
             String errorMessage = e.getMessage() != null ? e.getMessage() : "Unknown error during spawn";
             log.warn("[spawnInProcessTeammate] Failed to spawn {}: {}", agentId, errorMessage);
@@ -676,7 +1241,14 @@ public class SpawnInProcess {
                     abortController, placeholderWritten, placeholderJoinedAt,
                     identityRegistered, taskRegistered, quotaHandedOff, metaPath, metaExistedBefore);
             }
-            return new InProcessSpawnOutput(false, agentId, taskId, null, errorMessage);
+            boolean isLock = e instanceof com.nexusai.application.agent.tasks.TaskLock.LockAcquisitionException;
+            boolean isRejected = e instanceof java.util.concurrent.RejectedExecutionException;
+            String failureCode = isLock ? "config_lock_contention" : (isRejected ? "transient" : "resume_failed");
+            com.nexusai.application.agent.subagent.StrandedRetryClass retryClass = (isLock || isRejected)
+                ? com.nexusai.application.agent.subagent.StrandedRetryClass.TRANSIENT
+                : com.nexusai.application.agent.subagent.StrandedRetryClass.TERMINAL;
+            return new InProcessSpawnOutput(false, agentId, taskId, null, errorMessage,
+                failureCode, retryClass);
         } finally {
             // 槽在「注册进逐出管线」之前就失败（身份冲突 / 写 meta 抛错 / 其他早退）⇒ 本方法自己归还；
             // 已交给 registry 的槽由逐出管线释放（Release 幂等，但 ⛔ 不重复持有）。
@@ -685,6 +1257,59 @@ public class SpawnInProcess {
                 log.info("[spawnInProcessTeammate] [B3] spawn 失败/早退，已归还并发槽 session={} "
                     + "occupied={}/{}", parentSessionId, resumeQuota.inUse(parentSessionId),
                     resumeQuota.max());
+            }
+            // 在磁盘占位/转正/注册表落位（或失败回滚）全部完成后，释放该 owner 会话内的在途名字预留
+            releaseInflightName(parentSessionId, reservedNormKey);
+        }
+        } finally {
+            closeSessionLeaseQuietly(sessionCloseLease);
+        }
+    }
+
+    private boolean isOwnerSessionClosed(String ownerSessionId) {
+        return notificationQueue != null && notificationQueue.isSessionClosedForTaskNotifications(ownerSessionId);
+    }
+
+    /** [Fix-Compact] 测试/接线用 setter（autoCompactor · teammate 自动压缩管线）。 */
+    public void setAutoCompactor(com.nexusai.application.agent.compact.AutoCompactor autoCompactor) {
+        this.autoCompactor = autoCompactor;
+    }
+
+    /** [Fix-Compact] 测试/接线用 setter（compactThresholdSystem · 模型动态阈值体系）。 */
+    public void setCompactThresholdSystem(
+            com.nexusai.application.agent.compact.CompactThresholdSystem compactThresholdSystem) {
+        this.compactThresholdSystem = compactThresholdSystem;
+    }
+
+    /** [Fix-Compact] 测试/接线用 setter（hookRegistry · PreCompact/PostCompact 钩子注册表）。 */
+    public void setHookRegistry(com.nexusai.application.agent.permission.hook.HookRegistry hookRegistry) {
+        this.hookRegistry = hookRegistry;
+    }
+
+    /** [Fix-Compact] 为每个 teammate loop 注入独立 ContentReplacementState 及共享无状态压缩依赖。 */
+    private void wireAutoCompactDependencies(AutonomousAgentLoop loop) {
+        loop.setContentReplacementState(com.nexusai.application.agent.tool.ContentReplacementState.create());
+        com.nexusai.application.agent.compact.CompactThresholdSystem effectiveThresholdSystem =
+            compactThresholdSystem != null
+                ? compactThresholdSystem
+                : (autoCompactor != null ? autoCompactor.getThresholdSystem() : null);
+        if (effectiveThresholdSystem != null) {
+            loop.setCompactThresholdSystem(effectiveThresholdSystem);
+        }
+        if (autoCompactor != null) {
+            loop.setAutoCompactor(autoCompactor);
+        }
+        if (hookRegistry != null) {
+            loop.setHookRegistry(hookRegistry);
+        }
+    }
+
+    private static void closeSessionLeaseQuietly(AutoCloseable lease) {
+        if (lease != null) {
+            try {
+                lease.close();
+            } catch (Exception ignore) {
+                // best-effort lease release
             }
         }
     }
@@ -819,38 +1444,83 @@ public class SpawnInProcess {
     }
 
     /**
-     * 写 teammate 的 meta sidecar（{@code <sessionDir>/<sessionId>/subagents/agent-<agentId>.meta.json}）。
+     * 写 teammate 的 meta sidecar（全量 10 字段）；复活时同步清 {@code finished} 并写 {@code revivedAt}。
      *
-     * <p>写三键 + agentType：{@code taskKind="in_process_teammate"} / {@code name} / {@code teamName}
-     * （CC 仅有 taskKind 才判 teammate，偏移 356099285），agentType 供重拉还原 agent 定义。
-     *
-     * <p>失败策略：会话目录不可解析或写失败 → WARN 但<b>不阻断 spawn</b>（对齐 CC 的 sidecar 是
-     * 附带证据；缺失时 SendMessage 按「meta 不存在」分档，而不是 spawn 失败）。
+     * <p>失败策略：返回 {@code false}、记录结构化 WARN、写入 {@link #lastMetaPersistFailure}
+     * 并回调 {@link #persistenceWarningListener}（绝不静默伪成功）。
      */
-    private void writeTeammateMeta(String ownerSessionId, InProcessSpawnConfig config, String agentId) {
+    boolean writeTeammateMeta(String ownerSessionId, InProcessSpawnConfig config, String agentId,
+                              String effectivePermissionMode, boolean effectiveModePickedByPerson) {
+        Path sessionDir = resolveSessionDirSafe(ownerSessionId);
+        boolean existed = sessionDir != null
+            && java.nio.file.Files.isDirectory(sessionDir.resolve(ownerSessionId))
+            && java.nio.file.Files.exists(AgentTranscript.getMetadataPath(sessionDir, ownerSessionId, agentId));
+        return writeTeammateMeta(ownerSessionId, config, agentId, effectivePermissionMode,
+            effectiveModePickedByPerson, existed || (config != null && config.resumeMessages() != null));
+    }
+
+    private boolean writeTeammateMeta(String ownerSessionId, InProcessSpawnConfig config, String agentId,
+                                      String effectivePermissionMode, boolean effectiveModePickedByPerson,
+                                      boolean reviving) {
         Path sessionDir = resolveSessionDirSafe(ownerSessionId);
         if (sessionDir == null) {
-            log.warn("[spawnInProcessTeammate] [B1] 会话目录不可解析 ⇒ 未写 meta sidecar agent={} "
-                + "session={}（重拉将按「无 transcript」分档）", agentId, ownerSessionId);
-            return;
+            return recordMetaPersistFailure(agentId,
+                "session directory could not be resolved for session=" + ownerSessionId);
         }
         // 真实会话目录（{slug}/{sessionId}）不存在 ⇒ 不是本机已知会话，别在用户目录外乱建文件
         // （对齐 AgentNameRegistry.persistNotice 的同款安全阀；单测直构/未知会话走这条）。
         if (!java.nio.file.Files.isDirectory(sessionDir.resolve(ownerSessionId))) {
-            log.warn("[spawnInProcessTeammate] [B1] 会话目录不存在 ⇒ 未写 meta sidecar agent={} "
-                + "session={}（不凭空建目录）", agentId, ownerSessionId);
-            return;
+            return recordMetaPersistFailure(agentId,
+                "session directory does not exist for session=" + ownerSessionId);
         }
         try {
-            AgentTranscript.writeMetaExtras(sessionDir, ownerSessionId, agentId,
-                new AgentTranscript.MetaExtras(config.agentType(), "in_process_teammate",
-                    config.name(), config.teamName()));
+            boolean written = AgentTranscript.writeMetaExtras(sessionDir, ownerSessionId, agentId,
+                new AgentTranscript.MetaExtras(
+                    config.agentType(),
+                    "in_process_teammate",
+                    config.name(),
+                    config.teamName(),
+                    config.model(),
+                    config.color(),
+                    config.planModeRequired(),
+                    normalizeAbsoluteEffort(config.effort()),
+                    effectivePermissionMode,
+                    effectiveModePickedByPerson));
+            if (!written) {
+                return recordMetaPersistFailure(agentId,
+                    "writeMetaExtras returned false (corrupt existing sidecar or IO error)");
+            }
+            if (reviving) {
+                boolean revived = AgentTranscript.markRevived(sessionDir, ownerSessionId, agentId);
+                if (!revived) {
+                    return recordMetaPersistFailure(agentId, "markRevived returned false");
+                }
+            }
+            lastMetaPersistFailure = null;
             log.info("[spawnInProcessTeammate] [B1] 已写 meta sidecar: agentId={} taskKind=in_process_teammate "
-                + "name={} team={}", agentId, config.name(), config.teamName());
+                + "name={} team={} model={} color={} plan={} effort={} permMode={} modePicked={} reviving={}",
+                agentId, config.name(), config.teamName(), config.model(), config.color(),
+                config.planModeRequired(), normalizeAbsoluteEffort(config.effort()),
+                effectivePermissionMode, effectiveModePickedByPerson, reviving);
+            return true;
         } catch (Exception e) {
-            log.warn("[spawnInProcessTeammate] [B1] 写 meta sidecar 失败 agent={}: {}",
-                agentId, e.toString());
+            return recordMetaPersistFailure(agentId, e.toString());
         }
+    }
+
+    private boolean recordMetaPersistFailure(String agentId, String reason) {
+        String detail = "agent=" + agentId + ": " + reason;
+        lastMetaPersistFailure = detail;
+        log.warn("[spawnInProcessTeammate] [B1] 写 meta sidecar 失败 {}", detail);
+        BiConsumer<String, String> listener = persistenceWarningListener;
+        if (listener != null) {
+            try {
+                listener.accept(agentId, reason);
+            } catch (Exception ignored) {
+                // listener 异常不得中断主流程
+            }
+        }
+        return false;
     }
 
     /**
@@ -864,7 +1534,7 @@ public class SpawnInProcess {
                                      boolean placeholderWritten, long placeholderJoinedAt,
                                      boolean identityRegistered, boolean taskRegistered,
                                      boolean quotaHandedOff, Path metaPath, boolean metaExistedBefore) {
-        if (placeholderWritten && teamHelpers != null) {
+        if (placeholderWritten && teamHelpers != null && teamHelpers.teamExists(teamName)) {
             try {
                 long rollbackCutoff = placeholderJoinedAt > 0
                     ? Math.max(System.currentTimeMillis(), placeholderJoinedAt + 1)
@@ -945,8 +1615,11 @@ public class SpawnInProcess {
         }
     }
 
-    /** 会话目录解析 · 解析器抛错 → null（不阻断 spawn）。 */
+    /** 会话目录解析 · 入口严格拦截 null/空白/NO_SESSION（严禁流入 user.dir 兜底）；解析器抛错 → null。 */
     private Path resolveSessionDirSafe(String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || SessionKeys.isNoSession(sessionId)) {
+            return null;
+        }
         try {
             Function<String, Path> resolver = sessionDirResolver;
             return resolver != null ? resolver.apply(sessionId) : null;

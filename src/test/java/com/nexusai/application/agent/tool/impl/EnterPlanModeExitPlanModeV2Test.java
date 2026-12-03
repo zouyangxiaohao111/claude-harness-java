@@ -304,4 +304,45 @@ class EnterPlanModeExitPlanModeV2Test {
         assertThat(vr.message()).contains(".prompt must be a non-empty string");
     }
 
+    // ═══════════════════ [Fix-Plan] Teammate 校验 / Allow / awaitingLeaderApproval ═══════════════════
+
+    @Test
+    @DisplayName("ExitPlanMode teammate 校验读自身 mode 且 checkPermissions 返回 Allow（不弹 Leader SetMode 卡）")
+    void exitPlanModeTeammateValidatesOwnModeAndAllows() {
+        com.nexusai.application.agent.team.TeammateIdentity id =
+            new com.nexusai.application.agent.team.TeammateIdentity("alice@t1", "alice", "t1", "blue", true, "sess-1");
+        // Leader appState 为 DEFAULT，但 teammate 自身 permissionMode 为 PLAN
+        ToolUseContext base = ctxWithAppState(ToolPermissionContext.strict(PermissionMode.DEFAULT), null);
+        ToolUseContext mateCtx = ToolUseContext.of(
+                id.agentId(), base.sessionId(), PermissionMode.DEFAULT,
+                List.of(), "", AbortController.NOOP, List.of(),
+                null, PermissionMode.PLAN, Map.of(), false, "", Path.of("."),
+                null, null, null, base.getAppState(), base.setAppState(), m -> {}, s -> {})
+            .withTeammateIdentity(id);
+
+        Tool.ValidationResult vr = exitPlanModeTool.validateInput(JsonNodeFactory.instance.objectNode(), mateCtx);
+        assertThat(vr.ok()).as("teammate 处于 PLAN 时应通过 validateInput，不受 Leader DEFAULT 影响").isTrue();
+
+        PermissionResult pr = exitPlanModeTool.checkPermissions(JsonNodeFactory.instance.objectNode(), mateCtx);
+        assertThat(pr).as("teammate ExitPlanMode 应直接 Allow（对齐 CC exe=363458450）")
+            .isInstanceOf(PermissionResult.Allow.class);
+    }
+
+    @Test
+    @DisplayName("ExitPlanMode mapToToolResultBlockParam 对 awaitingLeaderApproval=true 不得返回 User approved 假文案")
+    void exitPlanModeMapToToolResult_awaitingLeaderApproval_notUserApproved() {
+        Map<String, Object> so = Map.of(
+            "plan", "Step 1",
+            "isAgent", true,
+            "filePath", "/tmp/plan.md",
+            "awaitingLeaderApproval", true,
+            "requestId", "plan_approval-1@alice");
+        ToolResult<Map<String, Object>> tr = ToolResult.successWithStructuredOutput("tu-1", "waiting", so);
+
+        ToolResultBlockParam block = exitPlanModeTool.mapToToolResultBlockParam(tr, "tu-1", false);
+        String content = String.valueOf(block.content());
+        assertThat(content).contains("plan_approval-1@alice").contains("still in plan mode");
+        assertThat(content).doesNotContain("User has approved");
+    }
+
 }

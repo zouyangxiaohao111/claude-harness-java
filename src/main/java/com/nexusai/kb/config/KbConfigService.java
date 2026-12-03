@@ -51,7 +51,15 @@ public class KbConfigService {
     private static final String SINGLETON_ID = KbConfigRecord.SINGLETON_ID;
 
     @Autowired private KbConfigMapper mapper;
-    @Autowired private DataSource dataSource;
+    /**
+     * 参数化写路径用的连接源。
+     *
+     * <p>⚠️ {@code required = false}（2026-12-03 · join 嵌入场景）：裸宿主可能没有 DataSource，
+     * 但只要不调写方法就不应阻断 bean 装配（读路径全部走 {@link #mapper}）；
+     * 写方法不带连接源时 <b>fail loud</b>（{@link #requireDataSource()}），⛔静默丢弃写入。
+     */
+    @Autowired(required = false)
+    private DataSource dataSource;
 
     /**
      * 文档 / 知识库行读取器 · 只服务 {@link #resolveEmbeddingModelId(String, String)} 的 id 版。
@@ -72,6 +80,19 @@ public class KbConfigService {
      */
     @Autowired(required = false)
     private ModelService modelService;
+
+    /**
+     * [V340 模型档位 · 向量/重排] settings 单例行（模型档位绑定层）。
+     *
+     * <p>读取优先级：{@code kb_config} 显式值（知识库配置页选定，<b>为主</b>）
+     * → <b>档位</b>（{@code settings.embedding_model_name/rerank_model_name}）
+     * → 自动选用（同类型首个启用模型）。
+     * 档位是「模型档位页」UI 绑定值（全名/裸名），这里按名反查模型行 id。
+     *
+     * <p>⚠️ {@code required = false}：POJO 单测未装配 → 视为未配置，直接走 kb_config/autoPick。
+     */
+    @Autowired(required = false)
+    private com.nexusai.repository.settings.mapper.SettingsMapper tierSettingsMapper;
 
     // ── 读 ────────────────────────────────────────────────
 
@@ -255,18 +276,102 @@ public class KbConfigService {
      * @param type   模型类型（用于自动选用）
      */
     private String readModelId(java.util.function.Function<KbConfigRecord, String> getter, ModelType type) {
+        // 第一优先级：kb_config 显式值（知识库配置页选定，用户 2026-12-03 裁定「kb_config 为主 → 档位」）
         String explicit = null;
         try {
             KbConfigRecord r = mapper.selectOneById(SINGLETON_ID);
             explicit = r == null ? null : blankToNull(getter.apply(r));
         } catch (RuntimeException e) {
-            // fail-soft：读配置失败不该让整轮检索/入库失败，降级到自动选用。
-            log.warn("[kb_config] 读 {} 模型配置失败，尝试自动选用: {}", type, e.toString());
+            // fail-soft：读配置失败不该让整轮检索/入库失败，降级到档位/自动选用。
+            log.warn("[kb_config] 读 {} 模型配置失败，尝试档位/自动选用: {}", type, e.toString());
         }
         if (explicit != null) {
             return explicit;
         }
+        // [V340 模型档位 · 向量/重排] 第二优先级：模型档位页绑定（settings.embedding/rerank_model_name）
+        String fromTier = readTierModelId(type);
+        if (fromTier != null) {
+            return fromTier;
+        }
         return autoPick(type);
+    }
+
+    /**
+     * [V340 模型档位 · 向量/重排] 读「模型档位页」绑定并按名反查模型行 id。
+     *
+     * <p>档位值存全名（{@code providerName/modelName}）或裸名 → 与 {@code models.name}
+     * 比较时忽略 provider 前缀（对齐 ModelTierRole 其它档位的反查语义）。
+     * 未配置 / 未匹配到启用模型 → {@code null}（调用方继续走 autoPick），
+     * ⛔ 档位解析失败不阻断检索（读侧 fail-soft，与既有读链一致）。
+     */
+    private String readTierModelId(ModelType type) {
+        if (tierSettingsMapper == null || modelService == null) {
+            return null;
+        }
+        String raw;
+        try {
+            com.nexusai.repository.settings.entity.SettingsRecord s =
+                tierSettingsMapper.selectOneById(1);
+            if (s == null) {
+                return null;
+            }
+            if (type == ModelType.embedding) {
+                raw = s.getEmbeddingModelName();
+            } else if (type == ModelType.rerank) {
+                raw = s.getRerankModelName();
+            } else {
+                return null;
+            }
+        } catch (RuntimeException e) {
+            log.warn("[kb_config] 读模型档位(settings)失败，退回 autoPick: {}", e.toString());
+            return null;
+        }
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String want = raw.trim();
+        try {
+            List<ModelDto> all = modelService.listAll();
+            if (all == null || all.isEmpty()) {
+                return null;
+            }
+            java.util.Optional<ModelDto> hit = all.stream()
+                .filter(Objects::nonNull)
+                .filter(ModelDto::enabled)
+                .filter(m -> m.type() == type)
+                .filter(m -> namesMatch(m.name(), want))
+                .sorted(Comparator.comparing(ModelDto::id))
+                .findFirst();
+            if (hit.isPresent()) {
+                log.info("[kb_config] {} 模型取自档位配置「{}」→ {}({})",
+                    type, want, hit.get().name(), hit.get().id());
+                return hit.get().id();
+            }
+            log.warn("[kb_config] 档位配置的 {} 模型「{}」未匹配到启用的同类型模型行，退回 autoPick",
+                type, want);
+            return null;
+        } catch (RuntimeException e) {
+            log.warn("[kb_config] 档位模型解析失败，退回 autoPick: {}", e.toString());
+            return null;
+        }
+    }
+
+    /** 档位值 ↔ 模型名匹配：精确相等或忽略 provider 前缀后相等（{@code aaa/bbb} ↔ {@code bbb}）。 */
+    private static boolean namesMatch(String modelName, String tierValue) {
+        if (modelName == null || tierValue == null) {
+            return false;
+        }
+        String name = modelName.trim();
+        String want = tierValue.trim();
+        if (name.isEmpty() || want.isEmpty()) {
+            return false;
+        }
+        return name.equals(want) || bareName(name).equals(bareName(want));
+    }
+
+    private static String bareName(String name) {
+        int slash = name.lastIndexOf('/');
+        return slash >= 0 ? name.substring(slash + 1).trim() : name.trim();
     }
 
     /**
@@ -404,7 +509,7 @@ public class KbConfigService {
             return;
         }
         read();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = requireDataSource().getConnection();
              PreparedStatement ps = conn.prepareStatement(
                  "UPDATE kb_config SET "
                      + "memory_enabled = CASE WHEN ? THEN ? ELSE memory_enabled END, "
@@ -446,7 +551,7 @@ public class KbConfigService {
             return;
         }
         read();  // 确保行存在
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = requireDataSource().getConnection();
              PreparedStatement ps = conn.prepareStatement(
                  "UPDATE kb_config SET "
                      + "embedding_model_id = CASE WHEN ? THEN ? ELSE embedding_model_id END, "
@@ -573,7 +678,7 @@ public class KbConfigService {
             return;
         }
         read();  // 确保行存在
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = requireDataSource().getConnection();
              PreparedStatement ps = conn.prepareStatement(
                  "UPDATE kb_config SET "
                      + "embedding_top_k = CASE WHEN ? THEN ? ELSE embedding_top_k END, "
@@ -672,8 +777,20 @@ public class KbConfigService {
 
     // ── 内部 ──────────────────────────────────────────────
 
+    /**
+     * 取写路径连接源：未装配（裸宿主 join 嵌入，无 DataSource）⇒ <b>fail loud</b>，
+     * ⛔ 静默丢弃写入。读路径全部走 {@link #mapper}，不受影响。
+     */
+    private DataSource requireDataSource() {
+        if (dataSource == null) {
+            throw new IllegalStateException(
+                "写 kb_config 需要 DataSource，当前运行环境未提供（join 嵌入无宿主数据源）；读路径不受影响");
+        }
+        return dataSource;
+    }
+
     private void exec(String sql, Object... args) {
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = requireDataSource().getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             for (int i = 0; i < args.length; i++) {
                 ps.setString(i + 1, args[i] == null ? null : String.valueOf(args[i]));

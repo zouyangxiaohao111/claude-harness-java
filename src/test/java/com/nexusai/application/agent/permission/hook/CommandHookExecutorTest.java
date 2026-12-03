@@ -237,16 +237,16 @@ class CommandHookExecutorTest {
     }
 
     @Test
-    @DisplayName("exit 2 → blocking stop + blockingError 注入 stderr (CC :2648-2668)")
+    @DisplayName("exit 2 纯文本 → blockingError + outcome=BLOCKING，且 preventContinuation=false (CC exe=360706300)")
     void exit2_blockingStopWithStderr() {
-        // WHY: exit 2 是 hook 协议的"阻断"码, stderr 文本注入 LLM 作为反馈 (types/hooks.ts:243-246).
-        //       若映射成 proceed, 阻断 hook 等于摆设.
+        // WHY: exit 2 是 hook 协议的"阻断"码, stderr 文本注入 LLM 作为反馈 (CC exe=360706300 无 preventContinuation).
+        //       非 JSON exit 2 不得凭空置 preventContinuation=true，否则会把"阻断重入"误判为"禁止继续"。
         CommandHookExecutor.CommandHookResult result =
             new CommandHookExecutor.CommandHookResult("", "tests failed", "tests failed", 2, false, false);
 
         GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(result, "test.sh");
 
-        assertThat(hookResult.preventContinuation()).isTrue();
+        assertThat(hookResult.preventContinuation()).isFalse();
         assertThat(hookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
         assertThat(hookResult.blockingError()).isNotNull();
         assertThat(hookResult.blockingError().blockingError()).isEqualTo("[test.sh]: tests failed");
@@ -831,5 +831,134 @@ class CommandHookExecutorTest {
         assertThat(result.preventContinuation()).isTrue();
         // [H3] CC 对齐: status 0 JSON 路径 outcome 恒 SUCCESS (hooks.ts:2592/:2610)
         assertThat(result.outcome()).isEqualTo(GenericHook.HookOutcome.SUCCESS);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // 5. [fix-hooks] exit 2 阻断分离 / exit 2 + JSON / CC bBo 缺脚本降级
+    // ════════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[fix-hooks] 非 JSON exit 2 只产 blockingError，不置 preventContinuation")
+    void exit2PlainTextSetsBlockingWithoutPreventContinuation() {
+        CommandHookExecutor.CommandHookResult result =
+            new CommandHookExecutor.CommandHookResult("", "err", "err", 2, false, false);
+
+        GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(
+            result, "guard.sh", "guard", "Stop", null, "Stop", 12L);
+
+        assertThat(hookResult.blockingError()).isNotNull();
+        assertThat(hookResult.blockingError().blockingError()).contains("err");
+        assertThat(hookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(hookResult.preventContinuation()).isFalse();
+    }
+
+    @Test
+    @DisplayName("[fix-hooks] exit 2 + 合法 JSON 无 decision:block → 用 stderr 合成 blockingError、保留 systemMessage、outcome=BLOCKING")
+    void exit2WithValidJsonWithoutDecisionBlockStillProducesBlockingError() {
+        CommandHookExecutor.CommandHookResult result =
+            new CommandHookExecutor.CommandHookResult(
+                "{\"systemMessage\":\"hi\"}", "stop!", "{\"systemMessage\":\"hi\"}stop!", 2, false, false);
+
+        GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(
+            result, "check.sh", "check", "Stop", null, "Stop", 15L);
+
+        assertThat(hookResult.blockingError()).isNotNull();
+        assertThat(hookResult.blockingError().blockingError()).contains("stop!");
+        assertThat(hookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(hookResult.systemMessages()).containsExactly("hi");
+        assertThat(hookResult.preventContinuation()).isFalse();
+        assertThat(hookResult.message()).isInstanceOf(AttachmentMessageDto.class);
+        assertThat(((AttachmentMessageDto) hookResult.message()).type()).isEqualTo("hook_blocking_error");
+    }
+
+    @Test
+    @DisplayName("[fix-hooks] exit 2 + 合法 JSON 含 continue:false 与 decision:block → 两者并存且 outcome=BLOCKING")
+    void exit2WithValidJsonContinueFalseAndDecisionBlockPreservesBoth() {
+        CommandHookExecutor.CommandHookResult result =
+            new CommandHookExecutor.CommandHookResult(
+                "{\"continue\":false,\"decision\":\"block\",\"reason\":\"explicit block\",\"stopReason\":\"halt\"}",
+                "ignored stderr", "", 2, false, false);
+
+        GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(
+            result, "gate.sh", "gate", "Stop", null, "Stop", 8L);
+
+        assertThat(hookResult.preventContinuation()).isTrue();
+        assertThat(hookResult.stopReason()).isEqualTo("halt");
+        assertThat(hookResult.blockingError()).isNotNull();
+        assertThat(hookResult.blockingError().blockingError()).isEqualTo("explicit block");
+        assertThat(hookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+    }
+
+    @Test
+    @DisplayName("[fix-hooks] bBo 缺脚本降级：TeammateIdle / Stop / SubagentStop / TaskCompleted + 空 stdout + can't open/no such file → NON_BLOCKING_ERROR")
+    void exit2MissingScriptOnTeammateIdleDowngradesToNonBlocking() {
+        for (String event : List.of("TeammateIdle", "Stop", "SubagentStop", "TaskCompleted")) {
+            CommandHookExecutor.CommandHookResult result =
+                new CommandHookExecutor.CommandHookResult("   \n", "bash: can't open file /missing.sh", "", 2, false, false);
+
+            GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(
+                result, "/missing.sh", "missing", event, null, event, 5L);
+
+            assertThat(hookResult.outcome())
+                .as("event=%s 缺脚本应降级为 NON_BLOCKING_ERROR", event)
+                .isEqualTo(GenericHook.HookOutcome.NON_BLOCKING_ERROR);
+            assertThat(hookResult.blockingError()).isNull();
+            assertThat(hookResult.preventContinuation()).isFalse();
+            assertThat(hookResult.message()).isInstanceOf(AttachmentMessageDto.class);
+            AttachmentMessageDto att = (AttachmentMessageDto) hookResult.message();
+            assertThat(att.type()).isEqualTo("hook_non_blocking_error");
+            assertThat(att.stderr()).contains("Hook script appears to be missing");
+        }
+    }
+
+    @Test
+    @DisplayName("[fix-hooks] bBo 缺脚本降级：插件来源 UserPromptSubmit 降级，非插件 UserPromptSubmit 仍阻断")
+    void exit2MissingScriptOnUserPromptSubmitDependsOnPluginSource() {
+        CommandHookExecutor.CommandHookResult pluginResult =
+            new CommandHookExecutor.CommandHookResult("", "No such file or directory", "", 2, false, false, false, true);
+        GenericHook.HookResult pluginHookResult = CommandHookExecutor.toHookResult(
+            pluginResult, "/plugin/hook.sh", "p-hook", "UserPromptSubmit", null, "UserPromptSubmit", 3L);
+
+        assertThat(pluginHookResult.outcome()).isEqualTo(GenericHook.HookOutcome.NON_BLOCKING_ERROR);
+        assertThat(pluginHookResult.blockingError()).isNull();
+        assertThat(((AttachmentMessageDto) pluginHookResult.message()).stderr())
+            .contains("Hook script appears to be missing");
+
+        CommandHookExecutor.CommandHookResult nonPluginResult =
+            new CommandHookExecutor.CommandHookResult("", "No such file or directory", "", 2, false, false, false, false);
+        GenericHook.HookResult nonPluginHookResult = CommandHookExecutor.toHookResult(
+            nonPluginResult, "/local/hook.sh", "l-hook", "UserPromptSubmit", null, "UserPromptSubmit", 3L);
+
+        assertThat(nonPluginHookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(nonPluginHookResult.blockingError()).isNotNull();
+        assertThat(nonPluginHookResult.preventContinuation()).isFalse();
+    }
+
+    @Test
+    @DisplayName("[fix-hooks] bBo 缺脚本守卫：PreToolUse 不降级仍阻断")
+    void exit2MissingScriptOnPreToolUseStillBlocks() {
+        CommandHookExecutor.CommandHookResult result =
+            new CommandHookExecutor.CommandHookResult("", "No such file or directory", "", 2, false, false);
+
+        GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(
+            result, "/missing.sh", "pre", "PreToolUse", "tu-1", "PreToolUse", 4L);
+
+        assertThat(hookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(hookResult.blockingError()).isNotNull();
+        assertThat(hookResult.preventContinuation()).isFalse();
+    }
+
+    @Test
+    @DisplayName("[fix-hooks] bBo 缺脚本守卫：stdout 非空时即使匹配缺脚本事件与 stderr 仍阻断")
+    void exit2WithNonEmptyStdoutStillBlocks() {
+        CommandHookExecutor.CommandHookResult result =
+            new CommandHookExecutor.CommandHookResult("partial output", "can't open file", "", 2, false, false);
+
+        GenericHook.HookResult hookResult = CommandHookExecutor.toHookResult(
+            result, "/missing.sh", "idle", "TeammateIdle", null, "TeammateIdle", 4L);
+
+        assertThat(hookResult.outcome()).isEqualTo(GenericHook.HookOutcome.BLOCKING);
+        assertThat(hookResult.blockingError()).isNotNull();
+        assertThat(hookResult.preventContinuation()).isFalse();
     }
 }

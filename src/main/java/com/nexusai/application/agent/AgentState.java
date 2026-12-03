@@ -156,7 +156,8 @@ public class AgentState {
 
     private int turnCount = 0;
     private boolean needsFollowUp = false;
-    private boolean cancelled = false;
+    private volatile boolean cancelled = false;
+    private volatile String cancelReason;
     /**
      * [agent-align 2026-11-15] 本 run 是否跳过 CLAUDE.md 注入。
      *
@@ -2175,16 +2176,24 @@ public class AgentState {
      * @param reason 取消原因（对齐 CC AbortSignal.reason，'user-cancel' / 'interrupt' 等；null → 'user-cancel'）
      */
     public void abortStream(String reason) {
+        String effectiveReason = reason != null ? reason : "user-cancel";
+        this.cancelReason = effectiveReason;
+        // JMM Dekker 顺序：先 volatile 写 cancelled=true，再 volatile 读 abortController；
+        // 与 attachAbortController（先 volatile 写 abortController，再 volatile 读 cancelled）构成全序闭环。
+        this.cancelled = true;
         com.nexusai.application.agent.tool.AbortController ac = this.abortController;
         if (ac != null && !ac.isCancelled()) {
-            ac.abort(reason != null ? reason : "user-cancel");
+            ac.abort(effectiveReason);
         }
-        this.cancelled = true;
     }
 
     /** attach 当前 run() 的 AbortController（LlmAgentLoop.run() 构造 runAbortController 后调用）。 */
     public void attachAbortController(com.nexusai.application.agent.tool.AbortController abortController) {
         this.abortController = abortController;
+        if (this.cancelled && abortController != null && !abortController.isCancelled()) {
+            String reason = this.cancelReason;
+            abortController.abort(reason != null ? reason : "user-cancel");
+        }
     }
 
     // ── internal mutators (package-private · 仅 AgentLoop 实现类调用) ──

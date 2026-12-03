@@ -97,7 +97,7 @@ class TeammateParentTucFailLoudTest {
 
         Throwable thrown = catchThrowable(() -> executor.executeTeammateTurn(
             "do something", UNKNOWN_AGENT, null, null, null, null,
-            /* parentTucOverride = */ null, identity()));
+            /* parentTucOverride = */ null, identity(), null, null));
 
         assertThat(thrown)
             .as("teammate 却无父 TUC：⛔ 不得静默降级到 standalone/no-session")
@@ -119,7 +119,7 @@ class TeammateParentTucFailLoudTest {
 
         Throwable thrown = catchThrowable(() -> executor.executeTeammateTurn(
             "do something", UNKNOWN_AGENT, null, null, null, null,
-            leaderParentTuc, identity()));
+            leaderParentTuc, identity(), null, null));
 
         assertThat(thrown)
             .as("有父 TUC 时守卫必须放行；此处应在 Step 1 因未知 agent 类型失败（证明流程真的往下走了）")
@@ -136,7 +136,7 @@ class TeammateParentTucFailLoudTest {
 
         Throwable thrown = catchThrowable(() -> executor.executeTeammateTurn(
             "do something", UNKNOWN_AGENT, null, null, null, null,
-            /* parentTucOverride = */ null, /* teammateIdentityOverride = */ null));
+            /* parentTucOverride = */ null, /* teammateIdentityOverride = */ null, null, null));
 
         assertThat(thrown)
             .as("非 teammate（workflow/hook/standalone 等合法降级）不得被本断言波及")

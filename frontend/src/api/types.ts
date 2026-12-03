@@ -679,6 +679,12 @@ export interface AppSettings {
   multimodalModelName: string | null
   ttsModelName: string | null
   asrModelName: string | null
+  /** [V340 模型档位] 向量模型档位（settings.embedding_model_name · 仅接受 type=embedding 的模型；
+   *  null/undefined=未配置 → KB 检索模型解析退回 kb_config → autoPick）。一键配置 ⛔ 不覆盖本档。 */
+  embeddingModelName?: string | null
+  /** [V340 模型档位] 重排模型档位（settings.rerank_model_name · 仅接受 type=rerank 的模型）。
+   *  一键配置 ⛔ 不覆盖本档。 */
+  rerankModelName?: string | null
   /** 自动记忆开关（settings.json 承载 · 后端提供读写 API） */
   autoMemoryEnabled: boolean | null
   /** 自动记忆目录路径（对齐 CC getAutoMemPathSetting · 留空用默认 ~/.claude/projects/.../memory） */
@@ -845,6 +851,7 @@ export type UpdateSettingsRequest = Partial<Omit<AppSettings, 'appName' | 'confi
 export type ModelTierRole =
   | 'main' | 'fast' | 'strong' | 'medium' | 'weak' | 'subagent'
   | 'fallback' | 'multimodal' | 'tts' | 'asr' | 'classifier'
+  | 'embedding' | 'rerank'
 
 // ---- /context analyze（后端 ContextAnalyzeController）----
 export interface ContextAnalyzeRequest {
@@ -2947,4 +2954,25 @@ export interface AstEditPayload {
   truncated: boolean
   more: number
   files: AstEditFileDto[]
+}
+
+/** 旁问（/btw）请求体 · POST /api/v1/sessions/{id}/btw */
+export interface SideQuestionRequest {
+  question: string
+  /** 可选客户端请求 ID（用于 POST /btw/cancel 精确中止本次旁问） */
+  requestId?: string
+}
+
+/** 本次旁问调用的 token 用量（不计入主会话累计账本） */
+export interface SideQuestionUsageDto {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+/** 旁问（/btw）响应体 · POST /api/v1/sessions/{id}/btw */
+export interface SideQuestionResponse {
+  answer: string
+  usage?: SideQuestionUsageDto | null
 }

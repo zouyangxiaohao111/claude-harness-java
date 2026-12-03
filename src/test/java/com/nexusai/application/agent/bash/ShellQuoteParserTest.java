@@ -1,9 +1,15 @@
 package com.nexusai.application.agent.bash;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -113,5 +119,71 @@ class ShellQuoteParserTest {
         assertThat(((ShellQuoteParser.Op) tokens.get(2)).op()).isEqualTo("|");
         assertThat(tokens.get(3)).isEqualTo("grep");
         assertThat(tokens.get(4)).isEqualTo("x");
+    }
+
+    @Test
+    @DisplayName("单引号分支：反斜杠为字面量，不翻倍（对齐 CC singleQuoteForEval/xr）")
+    void quote_singleQuotedBackslash_notDoubled() {
+        // WHY: bash 单引号内反斜杠不转义；旧实现 replace("\\","\\\\") 使 grep -n '\|' 变 '\\|'
+        //      → BRE 匹配 `\|public` 字面量而非 alternation，actual 输出 0 行。
+        assertThat(ShellQuoteParser.quote(List.of("a\\b c"))).isEqualTo("'a\\b c'");
+        assertThat(ShellQuoteParser.quote(List.of("a\\\\b c"))).isEqualTo("'a\\\\b c'");
+    }
+
+    @Test
+    @DisplayName("真实 Git Bash roundtrip：单引号模式内 \\| 不翻倍，original/rewritten 均匹配 3 行")
+    void rearrange_singleQuotedPatternBackslash_roundTrip() throws Exception {
+        String shell;
+        try {
+            shell = ShellResolver.resolveShell();
+        } catch (IllegalStateException e) {
+            Assumptions.assumeTrue(false, "无可用 Posix shell：" + e.getMessage());
+            return;
+        }
+        Path file = Files.createTempFile("sqp-grep-", ".txt");
+        try {
+            Files.write(file, List.of("class ToolRegistry", "public void register", "@Component"));
+            String filePath = file.toAbsolutePath().toString().replace('\\', '/');
+            String pattern = "class ToolRegistry\\|public void register\\|@Component";
+            String original = "grep -n " + ShellQuoteParser.singleQuoteForEval(pattern)
+                + " " + filePath + " | wc -l";
+            assertMatches3(runShell(shell, original), "original");
+
+            String rewritten = "eval " + ShellQuoteParser.rearrangePipeCommand(original);
+            assertThat(rewritten).doesNotContain("\\\\|");
+            assertMatches3(runShell(shell, rewritten), "rewritten");
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    @DisplayName("双引号分支不变：$ / ! / 反引号仍按既有规则转义")
+    void quote_doubleQuoteBranch_dollarBangBacktick_unchanged() {
+        assertThat(ShellQuoteParser.quote(List.of("a'b$HOME"))).isEqualTo("\"a'b\\$HOME\"");
+        assertThat(ShellQuoteParser.quote(List.of("a'b!x"))).isEqualTo("\"a'b\\!x\"");
+        assertThat(ShellQuoteParser.quote(List.of("a'b`date`"))).isEqualTo("\"a'b\\`date\\`\"");
+    }
+
+    private record ShellResult(String out, String err, int exit) {
+    }
+
+    private static ShellResult runShell(String shell, String script) throws Exception {
+        Process p = new ProcessBuilder(shell, "--noprofile", "--norc", "-s").start();
+        try (OutputStream in = p.getOutputStream()) {
+            in.write(script.getBytes(StandardCharsets.UTF_8));
+        }
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        String err = new String(p.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (!p.waitFor(30, TimeUnit.SECONDS)) {
+            p.destroyForcibly();
+            throw new AssertionError("bash timeout: " + script);
+        }
+        return new ShellResult(out, err, p.exitValue());
+    }
+
+    private static void assertMatches3(ShellResult result, String label) {
+        assertThat(result.exit()).as(label + " exit; stderr=" + result.err()).isZero();
+        assertThat(result.out().trim()).as(label + " stdout; stderr=" + result.err()).isEqualTo("3");
     }
 }

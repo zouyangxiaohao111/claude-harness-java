@@ -9,15 +9,22 @@ import com.nexusai.application.agent.compact.CompactProgressEvent;
 import com.nexusai.application.agent.compact.CompactWarningState;
 import com.nexusai.application.agent.compact.MicroCompactor;
 import com.nexusai.application.agent.compact.PostCompactionState;
+import com.nexusai.application.agent.compact.PreCompactBlockedException;
 import com.nexusai.application.agent.compact.ReactiveCompactor;
 import com.nexusai.application.agent.compact.fork.CacheSafeParams;
 import com.nexusai.application.agent.memory.SessionMemoryService;
 import com.nexusai.application.agent.permission.PermissionMode;
+import com.nexusai.application.agent.permission.hook.CommandHook;
+import com.nexusai.application.agent.permission.hook.CommandHookExecutor;
+import com.nexusai.application.agent.permission.hook.GenericHook;
+import com.nexusai.application.agent.permission.hook.HookEventType;
+import com.nexusai.application.agent.permission.hook.HookRegistry;
 import com.nexusai.application.agent.prompt.GitStatusProvider;
 import com.nexusai.application.agent.prompt.SystemPrompt;
 import com.nexusai.application.agent.prompt.SystemPromptContextProvider;
 import com.nexusai.application.agent.prompt.UserContextProvider;
 import com.nexusai.application.agent.tool.AbortController;
+import com.nexusai.application.agent.tool.SDKStatus;
 import com.nexusai.application.agent.tool.ToolUseContext;
 import com.nexusai.model.session.dto.ChatMessageDto;
 import com.nexusai.model.session.dto.FinishReason;
@@ -833,6 +840,135 @@ class CompactCommandCcContractTest {
         assertThat(result.compactionResult()).as("前置：压缩真的跑过（否则下面的空断言无意义）").isNotNull();
         assertThat(pushes).as("manual 成功链必须推送 token_warning（前端横幅依赖）").isNotEmpty();
         assertThat(pushes.get(0).sessionId()).as("载荷会话归属正确").isEqualTo(SESSION);
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // [Fix-PreCompact-Guard] /compact 标准路径 + reactive-only 路径阻断闭环
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] manual /compact 标准路径被 PreCompact 阻断：原文无 Error prefix、单条 warning、跳过收尾清理、CompactEnd+NULL 闭合")
+    void manualCompact_preCompactHookBlocked_preservesRawMessageWithoutErrorPrefixAndSkipsCleanup() {
+        CommandHook hook = new CommandHook("manual-gate.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "manual deny", "manual deny", 2, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("manual-precompact-block", ev -> exit2, HookEventType.PRE_COMPACT);
+
+        AtomicInteger summaryCalls = new AtomicInteger();
+        AtomicInteger clearCacheCalls = new AtomicInteger();
+        List<CompactProgressEvent> events = new ArrayList<>();
+        List<CompactConversation.CompactionNotification> notifications = new ArrayList<>();
+        List<SDKStatus> sdkStatuses = new ArrayList<>();
+        SessionMemoryService.setLastSummarizedMessageId(SESSION, "keep-cursor-m1");
+
+        CompactConversationContext cc = new CompactConversationContext()
+            .setSessionId(SESSION)
+            .setAgentId(AGENT)
+            .setModel("claude-sonnet-4-5")
+            .setQuerySource("compact")
+            .setHookRegistry(registry)
+            .setOnCompactProgress(events::add)
+            .setNotification(notifications::add)
+            .setSdkStatusSetter(sdkStatuses::add)
+            .setSummaryProducer((m, p, t) -> {
+                summaryCalls.incrementAndGet();
+                return new CompactConversation.SummaryResult("never", null);
+            });
+
+        List<ChatMessageDto> history = List.of(
+            msg("m1", Role.user, "hi"),
+            msg("m2", Role.assistant, "hello"));
+        CompactCommandContext cmdCtx = new CompactCommandContext(
+            history, SESSION, AGENT, "compact", false, new AbortController(),
+            null, new MicroCompactor(), null, () -> cc, () -> { }, clearCacheCalls::incrementAndGet,
+            null, null, null, null, null, false, () -> false, null, events::add);
+
+        assertThatThrownBy(() -> CompactCommand.call("", cmdCtx))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Compaction blocked by PreCompact hook: [manual-gate.sh]: manual deny")
+            .satisfies(ex -> assertThat(ex.getMessage()).doesNotStartWith(CompactCommand.ERROR_PREFIX))
+            .hasCauseInstanceOf(PreCompactBlockedException.class);
+
+        assertThat(summaryCalls.get()).isZero();
+        assertThat(clearCacheCalls.get()).as("阻断不得执行成功收尾链").isZero();
+        assertThat(SessionMemoryService.getLastSummarizedMessageId(SESSION)).isEqualTo("keep-cursor-m1");
+        assertThat(events).noneMatch(e -> e instanceof CompactProgressEvent.CompactStart);
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.CompactEnd);
+        assertThat(sdkStatuses.get(sdkStatuses.size() - 1)).isEqualTo(SDKStatus.NULL);
+        assertThat(notifications).hasSize(1);
+        assertThat(notifications.get(0).key()).isEqualTo("compaction-blocked-by-hook");
+        assertThat(notifications.get(0).color()).isEqualTo("warning");
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] reactive-only /compact 被 PreCompact 阻断：reactiveCompactOnPromptTooLong=0、CompactStart=0、原文无 Error prefix、CompactEnd+NULL 闭合")
+    void reactiveOnlyCompact_preCompactHookBlocked_skipsReactiveCompactorAndPreservesRawMessage() {
+        CommandHook hook = new CommandHook("reactive-gate.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult decisionBlock = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult(
+                "{\"decision\":\"block\",\"reason\":\"reactive deny\"}", "", "", 0, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("reactive-precompact-block", ev -> decisionBlock, HookEventType.PRE_COMPACT);
+
+        AtomicInteger reactiveCalls = new AtomicInteger();
+        AtomicInteger clearCacheCalls = new AtomicInteger();
+        List<CompactProgressEvent> events = new ArrayList<>();
+        List<CompactConversation.CompactionNotification> notifications = new ArrayList<>();
+        List<SDKStatus> sdkStatuses = new ArrayList<>();
+
+        ReactiveCompactor reactiveOnly = new ReactiveCompactor(
+            msgs -> 200_000,
+            (prompt, msgs, ctx) -> new CompactConversation.SummaryResult("never", null)) {
+            @Override
+            public boolean isReactiveOnlyMode() {
+                return true;
+            }
+
+            @Override
+            public ReactiveCompactor.ReactiveCompactOutcome reactiveCompactOnPromptTooLong(
+                    List<ChatMessageDto> messages, CompactConversationContext ccCtx, String customInstructions) {
+                reactiveCalls.incrementAndGet();
+                return super.reactiveCompactOnPromptTooLong(messages, ccCtx, customInstructions);
+            }
+        };
+
+        CompactConversationContext cc = new CompactConversationContext()
+            .setSessionId(SESSION)
+            .setAgentId(AGENT)
+            .setModel("claude-sonnet-4-5")
+            .setQuerySource("compact")
+            .setHookRegistry(registry)
+            .setOnCompactProgress(events::add)
+            .setNotification(notifications::add)
+            .setSdkStatusSetter(sdkStatuses::add);
+
+        List<ChatMessageDto> history = List.of(
+            msg("m1", Role.user, "hi"),
+            msg("m2", Role.assistant, "hello"));
+        CompactCommandContext cmdCtx = new CompactCommandContext(
+            history, SESSION, AGENT, "compact", false, new AbortController(),
+            null, new MicroCompactor(), reactiveOnly, () -> cc, () -> { }, clearCacheCalls::incrementAndGet,
+            null, null, null, null, null, false, () -> false, null, events::add);
+
+        assertThatThrownBy(() -> CompactCommand.call("focus", cmdCtx))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Compaction blocked by PreCompact hook: [reactive-gate.sh]: reactive deny")
+            .satisfies(ex -> assertThat(ex.getMessage()).doesNotStartWith(CompactCommand.ERROR_PREFIX))
+            .hasCauseInstanceOf(PreCompactBlockedException.class);
+
+        assertThat(reactiveCalls.get()).as("reactive-only 阻断后不得调用 reactiveCompactOnPromptTooLong").isZero();
+        assertThat(clearCacheCalls.get()).isZero();
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.HooksStart hs
+            && hs.hookType() == CompactProgressEvent.HooksStart.HookType.PRE_COMPACT);
+        assertThat(events).noneMatch(e -> e instanceof CompactProgressEvent.CompactStart);
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.CompactEnd);
+        assertThat(sdkStatuses.get(sdkStatuses.size() - 1)).isEqualTo(SDKStatus.NULL);
+        assertThat(notifications).hasSize(1);
+        assertThat(notifications.get(0).key()).isEqualTo("compaction-blocked-by-hook");
+        assertThat(notifications.get(0).color()).isEqualTo("warning");
     }
 
 }

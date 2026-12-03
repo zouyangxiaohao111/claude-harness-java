@@ -1,6 +1,6 @@
-import { api, ApiError } from './rest'
+import { api, ApiError, BASE_URL } from './rest'
 import { isCommonResult } from './peerInboxOutcome'
-import type { ActiveTodaySessionsResponse, SessionDto, SessionSearchPage, SessionCreateRequest, SessionUpdateRequest, SessionToolDto, SessionToolPatchRequest, SessionToolCategory, SessionToolCategoryToggleRequest, SessionUsageResponse, ComputerUseApproval, ForkSessionRequest, ForkSessionResponse, PlanExitRequest, PlanExitResponse, SessionModeDto, SessionModeToggleRequest } from './types'
+import type { ActiveTodaySessionsResponse, SessionDto, SessionSearchPage, SessionCreateRequest, SessionUpdateRequest, SessionToolDto, SessionToolPatchRequest, SessionToolCategory, SessionToolCategoryToggleRequest, SessionUsageResponse, ComputerUseApproval, ForkSessionRequest, ForkSessionResponse, PlanExitRequest, PlanExitResponse, SessionModeDto, SessionModeToggleRequest, SideQuestionRequest, SideQuestionResponse } from './types'
 
 /**
  * [V329] 拆统一返回体：成功 = `success === true && code === 0`。
@@ -122,6 +122,37 @@ export const sessionApi = {
       method: 'PUT',
       body: { enabled, cascadeExitUnattended } satisfies SessionModeToggleRequest,
     })),
+
+  /**
+   * 旁问（/btw · 单次隔离调用）：基于发起时的当前会话有效历史，禁工具、单轮、不写主会话。
+   * 支持传 `signal` 与 `requestId` 配合 `cancelBtw` 即时中止。
+   */
+  askBtw: (id: string, question: string, opts?: { requestId?: string; signal?: AbortSignal }) =>
+    api<SideQuestionResponse>(`/sessions/${encodeURIComponent(id)}/btw`, {
+      method: 'POST',
+      body: {
+        question,
+        ...(opts?.requestId ? { requestId: opts.requestId } : {}),
+      } satisfies SideQuestionRequest,
+      signal: opts?.signal,
+    }),
+
+  /**
+   * 旁问取消（POST /sessions/{id}/btw/cancel · fire-and-forget）：
+   * 前端关闭面板 / 按 Esc / 点击「取消并关闭」时触发，立即中止后端在途 LLM 请求。
+   */
+  cancelBtw: (id: string, requestId?: string): void => {
+    try {
+      void fetch(`${BASE_URL}/sessions/${encodeURIComponent(id)}/btw/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Env': 'react' },
+        body: JSON.stringify(requestId ? { requestId } : {}),
+        keepalive: true,
+      }).catch(() => { /* 客户端已中止，取消通知失败不打扰用户 */ })
+    } catch {
+      /* 测试环境无 fetch 或已卸载：忽略 */
+    }
+  },
 }
 
 /**

@@ -3,6 +3,10 @@ package com.nexusai.application.agent.tasks;
 import com.nexusai.application.agent.agent.CwdResolution;
 import com.nexusai.application.agent.memory.AutoMemPaths;
 import com.nexusai.application.agent.skill.NexusaiPaths;
+import com.nexusai.application.agent.subagent.AutonomousAgentLoop;
+import com.nexusai.application.agent.team.InProcessTeammateTaskRegistry;
+import com.nexusai.application.agent.team.InProcessTeammateTaskState;
+import com.nexusai.application.agent.team.TeammateIdentity;
 import com.nexusai.application.agent.tool.AbortController;
 import jakarta.annotation.Nullable;
 import org.slf4j.Logger;
@@ -60,6 +64,10 @@ public class BackgroundTaskRunner {
      */
     private final ConcurrentMap<String, AbortController> taskAbortControllers = new ConcurrentHashMap<>();
     /**
+     * 仅用于无 AbortController 注册项的遗留 unowned {@link #killAsyncAgent} 路径的占位代际标记。
+     */
+    private static final Object LEGACY_STOP_PENDING_TOKEN = new Object();
+    /**
      * CC {@code stopPendingAgentIds} 等价物（claude.exe agentProcessRegistry: {@code I6e}/{@code Hmo}/{@code Gq}）：
      * stop 请求已登记、但 worker 尚未退出。
      *
@@ -67,9 +75,13 @@ public class BackgroundTaskRunner {
      * 有一个窗口。该窗口内 resume 会起第二个 worker（同一 transcript 双写、结果交错）。CC 在
      * resume 前用 {@code Gq(agentId)} 检查本集合，命中即拒绝并提示「still stopping」。
      *
-     * <p><b>生命周期</b>：kill 时加入；worker 线程 finally 经 {@link #clearStopPending} 移除。
+     * <p><b>[Fix-Recovery-Finalizer] 代际隔离</b>：条目按 {@code localAgentLockFor(taskId)} 保护，
+     * 以 {@link java.util.IdentityHashMap} 记录 {@code expectedAbortController(==) -> ownerSessionId}。
+     * 旧 worker 退出时通过 {@link #clearStopPendingOwned} 即使已被解绑/逐出仍可清理自身旧标记（不留残留），
+     * 同时绝不误清后来同 id 新代际的 stop-pending 标记。
      */
-    private final java.util.Set<String> stopPendingAgentIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final ConcurrentMap<String, java.util.IdentityHashMap<Object, String>> stopPendingGenerations =
+        new ConcurrentHashMap<>();
     /**
      * [stop-double-write] 内存停止标记 · 对齐 CC {@code Fat()}（claude.exe 2.1.328 偏移 334311557：
      * {@code {stoppedByUser:true, userStopCount:(t.userStopCount??0)+1}}）。磁盘侧见
@@ -96,6 +108,38 @@ public class BackgroundTaskRunner {
     public void setStopMarkers(com.nexusai.application.agent.subagent.StopMarkers stopMarkers) {
         this.stopMarkers = stopMarkers;
     }
+    /**
+     * [Fix-Recovery-Close BLOCKER-2] 按 taskId 哈希分片锁，仅用于普通 LOCAL_AGENT 的
+     * 注册与 owned-binding 取消原子性（不串行化不同 owner/taskId，绝不与 NotificationQueue 嵌套）。
+     */
+    private final Object[] localAgentLocks = createLocalAgentLocks();
+
+    private static Object[] createLocalAgentLocks() {
+        Object[] locks = new Object[32];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private Object localAgentLockFor(String taskId) {
+        int idx = (taskId.hashCode() & Integer.MAX_VALUE) % localAgentLocks.length;
+        return localAgentLocks[idx];
+    }
+
+    /** 只读暴露底层 NotificationQueue，供 ResumeService / SubagentTool 绑定同一会话关闭栅栏。 */
+    @Nullable
+    public NotificationQueue notificationQueue() {
+        return notificationQueue;
+    }
+
+    /** 查询指定 ownerSessionId 是否已在 NotificationQueue 关闭 task-notification 通道。 */
+    public boolean isOwnerSessionClosed(@Nullable String ownerSessionId) {
+        return notificationQueue != null
+            && ownerSessionId != null && !ownerSessionId.isBlank()
+            && notificationQueue.isSessionClosedForTaskNotifications(ownerSessionId);
+    }
+
     private final NotificationQueue notificationQueue;
     private final TaskFrameworkService frameworkService;
     /** SDK 事件队列（可为 null —— 测试直构无 bean 时不发 SDK 事件）· OPD-TS-22 task_notification 通道 */
@@ -787,7 +831,25 @@ public class BackgroundTaskRunner {
      *                             无 MDC）；null = 回落全局。
      * @return 已注册的 BackgroundTask
      */
+    /**
+     * [Fix-Recovery-Finalizer] 原子返回本次 async agent 注册的 {@code (BackgroundTask, AbortController)} 句柄，
+     * 消除注册后再按裸 taskId 二次查表取 controller 的 TOCTOU 窗口。
+     */
+    public record AsyncAgentRegistration(BackgroundTask task, AbortController abortController) {}
+
     public BackgroundTask registerAsyncAgent(
+            String agentId, String description, String prompt,
+            String selectedAgentType, @Nullable AbortController parentAbortController,
+            String createSessionId) {
+        return registerAsyncAgentOwned(
+            agentId, description, prompt, selectedAgentType, parentAbortController, createSessionId
+        ).task();
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 注册 async agent 并原子返回本次代际的 {@link AsyncAgentRegistration} 句柄。
+     */
+    public AsyncAgentRegistration registerAsyncAgentOwned(
             String agentId, String description, String prompt,
             String selectedAgentType, @Nullable AbortController parentAbortController,
             String createSessionId) {
@@ -830,17 +892,127 @@ public class BackgroundTaskRunner {
             null,           // worktreePath（FORK-02，注册时未知，由 SubagentExecutor Step 21.0 登记）
             null            // worktreeBranch（FORK-02）
         );
-        tasks.put(taskId, task);
         // OPD-TP-21: task-scoped AbortController（父非 null → child 级联；null → 独立 unlinked）。
         // 对齐 CC LocalAgentTask.tsx:486-489 决策 + CC runAgent.ts:526 async 独立控制器。
         AbortController taskAbort = parentAbortController != null
             ? parentAbortController.createChild()
             : new AbortController();
-        taskAbortControllers.put(taskId, taskAbort);
-        frameworkService.registerTask(task);
+        synchronized (localAgentLockFor(taskId)) {
+            tasks.put(taskId, task);
+            taskAbortControllers.put(taskId, taskAbort);
+            if (frameworkService != null) {
+                frameworkService.registerTask(task);
+            }
+        }
         log.info("BackgroundTaskRunner: async agent registered taskId={} type={} abortController={}",
             taskId, selectedAgentType, taskAbort);
-        return task;
+        return new AsyncAgentRegistration(task, taskAbort);
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 在 {@link #localAgentLockFor(String)} 内原子读取当前属于
+     * {@code expectedOwnerSessionId} 的 {@code LOCAL_AGENT} 注册句柄；类型/owner 不匹配或无 controller → null。
+     */
+    @Nullable
+    public AsyncAgentRegistration getOwnedAsyncAgentRegistration(
+            String taskId, @Nullable String expectedOwnerSessionId) {
+        if (taskId == null || taskId.isBlank()) {
+            return null;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            BackgroundTask current = tasks.get(taskId);
+            AbortController currentAbort = taskAbortControllers.get(taskId);
+            if (current == null
+                    || current.type() != TaskType.LOCAL_AGENT
+                    || currentAbort == null
+                    || !matchesOwnedSession(current.sessionId(), expectedOwnerSessionId)) {
+                return null;
+            }
+            return new AsyncAgentRegistration(current, currentAbort);
+        }
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 原子判定 {@code taskId} 当前是否仍由
+     * {@code (expectedOwnerSessionId, expectedAbortController)} 持有且处于 {@code RUNNING}。
+     */
+    public boolean isAsyncAgentOwnedBy(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            BackgroundTask current = tasks.get(taskId);
+            AbortController currentAbort = taskAbortControllers.get(taskId);
+            return current != null
+                && current.type() == TaskType.LOCAL_AGENT
+                && current.status() == BackgroundTaskStatus.RUNNING
+                && currentAbort == expectedAbortController
+                && matchesOwnedSession(current.sessionId(), expectedOwnerSessionId);
+        }
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 原子判定 {@code taskId} 当前是否存在任意活跃（RUNNING）{@code LOCAL_AGENT} 注册。
+     */
+    public boolean hasActiveAsyncAgent(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            BackgroundTask current = tasks.get(taskId);
+            return current != null
+                && current.type() == TaskType.LOCAL_AGENT
+                && current.status() == BackgroundTaskStatus.RUNNING;
+        }
+    }
+
+    private static boolean matchesOwnedSession(@Nullable String currentSessionId,
+                                               @Nullable String expectedOwnerSessionId) {
+        boolean currentBlank = currentSessionId == null || currentSessionId.isBlank();
+        boolean expectedBlank = expectedOwnerSessionId == null || expectedOwnerSessionId.isBlank();
+        if (currentBlank && expectedBlank) {
+            return true;
+        }
+        if (currentBlank || expectedBlank) {
+            return false;
+        }
+        return NotificationQueue.matchesOwnerSession(currentSessionId, expectedOwnerSessionId);
+    }
+
+    private void markStopPendingLocked(String taskId,
+                                       @Nullable String ownerSessionId,
+                                       @Nullable AbortController generationAbort) {
+        Object token = generationAbort != null ? generationAbort : LEGACY_STOP_PENDING_TOKEN;
+        java.util.IdentityHashMap<Object, String> gens = stopPendingGenerations.computeIfAbsent(
+            taskId, k -> new java.util.IdentityHashMap<>());
+        gens.put(token, ownerSessionId != null ? ownerSessionId : "");
+    }
+
+    private boolean clearStopPendingLocked(String taskId,
+                                           @Nullable String expectedOwnerSessionId,
+                                           @Nullable AbortController expectedAbortController,
+                                           boolean checkOwner) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null) {
+            return false;
+        }
+        java.util.IdentityHashMap<Object, String> gens = stopPendingGenerations.get(taskId);
+        if (gens == null || !gens.containsKey(expectedAbortController)) {
+            return false;
+        }
+        if (checkOwner) {
+            String storedOwner = gens.get(expectedAbortController);
+            if (!matchesOwnedSession(storedOwner, expectedOwnerSessionId)) {
+                return false;
+            }
+        }
+        gens.remove(expectedAbortController);
+        if (gens.isEmpty()) {
+            stopPendingGenerations.remove(taskId, gens);
+        }
+        return true;
     }
 
     /**
@@ -1347,24 +1519,312 @@ public class BackgroundTaskRunner {
     }
 
     /**
+     * [Fix-Recovery-Close BLOCKER-2] 按 {@code (taskId, expectedOwnerSessionId, expectedAbortController)}
+     * 三重所有权精确取消并可选清理普通 {@code LOCAL_AGENT} 注册实例。
+     *
+     * <p>WHY：当前 {@link #registerAsyncAgent} 中 {@code taskId === agentId}，字符串本身不具备代际唯一性。
+     * 通过核验本次注册新建的 {@link AbortController} 引用相等（{@code ==}）以及 {@code ownerSessionId}，
+     * 确保旧注册的取消绝不误杀后来同 {@code agentId} 的新注册，且跨 owner 严格隔离。
+     *
+     * @param taskId                  真实注册的后台任务 id
+     * @param expectedOwnerSessionId  期望 owner 会话键（非空时必须匹配 {@code task.sessionId()}）
+     * @param expectedAbortController 本次注册捕获的 {@link AbortController} 引用（非空时必须严格引用相等）
+     * @param evictFromStores         true = 会话关闭/在途取消清理：推进 KILLED+notified 后从本地 tasks 与
+     *                                {@link TaskFrameworkService} 精确逐出（不留 RUNNING / Framework 残留）
+     * @return true 命中并终止/清理了本次归属注册实例；false 未命中/owner 不匹配/已被后续同 id 新注册替代
+     */
+    public boolean cancelOwnedAsyncAgent(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController,
+            boolean evictFromStores) {
+        if (taskId == null || taskId.isBlank()) {
+            if (expectedAbortController != null) {
+                expectedAbortController.abort();
+            }
+            return false;
+        }
+        // [Fix-Recovery-Finalizer] 缺少 expectedAbortController 无法证明代际归属，拒绝回落按 id 误杀当前任务
+        if (expectedAbortController == null) {
+            return false;
+        }
+        AbortController toAbort = expectedAbortController;
+        BackgroundTask killed = null;
+        boolean transitionedRunning = false;
+        synchronized (localAgentLockFor(taskId)) {
+            BackgroundTask current = tasks.get(taskId);
+            AbortController currentAbort = taskAbortControllers.get(taskId);
+            if (currentAbort != expectedAbortController) {
+                // 当前注册已被新代际替换或已清理：绝不触碰当前 tasks / taskAbortControllers / frameworkService
+                current = null;
+            }
+            if (current != null && current.type() == TaskType.LOCAL_AGENT
+                    && matchesOwnedSession(current.sessionId(), expectedOwnerSessionId)) {
+                if (current.status() == BackgroundTaskStatus.RUNNING) {
+                    if (!evictFromStores) {
+                        markStopPendingLocked(taskId, current.sessionId(), currentAbort);
+                    }
+                    killed = current
+                        .withStatus(BackgroundTaskStatus.KILLED)
+                        .withEndTime(System.currentTimeMillis())
+                        .withNotified();
+                    tasks.put(taskId, killed);
+                    if (frameworkService != null) {
+                        frameworkService.updateTaskState(taskId, killed);
+                    }
+                    taskAbortControllers.remove(taskId, currentAbort);
+                    toAbort = currentAbort;
+                    transitionedRunning = true;
+                } else if (evictFromStores && current.status().isTerminal()) {
+                    killed = current.notified() ? current : current.withNotified();
+                    if (frameworkService != null) {
+                        frameworkService.updateTaskState(taskId, killed);
+                    }
+                }
+                if (evictFromStores && killed != null) {
+                    tasks.remove(taskId, killed);
+                    taskAbortControllers.remove(taskId, currentAbort);
+                    if (frameworkService != null) {
+                        frameworkService.evictTerminalTask(taskId);
+                    }
+                }
+            }
+        }
+        // 锁外执行真实 abort 与外部通知，严禁持锁调用外部回调/NQ
+        if (toAbort != null) {
+            toAbort.abort();
+        }
+        if (transitionedRunning && killed != null) {
+            if (notificationQueue != null && !isOwnerSessionClosed(killed.sessionId())) {
+                String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
+                    killed, null, killed.worktreePath(), killed.worktreeBranch());
+                notificationQueue.enqueuePendingNotification(
+                    new NotificationQueue.QueueItem(xml, "task-notification",
+                        null, null, null, false, null, false, null, killed.sessionId()));
+            }
+            emitTerminatedSdk(killed);
+            log.info("BackgroundTaskRunner: owned async agent task {} cancelled (owner={}, evicted={})",
+                taskId, expectedOwnerSessionId, evictFromStores);
+            return true;
+        }
+        return killed != null;
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 按 {@code (taskId, expectedOwnerSessionId, expectedAbortController)}
+     * 原子推进异步子代理至 {@code COMPLETED}。代际/owner 不符或已终态 → 返回 {@code false}，零副作用。
+     */
+    public boolean completeOwnedAsyncAgent(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController,
+            AsyncAgentResult result) {
+        return transitionOwnedToTerminal(
+            taskId, expectedOwnerSessionId, expectedAbortController,
+            BackgroundTaskStatus.COMPLETED, result);
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 按 {@code (taskId, expectedOwnerSessionId, expectedAbortController)}
+     * 原子推进异步子代理至 {@code FAILED}。代际/owner 不符或已终态 → 返回 {@code false}，零副作用。
+     */
+    public boolean failOwnedAsyncAgent(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController,
+            String error) {
+        return transitionOwnedToTerminal(
+            taskId, expectedOwnerSessionId, expectedAbortController,
+            BackgroundTaskStatus.FAILED, AsyncAgentResult.failure(error, taskId));
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 按 {@code (taskId, expectedOwnerSessionId, expectedAbortController)}
+     * 原子推进异步子代理至 {@code KILLED}（携带部分结果）。代际/owner 不符或已终态 → 返回 {@code false}，零副作用。
+     */
+    public boolean killOwnedAsyncAgent(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController,
+            @Nullable AsyncAgentResult result) {
+        return transitionOwnedToTerminal(
+            taskId, expectedOwnerSessionId, expectedAbortController,
+            BackgroundTaskStatus.KILLED, result);
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 单一锁内原子校验 {@code (taskId, expectedOwnerSessionId, expectedAbortController)}、
+     * 推进终态、同步 {@link TaskFrameworkService} 与代际 {@code stopPending} 清理；
+     * 锁外仅使用锁内捕获的旧任务快照执行 abort / 通知 / SDK 事件，绝不锁外按 id 重查。
+     */
+    private boolean transitionOwnedToTerminal(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController,
+            BackgroundTaskStatus next,
+            @Nullable AsyncAgentResult result) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null || next == null) {
+            return false;
+        }
+        BackgroundTask terminalSnapshot = null;
+        AbortController abortToFire = null;
+        boolean transitioned = false;
+        synchronized (localAgentLockFor(taskId)) {
+            // 无论本代际是否已被提前 kill/evict，都在同一分片锁内按 (owner, expectedAbortController)
+            // 清理属于本代际的 stopPending（绝不碰他代际，也不因解绑后失去授权留下旧 flag）
+            clearStopPendingLocked(taskId, expectedOwnerSessionId, expectedAbortController, true);
+
+            BackgroundTask current = tasks.get(taskId);
+            AbortController currentAbort = taskAbortControllers.get(taskId);
+            if (current == null
+                    || current.type() != TaskType.LOCAL_AGENT
+                    || currentAbort != expectedAbortController
+                    || !matchesOwnedSession(current.sessionId(), expectedOwnerSessionId)) {
+                return false;
+            }
+            if (current.status() != BackgroundTaskStatus.RUNNING) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            if (next == BackgroundTaskStatus.KILLED) {
+                terminalSnapshot = current
+                    .withStatus(BackgroundTaskStatus.KILLED)
+                    .withEndTime(now)
+                    .withNotified();
+                tasks.put(taskId, terminalSnapshot);
+                if (frameworkService != null) {
+                    frameworkService.updateTaskState(taskId, terminalSnapshot);
+                }
+                taskAbortControllers.remove(taskId, expectedAbortController);
+                abortToFire = expectedAbortController;
+            } else {
+                terminalSnapshot = current
+                    .withStatus(next)
+                    .withEndTime(now)
+                    .withResult(result != null && result.summary() != null && !result.summary().isBlank()
+                        ? result.summary() : null)
+                    .withError(next == BackgroundTaskStatus.FAILED && result != null && result.summary() != null
+                        ? result.summary() : null)
+                    .withNotified();
+                tasks.put(taskId, terminalSnapshot);
+                if (frameworkService != null) {
+                    frameworkService.updateTaskState(taskId, terminalSnapshot);
+                    frameworkService.evictTerminalTask(taskId);
+                }
+                taskAbortControllers.remove(taskId, expectedAbortController);
+            }
+            transitioned = true;
+        }
+
+        if (!transitioned || terminalSnapshot == null) {
+            return false;
+        }
+        // 锁外执行 abort 与外部通知，仅消费锁内捕获的旧任务快照，严禁锁外按 id 重查
+        if (abortToFire != null) {
+            abortToFire.abort();
+        }
+        if (notificationQueue != null && !isOwnerSessionClosed(terminalSnapshot.sessionId())) {
+            String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
+                terminalSnapshot, result, terminalSnapshot.worktreePath(), terminalSnapshot.worktreeBranch());
+            log.debug("[notify-trace] owned enqueue 前 task={} next={} session={} queueSize={}",
+                taskId, next, terminalSnapshot.sessionId(), notificationQueue.size());
+            notificationQueue.enqueuePendingNotification(
+                new NotificationQueue.QueueItem(xml, "task-notification",
+                    null, null, null, false, null, false, null, terminalSnapshot.sessionId()));
+            log.debug("[notify-trace] owned enqueue 后 task={} queueSize={}", taskId, notificationQueue.size());
+        }
+        emitTerminatedSdk(terminalSnapshot);
+        log.info("BackgroundTaskRunner.transitionOwnedToTerminal: task {} 推进到 {} (owner={}, endTime={})",
+            taskId, next.getStatusString(), terminalSnapshot.sessionId(), terminalSnapshot.endTime());
+        return true;
+    }
+
+    /**
      * 该 task（taskId === agentId）是否「已请求停止、但 worker 尚未退出」。
      *
      * <p>对齐 CC {@code Gq()}（claude.exe agentProcessRegistry: {@code stopPendingAgentIds.has(id)}）：
      * resume 入口据此拒绝并提示等待，避免与正在退出的旧 worker 并发。
      */
     public boolean isStopPending(String taskId) {
-        return taskId != null && stopPendingAgentIds.contains(taskId);
+        if (taskId == null || taskId.isBlank()) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            java.util.IdentityHashMap<Object, String> gens = stopPendingGenerations.get(taskId);
+            return gens != null && !gens.isEmpty();
+        }
     }
 
     /**
-     * worker 线程退出后清理 stop-pending 标记（幂等）。
-     *
-     * <p>由 worker 的 {@code finally} 调用（spawn / resume 两条 worker 都要调）——否则标记永久残留，
-     * 该 agent 之后所有 resume 都被误判为「still stopping」。
+     * [Fix-Recovery-Finalizer] 按代际查询 {@code (taskId, expectedAbortController)} 是否处于 stop-pending。
+     */
+    public boolean isStopPendingOwned(String taskId, @Nullable AbortController expectedAbortController) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            java.util.IdentityHashMap<Object, String> gens = stopPendingGenerations.get(taskId);
+            return gens != null && gens.containsKey(expectedAbortController);
+        }
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 按 {@code (taskId, expectedOwnerSessionId, expectedAbortController)} 查询 stop-pending。
+     */
+    public boolean isStopPendingOwned(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            java.util.IdentityHashMap<Object, String> gens = stopPendingGenerations.get(taskId);
+            if (gens == null || !gens.containsKey(expectedAbortController)) {
+                return false;
+            }
+            return matchesOwnedSession(gens.get(expectedAbortController), expectedOwnerSessionId);
+        }
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 仅清理属于 {@code (taskId, expectedAbortController)} 的 stop-pending 标记；
+     * 即使该代际已被解绑/逐出仍可清理自身旧标记，同时绝不误清其他代际的 stop-pending。
+     */
+    public boolean clearStopPendingOwned(String taskId, @Nullable AbortController expectedAbortController) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            return clearStopPendingLocked(taskId, null, expectedAbortController, false);
+        }
+    }
+
+    /**
+     * [Fix-Recovery-Finalizer] 仅清理属于 {@code (taskId, expectedOwnerSessionId, expectedAbortController)}
+     * 的 stop-pending 标记。
+     */
+    public boolean clearStopPendingOwned(
+            String taskId,
+            @Nullable String expectedOwnerSessionId,
+            @Nullable AbortController expectedAbortController) {
+        if (taskId == null || taskId.isBlank() || expectedAbortController == null) {
+            return false;
+        }
+        synchronized (localAgentLockFor(taskId)) {
+            return clearStopPendingLocked(taskId, expectedOwnerSessionId, expectedAbortController, true);
+        }
+    }
+
+    /**
+     * worker 线程退出后清理 stop-pending 标记（幂等；保留旧公开契约供外部真实调用者使用，
+     * 异步 worker 路径一律改走 {@link #clearStopPendingOwned}）。
      */
     public void clearStopPending(String taskId) {
-        if (taskId != null) {
-            stopPendingAgentIds.remove(taskId);
+        if (taskId != null && !taskId.isBlank()) {
+            synchronized (localAgentLockFor(taskId)) {
+                stopPendingGenerations.remove(taskId);
+            }
         }
     }
 
@@ -1377,49 +1837,46 @@ public class BackgroundTaskRunner {
      * Phase 3: 杀死 async agent task（携带部分结果）· 对齐 CC runAsyncAgentLifecycle AbortError
      * 路径 (agentToolUtils.ts:640-668 killAsyncAgent + extractPartialResult).
      *
-     * <p>通知经 {@link TaskNotificationBuilder#buildEnqueueAgentNotification} agent 格式:
-     * summary {@code Agent "..." was stopped} + {@code <result>} 段承载 partialResult
-     * (CC LocalAgentTask.tsx:249 resultSection; killed 无 usage 段, CC :250 仅 completed).
-     *
-     * <p><b>OPD-TP-21</b>: 标 KILLED 后调用 task-scoped {@code abortController.abort()} —
-     * 对齐 CC LocalAgentTask.tsx:288 {@code task.abortController?.abort()} 直接中断 worker
-     * 查询循环（SubagentExecutor.java:2553/2669-2675 onCancel → state.cancel → "aborted" 结果
-     * → finalizeKilled 链）。随后清注册表（对齐 CC :295 kill 后 {@code abortController: undefined}）。
-     * abort() 幂等（AbortController CAS）——worker 自身 AbortError 路径再调 kill 无副作用。
-     *
-     * @param taskId task id (= agentId.toString())
-     * @param result killed 结果 (summary = 部分结果文本; null = TaskStopTool 裸 kill 路径)
-     * @return true 实际执行了 kill; false task 不存在 / 已非 running / 已 KILLED
+     * <p>保留给人工 TaskStop / stopTask 等对当前活跃任务的真实调用者；异步 worker 终态路径须走
+     * {@link #killOwnedAsyncAgent}。状态推进与 stopPending 登记在 {@link #localAgentLockFor(String)} 内原子完成，
+     * abort 与外部通知在锁外基于锁内捕获快照执行。
      */
     public boolean killAsyncAgent(String taskId, AsyncAgentResult result) {
-        BackgroundTask current = tasks.get(taskId);
-        if (current == null) {
-            if (log.isDebugEnabled()) {
-                log.debug("BackgroundTaskRunner.killAsyncAgent: task {} 不存在", taskId);
-            }
+        if (taskId == null || taskId.isBlank()) {
             return false;
         }
-        // only-if-running 守卫 (CC stopTask 等价)
-        if (current.status() != BackgroundTaskStatus.RUNNING) {
-            if (log.isDebugEnabled()) {
-                log.debug("BackgroundTaskRunner.killAsyncAgent: task {} status={} 非 running, 跳过",
-                    taskId, current.status().getStatusString());
+        BackgroundTask killed = null;
+        AbortController taskAbort = null;
+        synchronized (localAgentLockFor(taskId)) {
+            BackgroundTask current = tasks.get(taskId);
+            if (current == null) {
+                if (log.isDebugEnabled()) {
+                    log.debug("BackgroundTaskRunner.killAsyncAgent: task {} 不存在", taskId);
+                }
+                return false;
             }
-            return false;
+            // only-if-running 守卫 (CC stopTask 等价)
+            if (current.status() != BackgroundTaskStatus.RUNNING) {
+                if (log.isDebugEnabled()) {
+                    log.debug("BackgroundTaskRunner.killAsyncAgent: task {} status={} 非 running, 跳过",
+                        taskId, current.status().getStatusString());
+                }
+                return false;
+            }
+            taskAbort = taskAbortControllers.remove(taskId);
+            // 对齐 CC bqe(): kill 发起即登记带代际标识的 stop-pending → resume 在此之前按「still stopping」拒绝
+            markStopPendingLocked(taskId, current.sessionId(), taskAbort);
+            killed = current
+                .withStatus(BackgroundTaskStatus.KILLED)
+                .withEndTime(System.currentTimeMillis())
+                .withNotified();
+            tasks.put(taskId, killed);
+            if (frameworkService != null) {
+                frameworkService.updateTaskState(taskId, killed);
+            }
         }
-        // 对齐 CC bqe(): kill 发起即登记 stop-pending（此刻 worker 可能还没退出）→ resume 在此之前
-        // 出现时按「still stopping」拒绝，而不是并发起第二个 worker。
-        stopPendingAgentIds.add(taskId);
-        BackgroundTask killed = current
-            .withStatus(BackgroundTaskStatus.KILLED)
-            .withEndTime(System.currentTimeMillis())
-            .withNotified();
-        tasks.put(taskId, killed);
-        frameworkService.updateTaskState(taskId, killed);
 
-        // OPD-TP-21: abort task-scoped controller 直接中断 worker（CC LocalAgentTask.tsx:288）。
-        //   先 abort（worker 端 onCancel 同步触发）再清注册表（CC :295 abortController: undefined）。
-        AbortController taskAbort = taskAbortControllers.remove(taskId);
+        // OPD-TP-21: 锁外 abort task-scoped controller 直接中断 worker（严禁持分片锁调用外部 onCancel 回调）
         if (taskAbort != null) {
             taskAbort.abort();
             if (log.isDebugEnabled()) {
@@ -1433,22 +1890,15 @@ public class BackgroundTaskRunner {
 
         // [S4-1 残差 ②] killed 通知 agent 格式 + <result> 部分结果 (CC agentToolUtils.ts:659-667)
         //   [FORK-02] 透传保留 worktree (SubagentExecutor Step 21.0 登记, CC getWorktreeResult)
-        String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
-            killed, result, killed.worktreePath(), killed.worktreeBranch());
-        notificationQueue.enqueuePendingNotification(
-            new NotificationQueue.QueueItem(xml, "task-notification",
-                null,
-                // [H1 修正 · 原 coordinator-align 归属算式已作废] async agent 被杀通知不得携带 agentId。
-                //   WHY：本方法处理的是 LOCAL_AGENT 被杀路径，agentId 即「任务自身」（taskId===agentId）；
-                //   该 agent 的 query loop 已退出（kill 是外部发起：TaskStop / 团队解散 / stopAll），
-                //   没有任何消费者会按该 agentId drain。drainForQuery 主线程规则「cmd.agentId() != null
-                //   ⇒ 跳过」（NotificationQueue.java:729 ← query.ts:1574）⇒ 带 agentId 时通知在主线程
-                //   侧被跳过、子代理侧无人 drain ⇒ 永久滞留（CC killShellTasks.ts:70-75
-                //   「no consumer matches a dead agentId」）。这与 :2091 是同一根因的两条路径。
-                //   ⛔ LOCAL_BASH 的 markKilled 路径（:477）不属本修正 —— 那里的 agentId 是「还活着的
-                //   派活 owner」，且 killShellTasksForAgent 会按它回收孤儿通知。
-                null,
-                null, false, null, false, null, killed.sessionId()));
+        if (notificationQueue != null) {
+            String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
+                killed, result, killed.worktreePath(), killed.worktreeBranch());
+            notificationQueue.enqueuePendingNotification(
+                new NotificationQueue.QueueItem(xml, "task-notification",
+                    null,
+                    null,
+                    null, false, null, false, null, killed.sessionId()));
+        }
 
         emitTerminatedSdk(killed);
 
@@ -2384,12 +2834,34 @@ public class BackgroundTaskRunner {
             }
             return null;
         }
-        BackgroundTask fallback = null;
+        // [Fix-Cron] 权威真源 = TaskFrameworkService.store（生产 registry.register 的落点）∪
+        //   本 runner 私有 tasks（兼容未走 registry 的旧路径/旧测试）。按 task.id() 去重，
+        //   ⛔ 私有 map 不得作为唯一来源：生产 IN_PROCESS_TEAMMATE 注册在 framework store 里，
+        //   只查 tasks 会把活体 teammate 误判为不存在 → cron 被当孤儿删除。
+        Map<String, BackgroundTask> candidates = new LinkedHashMap<>();
+        if (frameworkService != null) {
+            for (BackgroundTask task : frameworkService.listAll()) {
+                if (task != null && task.id() != null) {
+                    candidates.putIfAbsent(task.id(), task);
+                }
+            }
+        }
         for (BackgroundTask task : tasks.values()) {
+            if (task != null && task.id() != null) {
+                candidates.putIfAbsent(task.id(), task);
+            }
+        }
+        BackgroundTask fallback = null;
+        for (BackgroundTask task : candidates.values()) {
             // CC :95 isInProcessTeammateTask(task) && task.identity.agentId === agentId
             if (task.type() != TaskType.IN_PROCESS_TEAMMATE) continue;
-            if (task.agentId() == null) continue;
-            if (!agentId.equals(task.agentId().toString())) continue;
+            // [Fix-Cron] agentId 槽可能为空（旧注册/未携带），回落到 registry 中真实 loop 的 identity；
+            //   仍取不到则无法证明归属，跳过（不裸名全局匹配）。
+            String taskAgentId = task.agentId() != null
+                ? task.agentId() : resolveTeammateAgentId(task);
+            if (taskAgentId == null) continue;
+            // 与 registry.findByAgentId:221 同口径（大小写不敏感）。
+            if (!agentId.equalsIgnoreCase(taskAgentId)) continue;
             // CC :98-99 running 优先
             if (task.status() == BackgroundTaskStatus.RUNNING) {
                 if (log.isDebugEnabled()) {
@@ -2408,6 +2880,29 @@ public class BackgroundTaskRunner {
                 fallback.id(), agentId);
         }
         return fallback;
+    }
+
+    /**
+     * [Fix-Cron] 按 taskId 只读解析真实 teammate 身份（name@team/parentSessionId）。
+     *
+     * <p>数据源 = 已有 {@link #spawnInProcess} 注入的 {@link InProcessTeammateTaskRegistry}：
+     * {@code taskId -> registry.get(taskId) -> loop.taskState().identity()}。不注册/不清理、
+     * 不新增 Bean 依赖，避免 AgentJob 与 team 组件形成循环依赖。
+     *
+     * @param taskId 任务 id（BackgroundTask.id）
+     * @return 真实身份；未装配/未知 taskId → empty
+     */
+    public Optional<TeammateIdentity> resolveTeammateIdentity(String taskId) {
+        if (spawnInProcess == null || taskId == null) {
+            return Optional.empty();
+        }
+        InProcessTeammateTaskRegistry registry = spawnInProcess.registry();
+        if (registry == null) {
+            return Optional.empty();
+        }
+        return registry.get(taskId)
+            .map(AutonomousAgentLoop::taskState)
+            .map(InProcessTeammateTaskState::identity);
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -2468,89 +2963,62 @@ public class BackgroundTaskRunner {
      */
     private BackgroundTask transitionToTerminal(String taskId,
             BackgroundTaskStatus next, AsyncAgentResult result) {
-        // CAS 外: 取 task 快照并先写 outputFile (无锁, 失败仅 log.warn)
-        BackgroundTask snapshot = tasks.get(taskId);
-        if (snapshot == null) {
+        if (taskId == null || taskId.isBlank()) {
             throw new IllegalStateException("task not found: " + taskId);
         }
-        // ⛔ 不再往 outputFile 写 summary：CC/CCB 的 LocalAgentTask 把 output 软链到 transcript，
-        //   全程不写内容（只把路径拼进通知）。若继续 append，会往 transcript 的 .jsonl 里塞非法行。
-        // 用 ConcurrentHashMap.computeIfPresent 保证读-改-写原子 (vs get+put race)
-        AtomicReference<BackgroundTask> ref = new AtomicReference<>();
-        AtomicBoolean advanced = new AtomicBoolean(false);
-        tasks.computeIfPresent(taskId, (k, current) -> {
-            if (current.status() != BackgroundTaskStatus.RUNNING) {
-                // CAS 守卫短路: 已终态, 不推进
-                ref.set(current);
-                return current;
+        BackgroundTask prevSnapshot;
+        BackgroundTask finalTask;
+        boolean advanced;
+        synchronized (localAgentLockFor(taskId)) {
+            BackgroundTask current = tasks.get(taskId);
+            if (current == null) {
+                throw new IllegalStateException("task not found: " + taskId);
             }
-            long now = System.currentTimeMillis();
-            // [IMP-G] G25① CC TaskOutput.result/error 跟踪：result = AsyncAgentResult.summary（clean final
-            //   answer 等价物，CC getTaskOutputData local_agent result/remote prompt 源）；FAILED 时
-            //   summary 承载错误描述（CC agentTask.error 等价，AsyncAgentResult.failure 包装）。
-            BackgroundTask terminal = current
-                .withStatus(next)
-                .withEndTime(now)
-                .withResult(result != null && result.summary() != null && !result.summary().isBlank()
-                    ? result.summary() : null)
-                .withError(next == BackgroundTaskStatus.FAILED && result != null && result.summary() != null
-                    ? result.summary() : null)
-                .withNotified();
-            ref.set(terminal);
-            advanced.set(true);
-            return terminal;
-        });
-        BackgroundTask finalTask = ref.get();
-        if (finalTask == null) {
-            // computeIfPresent 仅在 key 存在时调用 lambda — key 不存在时 lambda 不被调用
-            throw new IllegalStateException("task not found: " + taskId);
+            prevSnapshot = current;
+            if (current.status() != BackgroundTaskStatus.RUNNING) {
+                finalTask = current;
+                advanced = false;
+            } else {
+                long now = System.currentTimeMillis();
+                finalTask = current
+                    .withStatus(next)
+                    .withEndTime(now)
+                    .withResult(result != null && result.summary() != null && !result.summary().isBlank()
+                        ? result.summary() : null)
+                    .withError(next == BackgroundTaskStatus.FAILED && result != null && result.summary() != null
+                        ? result.summary() : null)
+                    .withNotified();
+                tasks.put(taskId, finalTask);
+                if (frameworkService != null) {
+                    frameworkService.updateTaskState(taskId, finalTask);
+                    frameworkService.evictTerminalTask(taskId);
+                }
+                taskAbortControllers.remove(taskId);
+                advanced = true;
+            }
         }
-        if (!advanced.get()) {
+        if (!advanced) {
             if (log.isDebugEnabled()) {
                 log.debug("BackgroundTaskRunner.transitionToTerminal: task {} 已非 RUNNING (status={}), CAS 短路",
                     taskId, finalTask.status().getStatusString());
             }
             return finalTask;
         }
-        // 推进成功 — 触发外发副作用
-        frameworkService.updateTaskState(taskId, finalTask);
-        // [S4-1 残差 ①] async agent 终态通知改 agent 格式 (CC enqueueAgentNotification
-        //   LocalAgentTask.tsx:246-257): 含 usage{total_tokens,tool_uses,duration_ms} (completed,
-        //   agentToolUtils.ts:630-634) + result 段 (finalMessage/partialResult) + failed error 并入
-        //   summary. 旧 shell 格式 (buildEnqueueShellNotification) 仅剩 shell/stub 路径使用.
-        //   [FORK-02] 透传保留 worktree (SubagentExecutor Step 21.0 登记, CC getWorktreeResult)
-        String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
-            finalTask, result, finalTask.worktreePath(), finalTask.worktreeBranch());
-        // [notify-trace 2026-11-29] 定位「ACP 完成不触发队列事件」：
-        //   前后各一行看 size 是否 N→N+1。只有前一行 ⇒ enqueue 内部被挡/抛；
-        //   两行都在 ⇒ 入队成功、问题在消费侧（poll 谓词/streamContext）。
-        log.debug("[notify-trace] enqueue 前 task={} next={} session={} queueSize={} prevStatus={}",
-                taskId, next, finalTask.sessionId(), notificationQueue.size(), snapshot.status());
-        notificationQueue.enqueuePendingNotification(
-            new NotificationQueue.QueueItem(xml, "task-notification",
-                null,
-                // [H1 修正 · 原 coordinator-align 归属算式已作废] async agent 终态通知不得携带 agentId。
-                //   WHY：该 agent 的 query loop 在本方法（finalizer 入队）之前**已经退出** ——
-                //   SubagentTool.java:3334 execute 阻塞返回后，:3340-3357 才 finalize ⇒ 带 agentId
-                //   会指向一个已死消费者。而 drainForQuery 主线程规则是「cmd.agentId() != null ⇒ 跳过」
-                //   （NotificationQueue.java:729 ← query.ts:1574）⇒ 带 agentId 时主线程不捞、子代理侧
-                //   又已退出不 drain ⇒ 通知永久滞留、任何消费者都取不到（CC killShellTasks.ts:70-75
-                //   自陈「no consumer matches a dead agentId」）。
-                //   CC 真源：LocalAgentTask.tsx:317 enqueueAgentNotification 入队**不带 agentId**；
-                //   query.ts:1863-1872 主线程只捞 agentId===undefined。
-                //   ⛔ 反向参照：LOCAL_BASH（:477/:1279 之外那组）的 task.agentId 是「还活着的派活 owner」，
-                //   语义不同，不属本修正，一律不动（LocalShellTask.tsx:121-137,204 shell 才带 owning agentId）。
-                null,
-                null, false, null, false, null, finalTask.sessionId()));
-        log.debug("[notify-trace] enqueue 后 task={} queueSize={}", taskId, notificationQueue.size());
+        // 锁外推进外发副作用，仅使用锁内捕获的 finalTask 快照
+        if (notificationQueue != null) {
+            String xml = TaskNotificationBuilder.buildEnqueueAgentNotification(
+                finalTask, result, finalTask.worktreePath(), finalTask.worktreeBranch());
+            log.debug("[notify-trace] enqueue 前 task={} next={} session={} queueSize={} prevStatus={}",
+                    taskId, next, finalTask.sessionId(), notificationQueue.size(), prevSnapshot.status());
+            notificationQueue.enqueuePendingNotification(
+                new NotificationQueue.QueueItem(xml, "task-notification",
+                    null,
+                    null,
+                    null, false, null, false, null, finalTask.sessionId()));
+            log.debug("[notify-trace] enqueue 后 task={} queueSize={}", taskId, notificationQueue.size());
+        }
 
         emitTerminatedSdk(finalTask);
-
-        // CC finalizer cleanup: 从 framework store evict 终态 task
-        frameworkService.evictTerminalTask(taskId);
-        // OPD-TP-21: worker 自然完成/失败 → 清理 task-scoped abortController 注册表
-        //   （CC 终态 state 被 evict，controller 引用随之释放；防注册表无限增长）。
-        taskAbortControllers.remove(taskId);
 
         log.info("BackgroundTaskRunner.{}: task {} 推进到 {} (endTime={})",
             next == BackgroundTaskStatus.COMPLETED ? "completeAsyncAgent" : "failAsyncAgent",

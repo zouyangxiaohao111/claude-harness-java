@@ -29,6 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -251,8 +252,8 @@ class AgentResumeAlignmentTest {
         registry.register(SESS, "researcher", HEX);
         ResumeService resume = mock(ResumeService.class);
         doThrow(new ResumeErrorCode.ResumeTranscriptMissingException("missing"))
-            .when(resume).resumeAgentBackground(any(), anyString(), any(), anyString(), any(),
-                eq(false));
+            .when(resume).resumeAgentBackgroundForLineage(any(), anyString(), any(), anyString(), any(),
+                eq(false), org.mockito.ArgumentMatchers.nullable(String.class));
 
         ToolResult<?> r = send(toolWith(registry, resume, runnerWith(completed(HEX)), dir),
             "researcher", "hi", ctx(SESS));
@@ -295,8 +296,8 @@ class AgentResumeAlignmentTest {
         registry.register(SESS, "researcher", HEX);
         ResumeService resume = mock(ResumeService.class);
         doThrow(new ResumeErrorCode.ResumeException(ResumeErrorCode.SESSION_FULL, "full"))
-            .when(resume).resumeAgentBackground(any(), anyString(), any(), anyString(), any(),
-                eq(false));
+            .when(resume).resumeAgentBackgroundForLineage(any(), anyString(), any(), anyString(), any(),
+                eq(false), org.mockito.ArgumentMatchers.nullable(String.class));
 
         ToolResult<?> r = send(toolWith(registry, resume, runnerWith(completed(HEX)), dir),
             "researcher", "hi", ctx(SESS));
@@ -324,8 +325,10 @@ class AgentResumeAlignmentTest {
         registry.setSessionDirResolver(s -> dir);
         registry.register(SESS, "researcher", HEX);
         writeMeta(dir, SESS, HEX);
-        AgentTranscript.writeMetaExtras(dir, SESS, HEX,
-            new AgentTranscript.MetaExtras("general-purpose", "in_process_teammate", "researcher", "team"));
+        boolean written = AgentTranscript.writeMetaExtras(dir, SESS, HEX,
+            new AgentTranscript.MetaExtras("general-purpose", "in_process_teammate", "researcher", "team",
+                null, null, null, null, null, null));
+        assertThat(written).isTrue();
         registry.unregister(SESS, "researcher", HEX);
 
         BackgroundTaskRunner runner = mock(BackgroundTaskRunner.class);
@@ -333,13 +336,21 @@ class AgentResumeAlignmentTest {
 
         SendMessageTool tool = toolWith(registry, null, runner, dir);
         TeammateRelauncher relauncher = mock(TeammateRelauncher.class);
-        when(relauncher.relaunch(eq("researcher"), eq("team"), eq(SESS), any(), eq("go"), any()))
-            .thenReturn(TeammateRelauncher.TeammateRelaunchResult.resumed("a111111111111111", 0));
+        when(relauncher.relaunch(argThat(req -> req != null
+                && "researcher".equals(req.agentName())
+                && "team".equals(req.teamName())
+                && SESS.equals(req.parentSessionId())
+                && "go".equals(req.prompt()))))
+            .thenReturn(TeammateRelauncher.TeammateRelaunchResult.resumed("researcher@team", 0));
         tool.setTeammateRelauncher(relauncher);
 
         ToolResult<?> r = send(tool, "researcher", "go", ctx(SESS));
         assertThat(data(r)).contains("in-process teammate");
-        verify(relauncher).relaunch(eq("researcher"), eq("team"), eq(SESS), any(), eq("go"), any());
+        verify(relauncher).relaunch(argThat(req -> req != null
+                && "researcher".equals(req.agentName())
+                && "team".equals(req.teamName())
+                && SESS.equals(req.parentSessionId())
+                && "go".equals(req.prompt())));
     }
 
     @Test

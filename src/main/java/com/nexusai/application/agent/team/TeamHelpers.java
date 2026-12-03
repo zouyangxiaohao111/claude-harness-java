@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.nexusai.application.agent.tasks.TaskLock;
 import com.nexusai.common.SessionKeys;
+import com.nexusai.infra.util.AtomicFileWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
@@ -56,6 +58,31 @@ public class TeamHelpers {
     private static final Logger log = LoggerFactory.getLogger(TeamHelpers.class);
 
     private static final String CONFIG_FILE = "config.json";
+
+    /** CC 2.1.334 dKr (exe=354,624,154): 目录清理最大尝试次数 Z=3。 */
+    public static final int DELETE_MAX_ATTEMPTS = 3;
+
+    /** 单项删除函数接口（供单测注入首删失败/次删成功，生产恒为 Files::deleteIfExists）。 */
+    @FunctionalInterface
+    public interface PathDeleter {
+        boolean delete(Path path) throws IOException;
+    }
+
+    /** 重试退避毫秒（测试可设为 0ms 避免等待；生产默认 25ms 短暂退避）。 */
+    private volatile long deleteRetryBackoffMs = 25L;
+
+    /** 可替换单项删除器（实例字段，非 static；生产默认 Files::deleteIfExists）。 */
+    private volatile PathDeleter entryDeleter = Files::deleteIfExists;
+
+    /** 测试缝：配置重试退避毫秒。 */
+    public void setDeleteRetryBackoffMs(long backoffMs) {
+        this.deleteRetryBackoffMs = Math.max(0L, backoffMs);
+    }
+
+    /** 测试缝：替换单项删除器（null 恢复默认 Files::deleteIfExists）。 */
+    public void setEntryDeleterForTest(PathDeleter deleter) {
+        this.entryDeleter = deleter != null ? deleter : Files::deleteIfExists;
+    }
 
     /**
      * [A3] 会话内创建的 team 集合（会话级桶）· 对齐 CC teamHelpers.ts:560-562
@@ -182,12 +209,23 @@ public class TeamHelpers {
         }
     }
 
-    /** 写入 team 配置文件 · 对齐 CC writeTeamFileAsync（mkdirs + 写 config.json）。 */
+    /**
+     * 写入 team 配置文件 · 对齐 CC writeTeamFileAsync（mkdirs + 写 config.json）。
+     *
+     * <p><b>原子发布</b>：落盘经 {@link AtomicFileWriter#writeUtf8}（同目录 temp + fsync +
+     * 替换前字节数校验 + {@code ATOMIC_MOVE + REPLACE_EXISTING}），读者只会看到旧完整版或新
+     * 完整版，不会看到 truncate 直写产生的空/半截 JSON。失败（IO/移动重试耗尽）→ 原目标字节
+     * 不变、temp 已清理，并抛 {@link UncheckedIOException}（可感知，不静默）。
+     *
+     * <p>⛔ 本方法仍**不取** {@code withConfigLock}（同 JVM 重复锁定会 OverlappingFileLockException）；
+     * 锁只加在调用方读-改-写临界区的外层。锁目标是与本文件同名的 {@code .lock} 兄弟文件，
+     * 与原子 rename 不冲突。
+     */
     public void writeConfig(String teamName, String json) {
         Path config = configPath(teamName);
         try {
             Files.createDirectories(config.getParent());
-            Files.writeString(config, json);
+            AtomicFileWriter.writeUtf8(config, Objects.requireNonNull(json, "json"));
         } catch (IOException e) {
             throw new UncheckedIOException("写入 team 配置文件失败: " + config, e);
         }
@@ -238,18 +276,30 @@ public class TeamHelpers {
      * 证据再上。
      */
     private <T> T withConfigLock(String teamName, T onLockFailure, Supplier<T> action) {
+        return withConfigLock(teamName, onLockFailure, onLockFailure, action);
+    }
+
+    private <T> T withConfigLock(String teamName, T onLockFailure, T onActionFailure, Supplier<T> action) {
         Path config = configPath(teamName);
         if (!Files.exists(config)) {
             // 不取锁（避免 createDirectories 造出无 config 的空壳 team 目录）
-            return action.get();
+            try {
+                return action.get();
+            } catch (Exception e) {
+                log.warn("[TeamHelpers] config.json 无锁分支执行失败 team={}: {}", teamName, e.toString());
+                return onActionFailure;
+            }
         }
         try {
             return TaskLock.withFileLockAndReturn(config, action);
-        } catch (Exception e) {
-            // 锁获取失败（LockAcquisitionException）/ 临界区内未受检异常 → 本次更新未落盘，显式暴露
-            log.warn("[TeamHelpers] config.json 加锁失败（本次更新放弃，可能丢失本成员的变更）team={}: {}",
+        } catch (TaskLock.LockAcquisitionException e) {
+            log.warn("[TeamHelpers] config.json 加锁竞争失败（LOCK_CONTENTION）team={}: {}",
                     teamName, e.toString());
             return onLockFailure;
+        } catch (Exception e) {
+            log.warn("[TeamHelpers] config.json 临界区执行失败（非锁竞争）team={}: {}",
+                    teamName, e.toString());
+            return onActionFailure;
         }
     }
 
@@ -289,31 +339,92 @@ public class TeamHelpers {
      * @param dir  目标目录；null / 非目录 ⇒ no-op
      * @param what 仅用于日志的目录类别名（"team 目录" / "任务目录"）
      */
-    private void deleteRecursivelyQuietly(Path dir, String what) {
+    /** M1c 内部删除回执：显式区分「逻辑移除（active 路径已不可见）」与「物理回收（隔离目录也已 ENOENT）」。 */
+    private record DeleteDirectoryOutcome(
+        boolean existed,
+        boolean activeRemoved,
+        boolean physicallyDeleted,
+        Path residualPath
+    ) {}
+
+    private DeleteDirectoryOutcome deleteRecursivelyQuietly(Path dir, String what) {
+        return deleteRecursivelyQuietly(dir, what, true);
+    }
+
+    private DeleteDirectoryOutcome deleteRecursivelyQuietly(Path dir, String what, boolean quarantineRename) {
         if (dir == null || !Files.isDirectory(dir)) {
-            return;
+            return new DeleteDirectoryOutcome(false, false, true, null);
         }
-        List<Path> sorted;
-        try (Stream<Path> walk = Files.walk(dir)) {
-            sorted = walk.sorted(Comparator.reverseOrder()).toList();
-        } catch (IOException | UncheckedIOException e) {
-            log.warn("[TeamHelpers] 遍历{} {} 失败(放弃本次清理): {}", what, dir, e.toString());
-            return;
-        }
-        int failed = 0;
-        for (Path p : sorted) {
-            try {
-                Files.deleteIfExists(p);
-            } catch (IOException e) {
-                failed++;
-                log.warn("[TeamHelpers] 删除{}项失败(跳过) {}: {}", what, p, e.toString());
+        // CC 2.1.334 dKr (exe=354,624,154): 先 best-effort 改名隔离 <dir>.deleted-<uuid>，
+        // 避免删除窗口内被并发读/写复用；rename 失败（如 Windows 文件句柄占用）则回退原路径原地清理。
+        Path target = dir;
+        if (quarantineRename) {
+            Path parent = dir.getParent();
+            Path fileName = dir.getFileName();
+            if (parent != null && fileName != null) {
+                Path renamed = parent.resolve(fileName.toString() + ".deleted-" + java.util.UUID.randomUUID());
+                try {
+                    Files.move(dir, renamed);
+                    target = renamed;
+                } catch (IOException e) {
+                    log.debug("[TeamHelpers] 改名隔离{} {} → {} 失败，回退原路径清理: {}",
+                        what, dir, renamed, e.toString());
+                }
             }
         }
-        if (failed == 0) {
-            log.info("[TeamHelpers] 已清理{}: {}", what, dir);
-        } else {
-            // 不重试 —— 对齐 CC teamHelpers.ts:667/679（失败即放弃，rm 的 force 语义）。
-            log.warn("[TeamHelpers] 清理{} {} 结束：{} 项未删除（残留，不重试）", what, dir, failed);
+        int lastFailed = 0;
+        for (int attempt = 1; attempt <= DELETE_MAX_ATTEMPTS; attempt++) {
+            if (!Files.exists(target)) {
+                log.info("[TeamHelpers] 已清理{}: {} (activeRemoved=true, physicallyDeleted=true)", what, dir);
+                return new DeleteDirectoryOutcome(true, true, true, null);
+            }
+            List<Path> sorted;
+            try (Stream<Path> walk = Files.walk(target)) {
+                sorted = walk.sorted(Comparator.reverseOrder()).toList();
+            } catch (IOException | UncheckedIOException e) {
+                lastFailed++;
+                log.warn("[TeamHelpers] 遍历{} {} 失败 (第 {}/{} 次): {}",
+                    what, target, attempt, DELETE_MAX_ATTEMPTS, e.toString());
+                if (attempt < DELETE_MAX_ATTEMPTS) {
+                    sleepDeleteBackoff();
+                }
+                continue;
+            }
+            int failed = 0;
+            for (Path p : sorted) {
+                try {
+                    entryDeleter.delete(p);
+                } catch (IOException e) {
+                    failed++;
+                    log.warn("[TeamHelpers] 删除{}项失败(跳过，第 {}/{} 次) {}: {}",
+                        what, attempt, DELETE_MAX_ATTEMPTS, p, e.toString());
+                }
+            }
+            lastFailed = failed;
+            // CC dKr: 校验 ENOENT (!Files.exists(target)) 才算物理删净
+            if (!Files.exists(target)) {
+                log.info("[TeamHelpers] 已清理{}: {} (activeRemoved=true, physicallyDeleted=true)", what, dir);
+                return new DeleteDirectoryOutcome(true, true, true, null);
+            }
+            if (attempt < DELETE_MAX_ATTEMPTS) {
+                sleepDeleteBackoff();
+            }
+        }
+        boolean activeGone = !Files.exists(dir);
+        log.warn("[TeamHelpers] 清理{} {} 结束：{} 项未删除（尝试 {} 次后仍残留; activeRemoved={}, physicallyDeleted=false, residual={}）",
+            what, target, Math.max(1, lastFailed), DELETE_MAX_ATTEMPTS, activeGone, target);
+        return new DeleteDirectoryOutcome(true, activeGone, false, target);
+    }
+
+    private void sleepDeleteBackoff() {
+        long ms = deleteRetryBackoffMs;
+        if (ms <= 0L) {
+            return;
+        }
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -675,9 +786,25 @@ public class TeamHelpers {
      * @param existedBefore true = 该 agentId 原本已在 members 中（resume 场景）
      * @param joinedAt      本次写入的 joinedAt 时间戳（供失败回滚构造 onlyIfJoinedBefore）
      */
-    public record PlaceholderReservation(boolean written, boolean existedBefore, long joinedAt) {
+    public record PlaceholderReservation(boolean written, boolean existedBefore, long joinedAt,
+                                         FailureReason failureReason) {
+        public enum FailureReason {
+            NONE, INVALID_ARGS, TEAM_MISSING, OWNER_MISMATCH, LOCK_CONTENTION, IO_OR_INTERNAL
+        }
+
+        /** 3 参兼容构造：仅服务既有调用/测试；written=false 严格默认 INVALID_ARGS（映射 TERMINAL，绝不误判 LOCK_CONTENTION）。 */
+        public PlaceholderReservation(boolean written, boolean existedBefore, long joinedAt) {
+            this(written, existedBefore, joinedAt,
+                written ? FailureReason.NONE : FailureReason.INVALID_ARGS);
+        }
+
         public static PlaceholderReservation failed() {
-            return new PlaceholderReservation(false, false, -1L);
+            return failed(FailureReason.INVALID_ARGS);
+        }
+
+        public static PlaceholderReservation failed(FailureReason reason) {
+            return new PlaceholderReservation(false, false, -1L,
+                reason != null ? reason : FailureReason.IO_OR_INTERNAL);
         }
     }
 
@@ -719,20 +846,37 @@ public class TeamHelpers {
     }
 
     /**
-     * B2 spawn 前占位写入（文件锁内读-改-写）：
-     * 按 {@code agentId} 查重（B1），已存在只刷新 {@code joinedAt} 并标记 {@code pending=true}，
-     * 不存在则追加成员并标记 {@code pending=true}（状态可辨识）。spawn 成功后由
-     * {@link #commitTeamMember} 转正移除 {@code pending}；失败则由调用方回滚移除。
+     * B2 + owner 原子 spawn 前占位写入（文件锁内同快照校验 leadSessionId + 读-改-写）：
+     * 在 {@link #withConfigLock} 同一临界区内读取 config.json，严格校验 team 存在、{@code members} 数组存在、
+     * {@code leadSessionId} 非空且精确等于 {@code expectedLeadSessionId}；任一不满足直接返回
+     * {@link PlaceholderReservation#failed()} 且<b>零写入</b>（不触碰 config.json / members / hiddenPaneIds）。
+     * 校验通过后按 {@code agentId} 查重（已存在刷新 {@code joinedAt} 并标 {@code pending=true}，否则追加并标
+     * {@code pending=true}）。spawn 成功后由 {@link #commitTeamMember} 转正移除 {@code pending}；
+     * 失败由调用方回滚。
      */
-    public PlaceholderReservation appendTeamMemberPlaceholder(String teamName, TeamMemberRef member) {
-        if (member == null || member.agentId() == null || member.agentId().isBlank()) {
-            return PlaceholderReservation.failed();
+    public PlaceholderReservation appendTeamMemberPlaceholderForOwner(
+            String teamName, String expectedLeadSessionId, TeamMemberRef member) {
+        if (teamName == null || teamName.isBlank()
+                || expectedLeadSessionId == null || expectedLeadSessionId.isBlank()
+                || member == null || member.agentId() == null || member.agentId().isBlank()) {
+            return PlaceholderReservation.failed(PlaceholderReservation.FailureReason.INVALID_ARGS);
         }
-        return withConfigLock(teamName, PlaceholderReservation.failed(), () -> {
+        return withConfigLock(teamName,
+                PlaceholderReservation.failed(PlaceholderReservation.FailureReason.LOCK_CONTENTION),
+                PlaceholderReservation.failed(PlaceholderReservation.FailureReason.IO_OR_INTERNAL),
+                () -> {
             ObjectNode root = readConfigNode(teamName);
             if (root == null || !root.has("members") || !root.get("members").isArray()) {
-                log.warn("[TeamHelpers] appendTeamMemberPlaceholder 失败: team={} 不存在或无 members 数组", teamName);
-                return PlaceholderReservation.failed();
+                log.warn("[TeamHelpers] appendTeamMemberPlaceholderForOwner 失败: team={} 不存在或无 members 数组",
+                    teamName);
+                return PlaceholderReservation.failed(PlaceholderReservation.FailureReason.TEAM_MISSING);
+            }
+            String actualLeadSessionId = root.path("leadSessionId").asText(null);
+            if (actualLeadSessionId == null || actualLeadSessionId.isBlank()
+                    || !expectedLeadSessionId.equals(actualLeadSessionId)) {
+                log.warn("[TeamHelpers] appendTeamMemberPlaceholderForOwner 拒绝: team={} leadSessionId 不匹配（零写入）",
+                    teamName);
+                return PlaceholderReservation.failed(PlaceholderReservation.FailureReason.OWNER_MISMATCH);
             }
             ArrayNode members = (ArrayNode) root.get("members");
             long now = System.currentTimeMillis();
@@ -747,9 +891,10 @@ public class TeamHelpers {
                 m.put("pending", true);
             }
             writeConfig(teamName, root.toString());
-            log.info("[TeamHelpers] 已写入占位成员（pending=true）agentId={} name={} team={} existedBefore={}",
+            log.info("[TeamHelpers] 已写入占位成员（owner 校验通过，pending=true）agentId={} name={} team={} existedBefore={}",
                 member.agentId(), member.name(), teamName, existedBefore);
-            return new PlaceholderReservation(true, existedBefore, now);
+            return new PlaceholderReservation(true, existedBefore, now,
+                PlaceholderReservation.FailureReason.NONE);
         });
     }
 
@@ -1120,9 +1265,10 @@ public class TeamHelpers {
                     sessionId, e.toString());
             }
         }
-        collectDiskTeamsForSession(sessionId, teams);
+        List<Path> residualQuarantinedDirs = new ArrayList<>();
+        collectDiskTeamsForSession(sessionId, teams, residualQuarantinedDirs);
 
-        if (teams.isEmpty() && !hasTeamContext) {
+        if (teams.isEmpty() && residualQuarantinedDirs.isEmpty() && !hasTeamContext) {
             return;
         }
 
@@ -1138,6 +1284,16 @@ public class TeamHelpers {
                 cleanupTeamDirectories(name);
             } catch (Exception e) {
                 log.warn("[TeamHelpers] cleanupSessionTeams 清理 team {} 失败: {}", name, e.toString());
+            }
+        }
+        // [Fix-Lifecycle M1c] 对本会话此前改名隔离但物理删除失败的 .deleted-* 残留目录直接重试物理回收，
+        // 不再错误按原 team name 查找或重复改名。
+        for (Path residualDir : residualQuarantinedDirs) {
+            try {
+                deleteRecursivelyQuietly(residualDir, "残留隔离 team 目录", false);
+            } catch (Exception e) {
+                log.warn("[TeamHelpers] cleanupSessionTeams 清理残留隔离目录 {} 失败: {}",
+                    residualDir, e.toString());
             }
         }
         // 3) 清理会话 teamContext
@@ -1158,8 +1314,12 @@ public class TeamHelpers {
         }
     }
 
-    /** B4 磁盘兜底扫描：找出 config.json 中 leadSessionId 属于本会话的残留 team（重启后内存桶丢失时补齐）。 */
-    private void collectDiskTeamsForSession(String sessionId, Set<String> out) {
+    /**
+     * B4 + M1c 磁盘兜底扫描：找出 config.json 中 leadSessionId 属于本会话的活跃 team（写入 {@code out}）
+     * 与残留隔离目录 {@code *.deleted-*}（写入 {@code residualQuarantinedOut}，避免把残留隔离目录误当活跃名）。
+     */
+    private void collectDiskTeamsForSession(String sessionId, Set<String> out,
+                                            List<Path> residualQuarantinedOut) {
         try {
             Path teamsRoot = TeammateMailbox.getTeamsDir();
             if (teamsRoot == null || !Files.isDirectory(teamsRoot)) {
@@ -1179,9 +1339,15 @@ public class TeamHelpers {
                     JsonNode root = mapper.readTree(Files.readString(cfg));
                     if (root != null && root.isObject()
                             && sessionId.equals(root.path("leadSessionId").asText(null))) {
-                        String teamName = root.path("name").asText(null);
-                        out.add(teamName != null && !teamName.isBlank()
-                            ? teamName : dir.getFileName().toString());
+                        String dirName = dir.getFileName().toString();
+                        if (dirName.contains(".deleted-")) {
+                            if (residualQuarantinedOut != null) {
+                                residualQuarantinedOut.add(dir);
+                            }
+                        } else {
+                            String teamName = root.path("name").asText(null);
+                            out.add(teamName != null && !teamName.isBlank() ? teamName : dirName);
+                        }
                     }
                 } catch (Exception e) {
                     log.warn("[TeamHelpers] cleanupSessionTeams 扫描残留 config 失败 {}: {}",
@@ -1245,13 +1411,17 @@ public class TeamHelpers {
         try {
             Path tasksDir = com.nexusai.application.agent.tasks.TaskSystemConfig.getClaudeConfigHomeDir()
                 .resolve("tasks").resolve(sanitizeName(teamName));
-            // [P0-7 · D6] 与 deleteTeam 走**同一个** helper（"删一处、两处行为同时变"）。
-            boolean existed = Files.isDirectory(tasksDir);
-            deleteRecursivelyQuietly(tasksDir, "任务目录");
-            // 对齐 CC teamHelpers.ts:677：**只在目录确实被清掉之后**通知任务已更新（失败残留时通知
-            // 会让前端面板刷新出一个已经不存在的列表）。
-            if (existed && !Files.exists(tasksDir)) {
+            // [P0-7 · D6 + M1c] 与 deleteTeam 走**同一个** helper，并严格区分「逻辑移除（activeRemoved）」与「物理删净（physicallyDeleted）」：
+            // active 路径已改名隔离不可见时，UI 仍应刷新（notifyTasksUpdated），但若隔离目录物理删除残留，
+            // 绝不宣称物理删净，显式记录 WARN 暴露残留隔离路径。
+            DeleteDirectoryOutcome tasksOutcome = deleteRecursivelyQuietly(tasksDir, "任务目录", true);
+            if (tasksOutcome.existed() && tasksOutcome.activeRemoved()) {
                 com.nexusai.application.agent.tasks.TaskService.notifyTasksUpdated();
+                if (!tasksOutcome.physicallyDeleted()) {
+                    log.warn("[TeamHelpers] cleanupTeamDirectories: active 任务目录已逻辑隔离并刷新 UI，"
+                            + "但物理隔离目录仍残留 team={} residual={}",
+                        teamName, tasksOutcome.residualPath());
+                }
             }
         } catch (Exception e) {
             log.warn("[TeamHelpers] cleanupTeamDirectories 清理任务目录失败 team={}: {}",

@@ -109,6 +109,13 @@ public class CronIdleExecutor {
      *   null（未注入，非 Spring 单测）→ 跳过落库（headless/测试不阻断 loop）。
      */
     @Autowired(required = false) private ChatService chatService;
+    /** [Fix-Recovery] 空闲唤醒真实会话首轮孤儿 teammate 聚合通报协调器（组合进 postHistoryPersistEnabler，绝不覆盖关闭栅栏）。 */
+    @Autowired(required = false) private com.nexusai.application.agent.subagent.OrphanTeammateRecoveryService orphanTeammateRecoveryService;
+
+    public void setOrphanTeammateRecoveryService(
+            com.nexusai.application.agent.subagent.OrphanTeammateRecoveryService orphanTeammateRecoveryService) {
+        this.orphanTeammateRecoveryService = orphanTeammateRecoveryService;
+    }
     /**
      * [P2 · slash 消费兜底] SlashCommandInterceptor · '/' 开头排队命令的解析 + 技能内容加载（P1 交付物，
      *   镜像 CC processSlashCommand.tsx:309-921 全流程）。dequeue 后经 {@code intercept} 共用分派，
@@ -557,13 +564,28 @@ public class CronIdleExecutor {
             return;
         }
         int requeued = 0;
+        int droppedClosed = 0;
         if (commands != null) {
             for (NotificationQueue.QueueItem cmd : commands) {
                 if (cmd == null) continue;
+                if (isTaskNotificationBlockedBySessionClose(cmd)) {
+                    droppedClosed++;
+                    log.warn("CronIdleExecutor: [Fix-Lifecycle] 会话已关闭/删除，放弃回队 task-notification"
+                            + " sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+                    continue;
+                }
                 // 保留 priority（QueueItem.priority 非 null 时原样）；fallback = LATER（重投属「稍后再来」）。
-                notificationQueue.enqueuePendingNotification(cmd);
-                requeued++;
+                if (notificationQueue.tryEnqueuePendingNotification(cmd)) {
+                    requeued++;
+                } else {
+                    droppedClosed++;
+                }
             }
+        }
+        if (requeued == 0 && droppedClosed > 0) {
+            log.warn("CronIdleExecutor: [Fix-Lifecycle] 出队失败且目标会话均已关闭，丢弃 {} 条不回队 uuids={}",
+                droppedClosed, batchUuids);
+            return;
         }
         log.error("CronIdleExecutor: [P1] 出队后无法投递（{}）⇒ 已**回队** {} 条（条目不丢；连续第 {} 次失败）"
             + " uuids={} 下一步：条目留在队列，由 3s 兜底轮询重试；事件驱动入口已抑制 {}ms"
@@ -785,6 +807,16 @@ public class CronIdleExecutor {
         if (!notificationQueue.hasCommandsInQueue()) {
             return false;
         }
+        // [Fix-Lifecycle 附录 D] 清理已关闭会话或已删会话 teammate_terminated 的滞留通知，防误走 headless 或孤儿滞留
+        List<NotificationQueue.QueueItem> purgedClosed = notificationQueue.removeByFilter(
+            this::isTaskNotificationBlockedBySessionClose);
+        if (!purgedClosed.isEmpty()) {
+            log.warn("CronIdleExecutor: poll 清理已关闭/已删会话的 task-notification {} 条（不唤醒 headless）",
+                purgedClosed.size());
+            if (!notificationQueue.hasCommandsInQueue()) {
+                return false;
+            }
+        }
         // [3c] 判别收紧为「全局 + 空闲会话」消费者 · CC queueProcessor.ts:61
         // isMainThread = cmd.agentId === undefined → Java agentId == null。CC 单进程单主会话：
         // 回合间 drain 只会被唯一主会话消费，无归属歧义。Java 多会话 → 本执行器是 CC 回合间 drain
@@ -855,8 +887,14 @@ public class CronIdleExecutor {
             //   队列（孤儿）。放宽：通知类命令会话已删 → 仍消费，runOneAgentLoop 走 headless null 会话兜底
             //   （无 transcript，通知作为全局通知被模型消费）。放在 isSessionAlive 拒绝分支之前。
             if (NotificationQueue.MODE_TASK_NOTIFICATION.equals(cmd.mode())
-                    && !isSessionAlive(cmd.sessionId())) {
-                return true;
+                    && cmd.sessionId() != null && !cmd.sessionId().isBlank()) {
+                if (notificationQueue.isSessionClosedForTaskNotifications(cmd.sessionId())) {
+                    return false;
+                }
+                if (!isSessionAlive(cmd.sessionId())) {
+                    // [Fix-Lifecycle 附录 D] teammate 终态通知绝不降级 headless；非关闭态普通 legacy 后台任务通知保留 R4
+                    return !NotificationQueue.isTeammateTerminationNotification(cmd);
+                }
             }
             // SESSION：必须会话存活（会话已关 → 不消费，SESSION 随会话生命周期消亡）
             if (!isSessionAlive(cmd.sessionId())) return false;
@@ -1618,11 +1656,47 @@ public class CronIdleExecutor {
      *
      * @param cmds 已过滤（filterNonBlank）的纯 task-notification 批，size≥2
      */
+    /** [Fix-Lifecycle 附录 D] 可控时序测试探针（生产恒 null）：位于 dispatchLease 登记后、loop.run() 前。 */
+    volatile Runnable beforeRunLoopInvokeHookForTest;
+
+    /**
+     * [Fix-Lifecycle 附录 D] 判定一条 task-notification 是否因会话已关闭或 teammate 终态所属会话已删而被阻断：
+     * <ul>
+     *   <li>目标会话已在 {@link NotificationQueue#closeSessionForTaskNotifications} 关闭 → 阻断（含普通与 teammate 通知）；</li>
+     *   <li>受信 teammate_terminated 通知且 DB 会话已删 → 阻断（绝不误落 headless）；</li>
+     *   <li>从未关闭且非 teammate_terminated 的普通后台任务通知 → 返回 false（保留 R4 headless 语义）。</li>
+     * </ul>
+     */
+    private boolean isTaskNotificationBlockedBySessionClose(NotificationQueue.QueueItem cmd) {
+        if (cmd == null || !NotificationQueue.MODE_TASK_NOTIFICATION.equals(cmd.mode())) {
+            return false;
+        }
+        if (cmd.sessionId() == null || cmd.sessionId().isBlank()) {
+            return false;
+        }
+        if (notificationQueue != null && notificationQueue.isSessionClosedForTaskNotifications(cmd.sessionId())) {
+            return true;
+        }
+        return NotificationQueue.isTeammateTerminationNotification(cmd) && !isSessionAlive(cmd.sessionId());
+    }
+
     private void runOneAgentLoopBatch(List<NotificationQueue.QueueItem> cmds) {
-        List<String> extraPrompts = cmds.subList(1, cmds.size()).stream()
+        List<NotificationQueue.QueueItem> allowed = cmds.stream()
+            .filter(c -> !isTaskNotificationBlockedBySessionClose(c))
+            .collect(Collectors.toList());
+        if (allowed.isEmpty()) {
+            log.warn("CronIdleExecutor: [Fix-Lifecycle] 批量 task-notification 所属会话均已关闭/删除，跳过 run（{} 条）",
+                cmds.size());
+            return;
+        }
+        if (allowed.size() == 1) {
+            runAgentLoop(allowed.get(0), null, null);
+            return;
+        }
+        List<String> extraPrompts = allowed.subList(1, allowed.size()).stream()
             .map(NotificationQueue.QueueItem::value)
             .collect(Collectors.toList());
-        runAgentLoop(cmds.get(0), null, extraPrompts);
+        runAgentLoop(allowed.get(0), null, extraPrompts);
     }
 
     /**
@@ -1640,6 +1714,34 @@ public class CronIdleExecutor {
      */
     private void runAgentLoop(NotificationQueue.QueueItem cmd, String modelOverride, List<String> extraPrompts,
                               com.nexusai.application.agent.messaging.PeerExecutionOrigin peerOrigin) {
+        final boolean isTaskNotifWithSession = NotificationQueue.MODE_TASK_NOTIFICATION.equals(cmd.mode())
+            && cmd.sessionId() != null && !cmd.sessionId().isBlank();
+        final java.util.concurrent.atomic.AtomicBoolean cancelledBySessionClose =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<AgentState> liveStateRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        AutoCloseable dispatchLease = null;
+        if (isTaskNotifWithSession && notificationQueue != null) {
+            Runnable cancelHook = () -> {
+                cancelledBySessionClose.set(true);
+                AgentState st = liveStateRef.get();
+                if (st != null) {
+                    st.abortStream("session-deleted");
+                }
+            };
+            dispatchLease = notificationQueue.registerActiveTaskNotificationDispatch(cmd.sessionId(), cancelHook);
+            if (dispatchLease == null) {
+                log.warn("CronIdleExecutor: [Fix-Lifecycle] 会话已关闭，拒启在飞 task-notification run "
+                        + "sessionId={} uuid={}（零 headless 误唤醒）", cmd.sessionId(), cmd.uuid());
+                return;
+            }
+        }
+        try {
+        if (isTaskNotifWithSession && (cancelledBySessionClose.get() || isTaskNotificationBlockedBySessionClose(cmd))) {
+            log.warn("CronIdleExecutor: [Fix-Lifecycle] 会话已关闭/删除，放弃 task-notification run "
+                    + "sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+            return;
+        }
         LlmAgentLoop loop = loopProvider.getObject();
         // [non-interactive 2026-11-20] 本入口 = headless（无 WS streamContext 的 cron 空闲代跑 /
         //   队列 drain，等价 CC -p / 后台会话）⇒ 显式置非交互：结构化输出注入门（jsonSchema 且
@@ -1732,6 +1834,11 @@ public class CronIdleExecutor {
             if (NotificationQueue.MODE_TASK_NOTIFICATION.equals(cmd.mode())
                     && cmd.sessionId() != null && !cmd.sessionId().isBlank()
                     && !isSessionAlive(cmd.sessionId())) {
+                if (cancelledBySessionClose.get() || isTaskNotificationBlockedBySessionClose(cmd)) {
+                    log.warn("CronIdleExecutor: [Fix-Lifecycle] task-notification 会话已关闭/已删，阻断 headless 降级 "
+                            + "sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+                    return;
+                }
                 sessionUuid = null;
                 log.info("CronIdleExecutor: task-notification 创建会话已删 → headless 消费（无 transcript）: "
                         + "sessionId={}（通知作为全局通知被模型消费，不滞留队列）", cmd.sessionId());
@@ -1863,11 +1970,29 @@ public class CronIdleExecutor {
         //   （armRealTimePersist(persistUserId)）。三者必须同源，否则：①本轮 prompt 会被
         //   listForResumeExcluding(streamUserMessageId) 漏排除 ⇒ 同轮双注入（prompt 走 RunRequest
         //   一次 + 历史重载一次）；②assistant 行归属链断回悬挂。改动任一值前先对齐三处。
+        // [Fix-Lifecycle M1b] 必须在任何 DB 落库（createQueuedUserMessage）之前复检会话关闭与存活态，
+        // 避免已删/正在删除会话在 loop.run() 启动前先写入孤儿 user 消息行。
+        Runnable preInvokeHook = beforeRunLoopInvokeHookForTest;
+        if (preInvokeHook != null) {
+            preInvokeHook.run();
+        }
+        if (isTaskNotifWithSession && (cancelledBySessionClose.get() || isTaskNotificationBlockedBySessionClose(cmd))) {
+            log.warn("CronIdleExecutor: [Fix-Lifecycle] 落库前检测到会话已关闭，中止启动（零孤儿历史/零 Provider） "
+                    + "sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+            return;
+        }
         String promptUserId = cmd.uuid();
         if (NotificationQueue.MODE_TASK_NOTIFICATION.equals(cmd.mode())
                 && sessionUuid != null && !GLOBAL_SESSION_KEY.equals(sessionUuid)
                 && cmd.sessionId() != null && !cmd.sessionId().isBlank()
                 && messageService != null) {
+            if (cancelledBySessionClose.get()
+                    || isTaskNotificationBlockedBySessionClose(cmd)
+                    || !isSessionAlive(cmd.sessionId())) {
+                log.warn("CronIdleExecutor: [Fix-Lifecycle] 会话已关闭/已删，跳过通知类 prompt 落库（防孤儿历史） "
+                        + "sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+                return;
+            }
             try {
                 MessageCreatedResponse created = messageService.createQueuedUserMessage(
                     cmd.sessionId(), cmd.uuid(), cmd.value(), OffsetDateTime.now(),
@@ -1910,17 +2035,63 @@ public class CronIdleExecutor {
         //   注入 / loop.run 前。[R1] init 传**落库后真实 id**（promptUserId；cron/busy 与 cmd.uuid() 同值，
         //   通知类为上面落库的 id）作 DB user_message_id 归属根 —— 通知类原为 null ⇒ init 回落
         //   state.lastUserMessageId()（=历史里用户自己那条）⇒ 本轮 assistant 行归错轮、重拉态被当 user。
+        final java.util.function.Consumer<AgentState> persistEnabler;
         if (chatService != null && sessionUuid != null && !GLOBAL_SESSION_KEY.equals(sessionUuid)) {
             String persistTopic = "/topic/sessions/" + sessionUuid + "/stream";
             org.springframework.messaging.simp.SimpMessagingTemplate persistWs = wsTemplate;
             final String persistUserId = promptUserId;   // lambda 捕获需 effectively final
-            loop.setPostHistoryPersistEnabler(state ->
-                chatService.armRealTimePersist(state, sessionUuid, persistTopic, persistWs, persistUserId));
+            persistEnabler = state ->
+                chatService.armRealTimePersist(state, sessionUuid, persistTopic, persistWs, persistUserId);
             if (log.isInfoEnabled()) {
                 log.info("CronIdleExecutor: 实时落库 SPI 已武装 session={} userMsgId={} mode={}"
                         + "（对齐 CC onFireTask 逐条实时写 transcript）",
                     sessionUuid, persistUserId, cmd.mode());
             }
+        } else {
+            persistEnabler = null;
+        }
+        final boolean canReconcileOrphan = orphanTeammateRecoveryService != null
+            && sessionUuid != null
+            && !GLOBAL_SESSION_KEY.equals(sessionUuid)
+            && NotificationQueue.canonicalOwnerSessionKey(sessionUuid) != null;
+        if (isTaskNotifWithSession) {
+            // [Fix-Lifecycle 附录 D] 线性化取消钩子 + [Fix-Recovery] 组合孤儿恢复（严禁覆盖关闭栅栏）
+            loop.setPostHistoryPersistEnabler(state -> {
+                liveStateRef.set(state);
+                if (cancelledBySessionClose.get()
+                        || (notificationQueue != null
+                            && notificationQueue.isSessionClosedForTaskNotifications(cmd.sessionId()))) {
+                    state.abortStream("session-deleted");
+                    log.warn("CronIdleExecutor: [Fix-Lifecycle] 在飞 run 创建 AgentState 时检测到会话已关闭，"
+                            + "立即 abortStream sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+                    return;
+                }
+                if (persistEnabler != null) {
+                    persistEnabler.accept(state);
+                }
+                if (!state.cancelled() && canReconcileOrphan) {
+                    orphanTeammateRecoveryService.reconcileSessionOnce(sessionUuid);
+                }
+            });
+        } else if (persistEnabler != null || canReconcileOrphan) {
+            loop.setPostHistoryPersistEnabler(state -> {
+                if (state.cancelled()
+                        || (notificationQueue != null
+                            && notificationQueue.isSessionClosedForTaskNotifications(sessionUuid))) {
+                    return;
+                }
+                if (persistEnabler != null) {
+                    persistEnabler.accept(state);
+                }
+                if (!state.cancelled() && canReconcileOrphan) {
+                    orphanTeammateRecoveryService.reconcileSessionOnce(sessionUuid);
+                }
+            });
+        }
+        if (isTaskNotifWithSession && (cancelledBySessionClose.get() || isTaskNotificationBlockedBySessionClose(cmd))) {
+            log.warn("CronIdleExecutor: [Fix-Lifecycle] loop.run() 启动前检测到会话已关闭，中止启动 "
+                    + "sessionId={} uuid={}", cmd.sessionId(), cmd.uuid());
+            return;
         }
         // [批 1 · 方向 C] 项目锚（boundProject）已在 req 上显式挂载（见上方 withBoundProject），
         //   本处直接 run —— 不再经 ThreadLocal 通道注入执行线程：
@@ -1931,6 +2102,20 @@ public class CronIdleExecutor {
         // [cron-complete 修复] 本轮耗时锚点（publishCompleteEvent duration_ms 装配用 · 与
         //   ChatService.processUserMessage :330 同款 turn 墙钟近似）。
         long turnStartMs = System.currentTimeMillis();
+        // [cron-visible] 定时任务触发提示（开始）· 对齐 CC useScheduledTasks.ts:110-113
+        //   createScheduledTaskFireMessage（role=system / subtype=scheduled_task_fire / isMeta=false）。
+        //   前端 MessageList 已按该 subtype 渲染 system-notice；role=system 不进模型上下文
+        //   （LlmAgentLoop:14626-14630 两条 provider 路径均过滤）⇒ 只做可见标记，不污染对话。
+        //   仅 cron（WORKLOAD_CRON）落提示，busy-queued / task-notification 不受影响。
+        final boolean isCronRun = NotificationQueue.WORKLOAD_CRON.equals(cmd.workload());
+        final String cronScheduleName = isCronRun ? resolveScheduleName(cmd.scheduleId()) : null;
+        final java.util.concurrent.atomic.AtomicBoolean cronDoneNoticeSent =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        if (isCronRun) {
+            appendCronNotice(sessionUuid, "scheduled_task_fire",
+                "定时任务 · " + cronScheduleName + " · 开始 "
+                    + java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
+        }
         // [C6 · 停止键可见性] drain run 起轮 / 收口推会话状态事件（与 ChatService.processUserMessage
         //   :871「1) session.status=thinking」同款契约）：前端据此把该会话标为「运行中」→ 显示停止键。
         //   WHY 必须补：此前 drain 路径**不推任何 status** ⇒ 用户在本页看着该会话，后台 drain 起的 run
@@ -1980,7 +2165,9 @@ public class CronIdleExecutor {
                 runState.clearCompactPersistListener();
             }
             if (runState != null && chatService != null
-                    && sessionUuid != null && !GLOBAL_SESSION_KEY.equals(sessionUuid)) {
+                    && sessionUuid != null && !GLOBAL_SESSION_KEY.equals(sessionUuid)
+                    && !(isTaskNotifWithSession
+                        && (cancelledBySessionClose.get() || isTaskNotificationBlockedBySessionClose(cmd)))) {
                 String streamTopic = "/topic/sessions/" + sessionUuid + "/stream";
                 try {
                     // [cron-complete 修复] 推 message.complete 收口（userMessageId=cron user 消息 id，
@@ -1994,6 +2181,20 @@ public class CronIdleExecutor {
                         log.info("CronIdleExecutor: cron 触发实时落库+complete 收口完成 session={} mode={}"
                                 + "（对齐 CC onFireTask 结果实时写 transcript + 正常 turn complete 收口）",
                             sessionUuid, cmd.mode());
+                    }
+                    // [cron-visible] 定时任务触发提示（结束）· 与开始条同通道落库并实时推 message.insert；
+                    //   状态口径与下方 runsService 收口同源（cancelled / error / ok）。
+                    //   subtype 按终态分流，前端据此定色（完成绿 / 失败红 / 取消灰），不解析文案。
+                    if (isCronRun) {
+                        boolean cronCancelled = runState.cancelled();
+                        boolean cronFailed = runState.lastError() != null && !runState.lastError().isBlank();
+                        String cronStatus = cronCancelled ? "已取消" : cronFailed ? "失败" : "完成";
+                        String cronSubtype = cronCancelled ? "scheduled_task_cancelled"
+                            : cronFailed ? "scheduled_task_failed" : "scheduled_task_done";
+                        appendCronNotice(sessionUuid, cronSubtype,
+                            "定时任务 · " + cronScheduleName + " · " + cronStatus
+                                + " · 用时 " + formatDuration(System.currentTimeMillis() - turnStartMs));
+                        cronDoneNoticeSent.set(true);
                     }
                 } catch (Exception e) {
                     log.error("CronIdleExecutor: cron 触发 complete 收口失败 session={}: {}",
@@ -2022,11 +2223,27 @@ public class CronIdleExecutor {
                 }
             }
         } finally {
+            // [cron-visible] 结束条兜底：run 抛异常 / 前置分支未走到收口时，也必须给用户一个终态
+            //   （否则会话里只有「开始」没有「结束」，看起来永远在跑）。正常收口已发则跳过。
+            if (isCronRun && !cronDoneNoticeSent.get()) {
+                appendCronNotice(sessionUuid, "scheduled_task_failed",
+                    "定时任务 · " + cronScheduleName + " · 失败 · 用时 "
+                        + formatDuration(System.currentTimeMillis() - turnStartMs));
+            }
             // idle 恒在此推（run 抛异常也不把前端永久留在「运行中」），但必须【最后】推 ——
             //   顺序契约见上方注释（与主路径一致）。
             pushSessionStatus(wsTemplate, sessionUuid, cmd.uuid(), "idle", "drain run 收口");
             // [peer-heartbeat] 本轮结束 → 再刷一次活动时间（本轮耗时也计入「最近活动」）。
             heartbeatPeerEndpoint(cmd.sessionId());
+        }
+        } finally {
+            if (dispatchLease != null) {
+                try {
+                    dispatchLease.close();
+                } catch (Exception ignored) {
+                    // best-effort lease release
+                }
+            }
         }
     }
 
@@ -2089,6 +2306,68 @@ public class CronIdleExecutor {
         } catch (Exception e) {
             log.warn("CronIdleExecutor: 会话状态推送失败 status={} session={}: {}", status, sessionId, e.getMessage());
         }
+    }
+
+    /**
+     * [cron-visible] 落一条定时任务提示行（role=system / subtype=scheduled_task_fire|done）
+     * 并实时推 {@code message.insert}，供前端把整轮标成「定时任务 · 开始 → 结束」。
+     *
+     * <p>WHY 落库而不是纯前端临时态：F5 / 切会话后仍要能看出「这轮是定时任务触发的」。
+     * role=system 不进模型上下文（两条 provider 路径均过滤），只是展示行。
+     *
+     * <p>best-effort：任一环节失败只 WARN，不阻断 run（提示缺失不能影响任务本身）。
+     *
+     * @param sessionId 目标会话（short；null/空白/GLOBAL → 跳过，headless 无 UI）
+     * @param subtype   scheduled_task_fire（开始）/ scheduled_task_done（结束）
+     * @param content   展示文案
+     */
+    private void appendCronNotice(String sessionId, String subtype, String content) {
+        if (messageService == null || sessionId == null || sessionId.isBlank()
+                || GLOBAL_SESSION_KEY.equals(sessionId)) {
+            return;
+        }
+        try {
+            String id = messageService.appendSystemSubtypeMessage(sessionId, subtype, content);
+            com.nexusai.model.session.dto.ChatMessageDto dto = messageService.getById(id);
+            if (dto != null && wsTemplate != null) {
+                String topic = "/topic/sessions/" + sessionId + "/stream";
+                wsTemplate.convertAndSend(topic,
+                    new com.nexusai.eventbus.ws.MessageInsertEvent(sessionId, java.util.List.of(dto)));
+            }
+            if (log.isInfoEnabled()) {
+                log.info("CronIdleExecutor: 定时任务提示已落库/推送 session={} subtype={} id={} content={}",
+                    sessionId, subtype, id, content);
+            }
+        } catch (Exception e) {
+            log.warn("CronIdleExecutor: 定时任务提示落库/推送失败 subtype={} session={}: {}",
+                subtype, sessionId, e.toString());
+        }
+    }
+
+    /** 定时任务名（取不到 / 服务未注入 → 中性文案「定时任务」）。 */
+    private String resolveScheduleName(String scheduleId) {
+        try {
+            if (scheduleService != null && scheduleId != null && !scheduleId.isBlank()) {
+                com.nexusai.model.schedule.dto.ScheduleDto dto = scheduleService.getById(scheduleId);
+                if (dto != null && dto.name() != null && !dto.name().isBlank()) {
+                    return dto.name();
+                }
+            }
+        } catch (Exception e) {
+            log.warn("CronIdleExecutor: 读取定时任务名失败 scheduleId={}: {}", scheduleId, e.toString());
+        }
+        return "定时任务";
+    }
+
+    /** 耗时展示（&lt;1m → 「Ns」；否则「MmNs」）。 */
+    private static String formatDuration(long ms) {
+        long totalSec = Math.max(0, ms) / 1000;
+        if (totalSec < 60) {
+            return totalSec + "s";
+        }
+        long minutes = totalSec / 60;
+        long seconds = totalSec % 60;
+        return seconds == 0 ? minutes + "m" : minutes + "m" + seconds + "s";
     }
 
     /**

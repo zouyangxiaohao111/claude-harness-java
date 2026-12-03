@@ -71,7 +71,7 @@ public class ListModelsTool implements Tool {
     /** 档位展示顺序（与 {@code ModelTierRole} 的 wire 名一一对应）。 */
     static final List<String> TIER_ORDER = List.of(
         "main", "fast", "strong", "medium", "weak", "subagent",
-        "fallback", "multimodal", "tts", "asr", "classifier");
+        "fallback", "multimodal", "tts", "asr", "classifier", "embedding", "rerank");
 
     @Autowired(required = false)
     private ModelMapper modelMapper;
@@ -130,7 +130,7 @@ public class ListModelsTool implements Tool {
      * 主清单只列具备对话能力的模型；embedding、rerank、image、audio、moderation 标注为不可用。
      *
      * 每行展示模型类型、展示 tag、上下文窗口，以及它绑定的设置档位
-     * （main、fast、strong、medium、weak、subagent、fallback、multimodal、tts、asr、classifier）。
+     * （main、fast、strong、medium、weak、subagent、fallback、multimodal、tts、asr、classifier、embedding、rerank）。
      * 标了 [default] 的是全局配置的主模型。
      *
      * 传 include_unavailable=true 可一并列出被排除的模型及原因
@@ -148,7 +148,7 @@ public class ListModelsTool implements Tool {
             + "\n"
             + "Each row shows the model type, its display tag, the context window, and the settings tiers\n"
             + "it is bound to (main, fast, strong, medium, weak, subagent, fallback, multimodal, tts,\n"
-            + "asr, classifier). A model marked [default] is the globally configured main model.\n"
+            + "asr, classifier, embedding, rerank). A model marked [default] is the globally configured main model.\n"
             + "\n"
             + "Pass include_unavailable=true to also list the excluded models and why they cannot run a\n"
             + "session (wrong type, model disabled, or provider disabled).\n"
@@ -402,6 +402,9 @@ public class ListModelsTool implements Tool {
         rawByTier.put("tts", settings.getTtsModelName());
         rawByTier.put("asr", settings.getAsrModelName());
         rawByTier.put("classifier", settings.getClassifierModel());
+        // [V340] 向量/重排档位（知识库检索专用；⛔ 一键配置不覆盖）
+        rawByTier.put("embedding", settings.getEmbeddingModelName());
+        rawByTier.put("rerank", settings.getRerankModelName());
 
         for (String tier : TIER_ORDER) {
             String raw = rawByTier.get(tier);

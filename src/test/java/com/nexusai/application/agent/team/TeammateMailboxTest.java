@@ -125,7 +125,7 @@ class TeammateMailboxTest {
     void clearMailbox_doesNotCreateInboxFile_whenNotExists() {
         // WHY: CC clearMailbox r+ 模式 (teammateMailbox.ts:358) 文件不存在抛 ENOENT 后 return,
         //      不误创建。若误创建空 inbox, 会污染文件系统留垃圾文件。
-        TeammateMailbox.clearMailbox("ghostAgent", TEAM);
+        assertTrue(TeammateMailbox.clearMailbox("ghostAgent", TEAM));
         assertFalse(Files.exists(inboxPath("ghostAgent")), "clearMailbox 不应创建原本不存在的 inbox 文件");
     }
 
@@ -133,80 +133,80 @@ class TeammateMailboxTest {
     void clearMailbox_clearsExistingMessages() {
         // WHY: clearMailbox 清空已有 inbox 后, readMailbox 应读回空列表 (CC :349 语义)。
         write("alice", "m1");
-        TeammateMailbox.clearMailbox(AGENT, TEAM);
+        assertTrue(TeammateMailbox.clearMailbox(AGENT, TEAM));
         assertTrue(TeammateMailbox.readMailbox(AGENT, TEAM).isEmpty(), "清空后应无消息");
     }
 
     @Test
-    void markMessageAsReadByIndex_setsReadFlag_persistsToDisk() {
-        // WHY: CC TeammateMessage.read (teammateMailbox.ts:47) 是消息级已读标记,
-        //      markMessageAsReadByIndex (:201) 锁内 re-read -> 标 read:true -> 写回。
-        //      read 字段驱动 readUnreadMessages 过滤, 若不持久化重启后已读变未读。
+    @SuppressWarnings("deprecation")
+    void markMessageAsReadByIndex_deletesTargetEntry_persistsToDisk() {
+        // WHY: CC 2.1.334 投递即删语义——消费后从磁盘数组移除，而非留 read:true 垃圾。
         write("alice", "m1");
-        TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0);
+        assertTrue(TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0));
         List<TeammateMailbox.TeammateMessage> msgs = TeammateMailbox.readMailbox(AGENT, TEAM);
-        assertTrue(msgs.get(0).read(), "标记后 read 应持久化为 true");
+        assertTrue(msgs.isEmpty(), "按索引消费后消息应从磁盘删除");
     }
 
     @Test
+    @SuppressWarnings("deprecation")
     void markMessageAsReadByIndex_outOfBounds_returnsSilently() {
         // WHY: CC markMessageAsReadByIndex 越界 return (teammateMailbox.ts:230-235) 不抛异常,
         //      teammate 轮询时 index 可能因并发已变, 越界是正常情况不应崩。
-        assertDoesNotThrow(() -> TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0), "空 inbox 越界应静默");
+        assertDoesNotThrow(() -> assertTrue(TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0)), "空 inbox 越界应静默");
         write("alice", "m1");
-        assertDoesNotThrow(() -> TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 5), "超出长度越界应静默");
+        assertDoesNotThrow(() -> assertTrue(TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 5)), "超出长度越界应静默");
     }
 
     @Test
+    @SuppressWarnings("deprecation")
     void markMessageAsReadByIndex_missingInbox_returnsSilently() {
         // WHY: CC markMessageAsReadByIndex ENOENT return (teammateMailbox.ts:253) — 文件不存在不抛异常。
-        assertDoesNotThrow(() -> TeammateMailbox.markMessageAsReadByIndex("ghostAgent", TEAM, 0));
+        assertDoesNotThrow(() -> assertTrue(TeammateMailbox.markMessageAsReadByIndex("ghostAgent", TEAM, 0)));
     }
 
     @Test
-    void markMessageAsReadByIndex_alreadyRead_isIdempotent() {
-        // WHY: CC markMessageAsReadByIndex 已读消息再标 return (teammateMailbox.ts:238),
-        //      不重复写、不报错、不产生副作用。
+    @SuppressWarnings("deprecation")
+    void markMessageAsReadByIndex_alreadyConsumed_isIdempotent() {
+        // WHY: 删除后再次按索引消费越界静默返回 true，不产生副作用。
         write("alice", "m1");
-        TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0);
-        assertDoesNotThrow(() -> TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0), "已读重复标不应抛异常");
+        assertTrue(TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0));
+        assertDoesNotThrow(() -> assertTrue(TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0)), "重复消费不应抛异常");
         List<TeammateMailbox.TeammateMessage> msgs = TeammateMailbox.readMailbox(AGENT, TEAM);
-        assertEquals(1, msgs.size(), "已读重复标不应产生额外消息");
-        assertTrue(msgs.get(0).read());
+        assertTrue(msgs.isEmpty(), "重复消费不应产生额外消息");
     }
 
     @Test
-    void readUnreadMessages_filtersOutRead() {
-        // WHY: readUnreadMessages (CC teammateMailbox.ts:115-125) 只返回 read=false 的消息,
-        //      驱动 teammate 轮询只看未读 (inProcessRunner.ts:763 后处理未读)。
+    @SuppressWarnings("deprecation")
+    void readUnreadMessages_filtersOutConsumed() {
+        // WHY: 消费第 0 条后仅保留未消费的第 2 条。
         write("alice", "m1");
         write("bob", "m2");
-        TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0);
+        assertTrue(TeammateMailbox.markMessageAsReadByIndex(AGENT, TEAM, 0));
         List<TeammateMailbox.TeammateMessage> unread = TeammateMailbox.readUnreadMessages(AGENT, TEAM);
-        assertEquals(1, unread.size(), "应只返回未读消息");
+        assertEquals(1, unread.size(), "应只返回未消费消息");
         assertEquals("m2", unread.get(0).text());
     }
 
     @Test
-    void markMessagesAsRead_marksAllRead() {
-        // WHY: markMessagesAsRead (CC teammateMailbox.ts:279) 锁内 re-read -> 全部标 read=true 写回。
+    void markMessagesAsRead_deletesAllMessages() {
+        // WHY: CC 2.1.334 skt 投递即删——markMessagesAsRead 清空全部消息并返回 true。
         write("alice", "m1");
         write("bob", "m2");
-        TeammateMailbox.markMessagesAsRead(AGENT, TEAM);
+        assertTrue(TeammateMailbox.markMessagesAsRead(AGENT, TEAM));
         List<TeammateMailbox.TeammateMessage> msgs = TeammateMailbox.readMailbox(AGENT, TEAM);
-        assertTrue(msgs.stream().allMatch(TeammateMailbox.TeammateMessage::read), "全部消息应被标为已读");
+        assertTrue(msgs.isEmpty(), "全部消息应被删除清空");
     }
 
     @Test
-    void markMessagesAsReadByPredicate_marksMatchingOnly() {
-        // WHY: markMessagesAsReadByPredicate (CC teammateMailbox.ts:1101) 只标谓词命中且未读的消息,
-        //      其余保持未读 — 用于按消息类型/来源选择性消费。
+    void markMessagesAsReadByPredicate_deletesMatchingOnly() {
+        // WHY: CC 2.1.334 e2o 投递即删——只删除谓词命中的消息，其余保留在磁盘且未读。
         write("alice", "hello");
         write("bob", "world");
-        TeammateMailbox.markMessagesAsReadByPredicate(AGENT, m -> "bob".equals(m.from()), TEAM);
+        assertTrue(TeammateMailbox.markMessagesAsReadByPredicate(AGENT, m -> "bob".equals(m.from()), TEAM));
         List<TeammateMailbox.TeammateMessage> msgs = TeammateMailbox.readMailbox(AGENT, TEAM);
+        assertEquals(1, msgs.size(), "仅保留谓词未命中的消息");
+        assertEquals("alice", msgs.get(0).from());
         assertFalse(msgs.get(0).read(), "谓词未命中的消息应保持未读");
-        assertTrue(msgs.get(1).read(), "谓词命中的消息应被标为已读");
     }
 
     @Test

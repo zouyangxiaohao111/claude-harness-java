@@ -11,6 +11,7 @@ import com.nexusai.common.SessionKeys;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -19,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -53,6 +55,22 @@ public class InProcessTeammateTaskRegistry {
      */
     public static final long EVICT_AFTER_MS = 30_000L;
 
+    /** [Fix-Lifecycle] CC inProcessRunner 终态语义：COMPLETED / FAILED 立即（0ms 同步）逐出。 */
+    public static final long COMPLETED_FAILED_EVICT_MS = 0L;
+
+    /** [Fix-Lifecycle] CC mvr kill 终态语义：KILLED 3 秒（KQn = 3_000L）延迟逐出。 */
+    public static final long KILLED_EVICT_AFTER_MS = 3_000L;
+
+    /** [Fix-Plan] 每会话已展示 plan 摘要缓存上限（对齐 CC hFr xzi=1024，exe=360432874）。 */
+    public static final int SHOWN_PLANS_MAX_PER_SESSION = 1024;
+
+    /** [Fix-Plan] 同会话同 requestId 收到不同计划正文时的冲突哨兵（对齐 CC hFr r.set(e, null)）。 */
+    private static final String SHOWN_PLAN_CONFLICT_SENTINEL = "__SHOWN_PLAN_CONFLICT__";
+
+    /** [Fix-Plan] 会话隔离的 Leader 已展示计划摘要表：ownerSessionId → (requestId → sha256 | conflict)。 */
+    private static final ConcurrentHashMap<String, java.util.LinkedHashMap<String, String>> SHOWN_PLANS =
+        new ConcurrentHashMap<>();
+
     /** 共享逐出调度器（daemon）· 每个 registry 一个线程会在长跑进程里堆线程，故进程级共享。 */
     private static final ScheduledExecutorService EVICT_SCHEDULER =
         Executors.newSingleThreadScheduledExecutor(r -> {
@@ -69,13 +87,24 @@ public class InProcessTeammateTaskRegistry {
     private volatile AgentNameRegistry agentNameRegistry;
 
     /**
-     * 已排入逐出的 taskId（幂等闸）· 同一任务只会走一次
-     * {@code task evict → registry remove → retire → release quota}。
+     * 已排入逐出的 taskId（幂等闸）· 防止 onTerminal 重复排程。
      */
     private final Set<String> evictionScheduled = ConcurrentHashMap.newKeySet();
 
-    /** 终态逐出延迟（默认 {@link #EVICT_AFTER_MS}；测试可缩短，生产 ⛔ 不改成其它值）。 */
-    private volatile long evictAfterMs = EVICT_AFTER_MS;
+    /** 已执行逐出管线的 taskId（执行级幂等闸）· 防止定时任务与提前 evictTerminalTask 双执行。 */
+    private final Set<String> evictionExecuted = ConcurrentHashMap.newKeySet();
+
+    /** 已排程未执行的定时逐出句柄（供提前 evictTerminalTask 取消）。 */
+    private final Map<String, ScheduledFuture<?>> pendingEvictions = new ConcurrentHashMap<>();
+
+    /** COMPLETED / FAILED 逐出延迟（默认 0ms 立即同步逐出）。 */
+    private volatile long completedFailedEvictAfterMs = COMPLETED_FAILED_EVICT_MS;
+
+    /** KILLED 逐出延迟（默认 3_000ms，对齐 CC KQn = 3_000L）。 */
+    private volatile long killedEvictAfterMs = KILLED_EVICT_AFTER_MS;
+
+    /** 逐出调度器（默认共享 EVICT_SCHEDULER；测试可注入可控时钟调度器）。 */
+    private volatile ScheduledExecutorService scheduler = EVICT_SCHEDULER;
 
     /**
      * 并发槽释放句柄 · spawn 侧（B3 配额门）预留槽后登记，逐出管线第四步释放。
@@ -115,9 +144,29 @@ public class InProcessTeammateTaskRegistry {
         this.agentNameRegistry = agentNameRegistry;
     }
 
-    /** 测试：缩短逐出窗口（生产保持 {@link #EVICT_AFTER_MS}）。 */
+    /** 测试兼容：缩短 KILLED 逐出窗口（COMPLETED/FAILED 默认已为 0ms 即时逐出）。 */
     public void setEvictAfterMs(long evictAfterMs) {
-        this.evictAfterMs = Math.max(0L, evictAfterMs);
+        this.killedEvictAfterMs = Math.max(0L, evictAfterMs);
+    }
+
+    /** 测试/可观测性：配置 KILLED 逐出延迟（生产默认 {@link #KILLED_EVICT_AFTER_MS} = 3000ms）。 */
+    public void setKilledEvictAfterMs(long killedEvictAfterMs) {
+        this.killedEvictAfterMs = Math.max(0L, killedEvictAfterMs);
+    }
+
+    /** 测试/可观测性：配置 COMPLETED/FAILED 逐出延迟（生产默认 {@link #COMPLETED_FAILED_EVICT_MS} = 0ms）。 */
+    public void setCompletedFailedEvictAfterMs(long completedFailedEvictAfterMs) {
+        this.completedFailedEvictAfterMs = Math.max(0L, completedFailedEvictAfterMs);
+    }
+
+    /** 测试缝：注入可控调度器（用于验证 3s 窗口而无需 sleep 碰运气）。 */
+    public void setSchedulerForTest(ScheduledExecutorService customScheduler) {
+        this.scheduler = customScheduler != null ? customScheduler : EVICT_SCHEDULER;
+    }
+
+    /** 当前活跃 loop 快照（供 JVM @PreDestroy 仅 abort 内存线程使用）。 */
+    public List<AutonomousAgentLoop> listLoops() {
+        return new ArrayList<>(loops.values());
     }
 
     /** 测试/可观测性：生命周期阶段观察者。 */
@@ -146,6 +195,8 @@ public class InProcessTeammateTaskRegistry {
      *                  BackgroundTask.toolUseId 字段）
      */
     public void register(InProcessTeammateTaskState state, AutonomousAgentLoop loop, String toolUseId) {
+        evictionScheduled.remove(state.taskId());
+        evictionExecuted.remove(state.taskId());
         BackgroundTask bg = toBackgroundTask(state, toolUseId);
         if (taskFrameworkService != null) {
             taskFrameworkService.registerTask(bg);
@@ -242,10 +293,161 @@ public class InProcessTeammateTaskRegistry {
      * @param sessionId Leader 会话 ID（TeammateIdentity.parentSessionId，types.ts:19）
      * @return 实际 abort 的 teammate 数
      */
+    /**
+     * [Fix-Plan] 按 (ownerSessionId, agentId) 会话隔离查找 loop：严格校验 {@code parentSessionId}
+     * 与 {@code agentId}，优先存活（非 aborted）实例，彻底杜绝跨会话同名/同 ID 串写。
+     */
+    public Optional<AutonomousAgentLoop> findByOwnerSessionAndAgentId(String ownerSessionId, String agentId) {
+        if (ownerSessionId == null || ownerSessionId.isBlank() || agentId == null || agentId.isBlank()) {
+            return Optional.empty();
+        }
+        AutonomousAgentLoop fallback = null;
+        for (AutonomousAgentLoop loop : loops.values()) {
+            InProcessTeammateTaskState state = loop.taskState();
+            if (state == null || state.identity() == null) {
+                continue;
+            }
+            if (ownerSessionId.equals(state.identity().parentSessionId())
+                    && agentId.equalsIgnoreCase(state.identity().agentId())) {
+                if (!loop.isAborted()) {
+                    return Optional.of(loop);
+                }
+                if (fallback == null) {
+                    fallback = loop;
+                }
+            }
+        }
+        return Optional.ofNullable(fallback);
+    }
+
+    /**
+     * [Fix-Plan] 按 (ownerSessionId, agentName) 会话隔离查找 loop（优先存活/非 aborted）。
+     */
+    public Optional<AutonomousAgentLoop> findByOwnerSessionAndAgentName(String ownerSessionId, String agentName) {
+        if (ownerSessionId == null || ownerSessionId.isBlank() || agentName == null || agentName.isBlank()) {
+            return Optional.empty();
+        }
+        AutonomousAgentLoop fallback = null;
+        for (AutonomousAgentLoop loop : loops.values()) {
+            InProcessTeammateTaskState state = loop.taskState();
+            if (state == null || state.identity() == null) {
+                continue;
+            }
+            if (ownerSessionId.equals(state.identity().parentSessionId())
+                    && agentName.equalsIgnoreCase(state.identity().agentName())) {
+                if (!loop.isAborted()) {
+                    return Optional.of(loop);
+                }
+                if (fallback == null) {
+                    fallback = loop;
+                }
+            }
+        }
+        return Optional.ofNullable(fallback);
+    }
+
+    /**
+     * [Fix-Plan] CC {@code FAl} 自动批准谓词（exe=363446820），按 (ownerSessionId, agentName) 联合匹配：
+     * 存在同会话 running 态 {@code in_process_teammate} 且 {@code planModeRequired && !planHeldAfterSpawn}。
+     */
+    public boolean shouldAutoApprovePlan(String ownerSessionId, String agentName) {
+        if (ownerSessionId == null || ownerSessionId.isBlank() || agentName == null || agentName.isBlank()) {
+            return false;
+        }
+        for (AutonomousAgentLoop loop : loops.values()) {
+            InProcessTeammateTaskState state = loop.taskState();
+            if (state == null || state.identity() == null) {
+                continue;
+            }
+            if (!ownerSessionId.equals(state.identity().parentSessionId())) {
+                continue;
+            }
+            if (!agentName.equalsIgnoreCase(state.identity().agentName())) {
+                continue;
+            }
+            if (loop.isAborted()) {
+                continue;
+            }
+            if (taskFrameworkService != null && state.taskId() != null) {
+                BackgroundTask task = taskFrameworkService.getTask(state.taskId()).orElse(null);
+                if (task == null || task.type() != TaskType.IN_PROCESS_TEAMMATE
+                        || task.status() != BackgroundTaskStatus.RUNNING) {
+                    continue;
+                }
+            }
+            if (state.identity().planModeRequired() && !state.planHeldAfterSpawn()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * [Fix-Plan] 登记 Leader 本会话已展示的计划摘要 · 对齐 CC {@code hFr}（exe=360432874）：
+     * 每会话上限 1024；同 requestId 再次出现不同正文置冲突哨兵（后续读取返回 null）。
+     */
+    public static void recordShownPlan(String ownerSessionId, String requestId, String planContent) {
+        if (ownerSessionId == null || ownerSessionId.isBlank()
+                || requestId == null || requestId.isBlank()
+                || planContent == null) {
+            return;
+        }
+        String digest = TeammateMailbox.planDigestSha256(planContent);
+        if (digest == null) {
+            return;
+        }
+        java.util.LinkedHashMap<String, String> perSession = SHOWN_PLANS.computeIfAbsent(
+            ownerSessionId, k -> new java.util.LinkedHashMap<>());
+        synchronized (perSession) {
+            if (!perSession.containsKey(requestId)) {
+                if (perSession.size() < SHOWN_PLANS_MAX_PER_SESSION) {
+                    perSession.put(requestId, digest);
+                } else {
+                    log.warn("[planDigest] 会话 {} shownPlans 已满({})，拒绝登记新 requestId={}",
+                        ownerSessionId, SHOWN_PLANS_MAX_PER_SESSION, requestId);
+                }
+            } else {
+                String existing = perSession.get(requestId);
+                if (!digest.equals(existing)) {
+                    perSession.put(requestId, SHOWN_PLAN_CONFLICT_SENTINEL);
+                }
+            }
+        }
+    }
+
+    /**
+     * [Fix-Plan] 读取 Leader 本会话已展示的计划摘要 · 对齐 CC {@code GWl}（未登记或冲突均返回 null）。
+     */
+    public static String getShownPlanDigest(String ownerSessionId, String requestId) {
+        if (ownerSessionId == null || ownerSessionId.isBlank()
+                || requestId == null || requestId.isBlank()) {
+            return null;
+        }
+        java.util.LinkedHashMap<String, String> perSession = SHOWN_PLANS.get(ownerSessionId);
+        if (perSession == null) {
+            return null;
+        }
+        synchronized (perSession) {
+            String value = perSession.get(requestId);
+            if (value == null || SHOWN_PLAN_CONFLICT_SENTINEL.equals(value)) {
+                return null;
+            }
+            return value;
+        }
+    }
+
+    /** [Fix-Plan] 释放指定会话的 shownPlans 缓存（随会话清理钩子调用，防止跨会话残留）。 */
+    public static void clearShownPlansForSession(String ownerSessionId) {
+        if (ownerSessionId != null && !ownerSessionId.isBlank()) {
+            SHOWN_PLANS.remove(ownerSessionId);
+        }
+    }
+
     public int cleanupSession(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             return 0;
         }
+        clearShownPlansForSession(sessionId);
         int aborted = 0;
         // [session-id-short] 双形态裸 equals 根因消失：SessionService.delete 传 raw 'sess-xxx'，
         // identity.parentSessionId() 存 ctx.sessionId() 同为 short（SubagentTool 直传）→ 裸 String equals 必中。
@@ -265,12 +467,16 @@ public class InProcessTeammateTaskRegistry {
                 continue;
             }
             try {
+                // [Fix-Lifecycle B4] 会话删除必须先把 loop 与 TaskFrameworkService 同步推进到真实终态（KILLED），
+                // 再执行立即逐出/退役/释放配额，避免 RUNNING 态提前占 evictionExecuted 导致 TaskFrameworkService
+                // 永久泄漏、status="running" 误退役或后台 runner 晚到 complete() 晚写 .meta.json。
+                loop.markShutdownApprovedExit();
+                loop.claimTerminalCleanup();
                 unregister.run();
                 aborted++;
-                // [loop-leak] 会话删除只 abort（CC 语义），但 runner 线程若已死/未走到 terminal，
-                //   loops 条目会永久残留（旧实现即「只增不减」）。这里同时登记逐出（走同一条
-                //   固定顺序管线）；正常线程随后 complete() 的登记会被幂等闸合并，不会双执行。
-                onTerminal(st.taskId(), null, null);
+                loop.terminateForSessionCleanup();
+                ensureFrameworkTaskTerminalForCleanup(st.taskId());
+                evictTerminalTask(st.taskId());
             } catch (Exception e) {
                 log.warn("cleanupSession: abort teammate {} 失败 session={}: {}",
                     st.identity().agentId(), sessionId, e.getMessage());
@@ -316,27 +522,53 @@ public class InProcessTeammateTaskRegistry {
     }
 
     /**
+     * [Fix-Lifecycle B4] 兜底确保 TaskFrameworkService 中待清理任务在逐出前已处于终态（KILLED + notified=true），
+     * 覆盖 loop 未注入 taskFrameworkService 的直构/测试场景，防止 RUNNING 态跳过逐出造成永久泄漏。
+     */
+    private void ensureFrameworkTaskTerminalForCleanup(String taskId) {
+        if (taskId == null || taskFrameworkService == null) {
+            return;
+        }
+        BackgroundTask current = taskFrameworkService.getTask(taskId).orElse(null);
+        if (current == null || current.status().isTerminal()) {
+            return;
+        }
+        BackgroundTask killed = new BackgroundTask(
+            current.id(), current.type(), BackgroundTaskStatus.KILLED, current.description(),
+            current.toolUseId(), current.startTime(), System.currentTimeMillis(), current.totalPausedMs(),
+            current.outputFile(), current.outputOffset(), true,
+            current.agentId(), current.isBackgrounded())
+            .withSessionId(current.sessionId());
+        taskFrameworkService.updateTaskState(taskId, killed);
+    }
+
+    /**
      * 终端任务 evict 桥接 · 对齐 CC framework.ts:124-147 evictTerminalTask。
      *
      * <p><b>立即逐出</b>（跳过 30s 窗口；仅供 {@link #cleanupSession} / 显式清理使用）。
      * 正常终态走 {@link #onTerminal} 的延迟管线，两者最终都汇到 {@link #runEviction}。
+     * 若任务在 {@link TaskFrameworkService} 中仍为非终态（如 RUNNING），拒绝提前占闸或误退役。
      */
     public void evictTerminalTask(String taskId) {
+        if (taskId == null) {
+            return;
+        }
+        if (taskFrameworkService != null) {
+            BackgroundTask current = taskFrameworkService.getTask(taskId).orElse(null);
+            if (current != null && !current.status().isTerminal()) {
+                log.warn("[InProcessTeammateTaskRegistry] evictTerminalTask: task {} 仍为非终态(status={})，"
+                        + "拒绝在 RUNNING 态逐出/占闸", taskId, current.status().getStatusString());
+                return;
+            }
+        }
+        evictionScheduled.add(taskId);
+        ScheduledFuture<?> pending = pendingEvictions.remove(taskId);
+        if (pending != null) {
+            pending.cancel(false);
+        }
         runEviction(taskId, null, null);
     }
 
-    /**
-     * 终态登记点 · 由 {@link AutonomousAgentLoop} 在 terminal 转换完成后调用
-     * （对齐 CC「终态 + notified → {@code evictAfter = now + ML}」）。
-     *
-     * <p>不立即删：CC 的 30s 展示窗口内 SendMessage 仍应看到「agent-stopped（带 status）」，
-     * 窗口过后记录消失才转成「agent-evicted」，否则会在「task 还在但已退役」的窗口里误走
-     * subagent resume 分支。
-     *
-     * @param taskId         任务 ID（teammate taskId，≠ agentId）
-     * @param terminalStatus completed/failed/killed（可空 = 执行时按任务记录现读）
-     * @param stopReason     killed → {@code "killed"}；completed/failed → null
-     */
     public void onTerminal(String taskId, String terminalStatus, String stopReason) {
         if (taskId == null) {
             return;
@@ -345,35 +577,49 @@ public class InProcessTeammateTaskRegistry {
             log.debug("[InProcessTeammateTaskRegistry] onTerminal: task {} 已排入逐出，忽略重复登记", taskId);
             return;
         }
-        long delay = evictAfterMs;
-        log.info("[InProcessTeammateTaskRegistry] 终态逐出已登记: task={} status={} stopReason={} "
-            + "delayMs={}（对齐 CC evictAfter=now+30000）", taskId, terminalStatus, stopReason, delay);
-        EVICT_SCHEDULER.schedule(() -> runEviction(taskId, terminalStatus, stopReason),
+        boolean isKilled = "killed".equalsIgnoreCase(terminalStatus) || "killed".equalsIgnoreCase(stopReason);
+        long delay = isKilled ? killedEvictAfterMs : completedFailedEvictAfterMs;
+        if (delay <= 0L) {
+            log.info("[InProcessTeammateTaskRegistry] 终态立即同步逐出: task={} status={} stopReason={} delayMs=0",
+                taskId, terminalStatus, stopReason);
+            runEviction(taskId, terminalStatus, stopReason);
+            return;
+        }
+        log.info("[InProcessTeammateTaskRegistry] 终态延迟逐出已登记: task={} status={} stopReason={} "
+            + "delayMs={}（对齐 CC KQn=3000ms）", taskId, terminalStatus, stopReason, delay);
+        ScheduledFuture<?> future = scheduler.schedule(
+            () -> runEviction(taskId, terminalStatus, stopReason),
             delay, TimeUnit.MILLISECONDS);
+        pendingEvictions.put(taskId, future);
     }
 
-    /**
-     * 逐出执行体 · <b>固定顺序</b>（顺序错了会误走 subagent resume 或泄漏配额）：
-     * <ol>
-     *   <li><b>task evict</b> —— 删 BackgroundTask 记录（SendMessage 的 evicted 判据 = task==null）</li>
-     *   <li><b>registry remove</b> —— 删 loop 条目（修「loops 只增不减」内存泄漏）</li>
-     *   <li><b>retire</b> —— 名字/agentId/终态/transcript/停止原因进退役表，活跃表不再命中</li>
-     *   <li><b>release quota</b> —— 归还 spawn/resume 预留的会话并发槽</li>
-     * </ol>
-     * 幂等：同一 taskId 重复调用只会执行一次（{@link #evictionScheduled} 闸）。
-     */
     private void runEviction(String taskId, String terminalStatus, String stopReason) {
         if (taskId == null) {
             return;
         }
+        // [Fix-Lifecycle B4] 在占 evictionExecuted 之前校验 TaskFrameworkService 真实终态：
+        // RUNNING 时底层会跳过 evict，绝不得提前占 evictionExecuted 或以 "running" 误退役。
+        BackgroundTask currentTask = taskFrameworkService != null
+            ? taskFrameworkService.getTask(taskId).orElse(null)
+            : null;
+        if (currentTask != null && !currentTask.status().isTerminal()) {
+            log.warn("[InProcessTeammateTaskRegistry] runEviction: task {} 仍为非终态(status={})，"
+                    + "跳过逐出且不占 evictionExecuted", taskId, currentTask.status().getStatusString());
+            evictionScheduled.remove(taskId);
+            return;
+        }
+        if (!evictionExecuted.add(taskId)) {
+            log.debug("[InProcessTeammateTaskRegistry] runEviction: task {} 已逐出，忽略重复执行", taskId);
+            return;
+        }
+        pendingEvictions.remove(taskId);
         AutonomousAgentLoop loop = loops.get(taskId);
         com.nexusai.application.agent.team.TeammateIdentity identity =
             loop != null && loop.taskState() != null ? loop.taskState().identity() : null;
         String agentId = identity != null ? identity.agentId() : null;
         String status = terminalStatus;
-        if (status == null && taskFrameworkService != null) {
-            status = taskFrameworkService.getTask(taskId)
-                .map(t -> t.status().getStatusString()).orElse(null);
+        if (status == null && currentTask != null) {
+            status = currentTask.status().getStatusString();
         }
         String reason = stopReason;
         if (reason == null && status != null && "killed".equalsIgnoreCase(status)) {
@@ -486,7 +732,10 @@ public class InProcessTeammateTaskRegistry {
                 //   ⛔ 不再由下游读 MDC（本方法可能在非会话线程构造 BackgroundTask）
                 com.nexusai.application.agent.tasks.BackgroundTaskRunner.taskOutputPath(
                     parentSessionId, state.taskId()), 0L, false,
-            null, true);
+            // [Fix-Cron] 权威 agentId：注册进 TaskFrameworkService.store 的 IN_PROCESS_TEAMMATE
+            //   必须携带 name@team，否则 AgentJob 的 findTeammateByAgentId 在权威 store 里命不中，
+            //   活体 teammate 的 cron 会被误判为孤儿并删除。
+            state.identity().agentId(), true);
         // withSessionId = 返回新对象的不可变副本（BackgroundTask.java:195-200），20 个实参位与 canonical
         //   record 构造一一对应（仅 sessionId 槽替换）⇒ 语义等价（已读码确证，非采信上游摘要）。
         return task.withSessionId(parentSessionId);

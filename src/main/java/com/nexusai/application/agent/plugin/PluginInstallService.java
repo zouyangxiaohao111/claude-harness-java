@@ -11,6 +11,7 @@ import com.nexusai.model.market.dto.PluginInstallResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -75,7 +76,15 @@ public class PluginInstallService {
     @Autowired(required = false)
     private PluginLoader pluginLoader;
 
-    /** Agent 调度（装完清 per-cwd registry 缓存用）· required=false。 */
+    /**
+     * Agent 调度（装完清 per-cwd registry 缓存用）· required=false。
+     *
+     * <p>WHY @Lazy：SubagentTool 经 setter 注入 {@code List<Tool>}（含 ManagePluginTool），
+     * 而 ManagePluginTool 构造器注入本服务，形成
+     * ManagePluginTool → PluginInstallService → SubagentTool → List&lt;Tool&gt; 环；
+     * join 模式下该构造链环无法被早期引用打破，@Lazy 代理推迟到首次安装调用解析。
+     */
+    @Lazy
     @Autowired(required = false)
     private com.nexusai.application.agent.tool.impl.SubagentTool subagentTool;
 

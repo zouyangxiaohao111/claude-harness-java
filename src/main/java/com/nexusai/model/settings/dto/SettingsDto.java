@@ -267,7 +267,11 @@ public record SettingsDto(
      * <p>默认<b>开</b>（null/未配置 = 开）。⛔ 它只是「允许中继」：真正推送还要
      * {@code channelsEnabled} 也开、且该会话已绑定渠道。
      */
-    Boolean channelsPermissionRelayEnabled
+    Boolean channelsPermissionRelayEnabled,
+    // [V340 模型档位 · 向量/重排] 知识库检索专用模型档位（全名/裸名，可空）。
+    //   读取链：档位(本二字段) → kb_config 显式值 → autoPick；⛔ 一键配置不覆盖。
+    String embeddingModelName,
+    String rerankModelName
 ) {
 
     /**
@@ -366,6 +370,6 @@ public record SettingsDto(
             skillSearchIntentEnabled, scratchpadEnabled, frcEnabled, agentMainThreadEnabled,
             verifyPlanReminderEnabled, language, outputStyle, enabledPlugins, pluginClaudeFallback,
             allowDynamicHeaderValues, streamIdleTimeoutMs, webfetchEngine, marketAdminEnabled,
-            channelsEnabled, null, null, null, null, null, null, null, null);
+            channelsEnabled, null, null, null, null, null, null, null, null, null, null);
     }
 }

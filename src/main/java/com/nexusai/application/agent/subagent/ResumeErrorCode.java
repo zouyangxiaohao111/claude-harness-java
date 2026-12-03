@@ -73,7 +73,12 @@ public enum ResumeErrorCode {
      * {@code if(Pt>=yYa)return"resumes_spent"}，{@code yYa=5}）。CC 只在计划阶段静默剔除候选、
      * 无面向用户文案；本仓对模型自动 resume 显式拒绝并给出出口句（不伪造 CC 原文）。
      */
-    SUBAGENT_RESUME_RESUMES_SPENT("subagent_resume_resumes_spent");
+    SUBAGENT_RESUME_RESUMES_SPENT("subagent_resume_resumes_spent"),
+    /**
+     * 显式 typed 瞬态失败（仅用于捕获真实 {@code TaskLock.LockAcquisitionException} /
+     * {@code RejectedExecutionException} 等可重试瞬态争用；绝不用于坏历史 IO/权限/未知异常）。
+     */
+    AGENT_RESUME_TRANSIENT("agent_resume_transient");
 
     /** CC {@code yYa=5}（偏移 315610267）· 每 agent 自动续跑上限。 */
     public static final int MAX_RESTART_RESUMES = 5;
@@ -86,6 +91,23 @@ public enum ResumeErrorCode {
 
     public String code() {
         return code;
+    }
+
+    /**
+     * 唯一权威 typed 重试分类（零文案猜测）：仅 {@code ALREADY_RUNNING / STILL_STOPPING / TRANSIENT}
+     * 可重试，其余一律 {@link StrandedRetryClass#TERMINAL}。
+     */
+    public StrandedRetryClass retryClass() {
+        switch (this) {
+            case SUBAGENT_RESUME_ALREADY_RUNNING:
+                return StrandedRetryClass.IN_PROGRESS;
+            case SUBAGENT_RESUME_STILL_STOPPING:
+                return StrandedRetryClass.STILL_STOPPING;
+            case AGENT_RESUME_TRANSIENT:
+                return StrandedRetryClass.TRANSIENT;
+            default:
+                return StrandedRetryClass.TERMINAL;
+        }
     }
 
     /** resume 失败 · 携带 CC 错误码与面向用户的文案。 */
@@ -152,6 +174,8 @@ public enum ResumeErrorCode {
                 return "no_transcript";
             case SESSION_FULL:
                 return "session_full";
+            case AGENT_RESUME_TRANSIENT:
+                return "transient";
             default:
                 return "resume_failed";
         }

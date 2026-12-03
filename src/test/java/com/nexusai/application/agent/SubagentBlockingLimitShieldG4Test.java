@@ -105,7 +105,7 @@ class SubagentBlockingLimitShieldG4Test {
         // 兜底桩：即便 loop 仍调用 autoCompactIfNeeded，也返回「未压缩」而非 null（防 NPE 掩盖真实断言）
         when(enabledButNotFiring.autoCompactIfNeeded(anyList(), anyInt(), any(), any(), any()))
             .thenAnswer(inv -> new AutoCompactor.AutoCompactResult(
-                false, (List<ChatMessageDto>) inv.getArgument(0), null, 0, null, null));
+                false, (List<ChatMessageDto>) inv.getArgument(0), null, 0, null, null, false));
 
         Drive d = driveSubagent(ctxWithCompactors(enabledButNotFiring, enabledReactiveCompactor()));
 

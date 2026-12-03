@@ -58,6 +58,8 @@ export const COMMAND_ITEMS: CommandItem[] = [
   { name: 'chrome', description: '连接 NexusAI in Chrome 浏览器扩展', type: 'local-jsx', hint: '/chrome' },
   // [goal V253] 目标模式 · 后端 local 型命令（走 UserInputDispatcher 的 result handler）
   { name: 'goal', description: '设定目标，持续执行直到条件满足', hint: '/goal <条件>' },
+  // 旁问（/btw · 单次隔离问答，不打断主任务）
+  { name: 'btw', description: '旁问（单次，不打断主任务）', hint: '/btw <问题>' },
 ]
 
 /** name / 别名命中即视为已注册命令（slash 解析时直接执行，无需弹面板）· 已停用命令恒不命中 */
@@ -136,6 +138,12 @@ const ICON_PATHS: Record<string, ReactNode> = {
       <rect x="1.5" y="3" width="11" height="8.5" rx="1.2" />
       <path d="M1.5 5.5h11" />
       <circle cx="7" cy="8.8" r="1.5" />
+    </>
+  ),
+  btw: (
+    <>
+      <path d="M2 3.2h7.2a1 1 0 0 1 1 1v4.2a1 1 0 0 1-1 1H6.2L4 11.6V9.4H2a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1Z" />
+      <path d="M11.2 1.2h.8a1 1 0 0 1 1 1v3.2" strokeLinecap="round" />
     </>
   ),
 }

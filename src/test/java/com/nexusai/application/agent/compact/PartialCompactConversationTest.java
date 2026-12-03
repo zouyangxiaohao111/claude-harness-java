@@ -8,6 +8,11 @@ import com.nexusai.application.agent.compact.CompactBoundaryMessage.CompactMetad
 import com.nexusai.application.agent.compact.CompactProgressEvent.HooksStart;
 import com.nexusai.application.agent.compact.fork.CacheSafeParams;
 import com.nexusai.application.agent.permission.PermissionMode;
+import com.nexusai.application.agent.permission.hook.CommandHook;
+import com.nexusai.application.agent.permission.hook.CommandHookExecutor;
+import com.nexusai.application.agent.permission.hook.GenericHook;
+import com.nexusai.application.agent.permission.hook.HookEventType;
+import com.nexusai.application.agent.permission.hook.HookRegistry;
 import com.nexusai.application.agent.prompt.GitStatusProvider;
 import com.nexusai.application.agent.prompt.SystemPrompt;
 import com.nexusai.application.agent.prompt.SystemPromptContextProvider;
@@ -1030,5 +1035,88 @@ class PartialCompactConversationTest {
     void extractDiscoveredToolNamesEmptyInputs() {
         assertThat(SchemaNotSentHint.extractDiscoveredToolNames(null)).isEmpty();
         assertThat(SchemaNotSentHint.extractDiscoveredToolNames(List.of())).isEmpty();
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // [Fix-PreCompact-Guard] partial 压缩 PreCompact 阻断闭环
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] partial 压缩被 PreCompact exit 2 阻断：CompactStart=0, Provider=0, 单条 warning 通知, CompactEnd+NULL 闭合")
+    void preCompactBlocked_manualThrowsBeforeCompactStartAndEmitsSingleWarningNotification() {
+        CommandHook hook = new CommandHook("partial-gate.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "partial freeze", "partial freeze", 2, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("partial-block", ev -> exit2, HookEventType.PRE_COMPACT);
+
+        java.util.concurrent.atomic.AtomicInteger summaryCalls = new java.util.concurrent.atomic.AtomicInteger();
+        List<CompactProgressEvent> events = new ArrayList<>();
+        List<CompactConversation.CompactionNotification> notifications = new ArrayList<>();
+        List<SDKStatus> sdkStatuses = new ArrayList<>();
+
+        CompactConversationContext c = new CompactConversationContext()
+            .setSessionId(SESSION)
+            .setAgentId("main")
+            .setModel("claude-sonnet-4-5")
+            .setHookRegistry(registry)
+            .setOnCompactProgress(events::add)
+            .setNotification(notifications::add)
+            .setSdkStatusSetter(sdkStatuses::add)
+            .setSummaryProducer((msgs, prompt, pre) -> {
+                summaryCalls.incrementAndGet();
+                return new CompactConversation.SummaryResult("never", null);
+            });
+
+        List<ChatMessageDto> history = List.of(
+            msg("u1", Role.user, "first"),
+            msg("a1", Role.assistant, "second"),
+            msg("u2", Role.user, "third"));
+
+        assertThatThrownBy(() -> PartialCompactConversation.partialCompactConversation(
+                history, 1, c, "focus", CompactPrompt.Direction.FROM))
+            .isInstanceOf(PreCompactBlockedException.class)
+            .hasMessage("Compaction blocked by PreCompact hook: [partial-gate.sh]: partial freeze");
+
+        assertThat(summaryCalls.get()).as("partial 阻断不得调用摘要 Provider").isZero();
+        assertThat(events).anyMatch(e -> e instanceof HooksStart hs && hs.hookType() == HooksStart.HookType.PRE_COMPACT);
+        assertThat(events).noneMatch(e -> e instanceof CompactProgressEvent.CompactStart);
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.CompactEnd);
+        assertThat(sdkStatuses.get(sdkStatuses.size() - 1)).isEqualTo(SDKStatus.NULL);
+        assertThat(notifications).hasSize(1);
+        assertThat(notifications.get(0).key()).isEqualTo("compaction-blocked-by-hook");
+        assertThat(notifications.get(0).color()).isEqualTo("warning");
+        assertThat(notifications).noneMatch(n -> "error-compacting-conversation".equals(n.key()));
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] 不同 session owner 的阻断 hook 不拦截目标会话 partial 压缩")
+    void preCompactBlocked_differentOwnerHookDoesNotBlockPartialCompaction() {
+        CommandHook hook = new CommandHook("other-partial.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "other only", "other only", 2, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("other-partial-block", ev ->
+            "other-session".equals(ev.sessionId()) ? exit2 : GenericHook.HookResult.proceed(),
+            HookEventType.PRE_COMPACT);
+
+        CompactConversationContext c = new CompactConversationContext()
+            .setSessionId(SESSION)
+            .setAgentId("main")
+            .setModel("claude-sonnet-4-5")
+            .setHookRegistry(registry)
+            .setSummaryProducer((msgs, prompt, pre) -> new CompactConversation.SummaryResult("<summary>partial ok</summary>", null));
+
+        List<ChatMessageDto> history = List.of(
+            msg("u1", Role.user, "first"),
+            msg("a1", Role.assistant, "second"),
+            msg("u2", Role.user, "third"));
+
+        CompactionResult res = PartialCompactConversation.partialCompactConversation(
+            history, 1, c, null, CompactPrompt.Direction.FROM);
+        assertThat(res.summaryMessages()).isNotEmpty();
+        assertThat(res.messagesToKeep()).hasSize(1);
     }
 }

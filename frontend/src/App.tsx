@@ -194,12 +194,17 @@ const TIER_FIELD_BY_ROLE: Record<ModelTierRole, keyof AppSettings> = {
   tts: 'ttsModelName',
   asr: 'asrModelName',
   classifier: 'classifierModel',
+  // [V340] 向量/重排两档（知识库检索专用；⛔ 一键配置不写这两档）
+  embedding: 'embeddingModelName',
+  rerank: 'rerankModelName',
 }
 
 /**
- * 「一键配置到全部档位」覆盖的角色：全部 − TTS / ASR。
+ * 「一键配置到全部档位」覆盖的角色：全部 − TTS / ASR − 向量 / 重排。
  *
  * <p>TTS（语音合成）与 ASR（语音转文字）是专用模型，把通用对话模型写进去只会得到配错的档位。
+ * [V340] 向量(embedding)/重排(rerank) 是知识库检索专用模型，批量灌对话模型 = 检索不可用，
+ * 故同样排除（两档只能手工单选对应 type 的模型）。
  * 与 `ModelSettingsPanel.APPLY_ALL_ROLES` 保持一致（面板负责展示、App 负责写库）。
  */
 const APPLY_ALL_TIER_ROLES: ModelTierRole[] = [
@@ -2822,6 +2827,7 @@ const knownSessionIds = useMemo(() => {
     main: '主模型', fast: '快速模型', strong: '最强模型', medium: '中等模型',
     weak: '弱模型', subagent: '子代理', fallback: '降级模型',
     multimodal: '多模态模型', tts: 'TTS', asr: 'ASR', classifier: '权限分类器',
+    embedding: '向量模型', rerank: '重排模型',
   }
 
   const bindModelTier = useCallback(

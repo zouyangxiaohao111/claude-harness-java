@@ -3,6 +3,7 @@ package com.nexusai.application.agent.compact;
 import com.nexusai.application.agent.AgentState;
 import com.nexusai.application.agent.SessionAgentStateRegistry;
 import com.nexusai.application.agent.compact.fork.GlobalCacheScope;
+import com.nexusai.application.agent.permission.hook.HookRegistry;
 import com.nexusai.application.agent.prompt.GitStatusProvider;
 import com.nexusai.application.agent.prompt.SystemPrompt;
 import com.nexusai.application.agent.prompt.SystemPromptAssembler;
@@ -114,6 +115,9 @@ public class PartialCompactService {
      */
     @Autowired(required = false)
     private PlanProvider planProvider;
+
+    @Autowired(required = false)
+    private HookRegistry hookRegistry;
 
     /**
      * [IMP2-03 返工 r2] 注入任务框架服务（async-agent 附件数据源 · CC appState.tasks）。
@@ -578,6 +582,7 @@ public class PartialCompactService {
     private CompactConversationContext buildContext(String sessionId, AbortController compactAbort,
                                                     java.util.function.Consumer<CompactProgressEvent> progressSink) {
         CompactConversationContext cc = new CompactConversationContext();
+        cc.setHookRegistry(hookRegistry);
         // [session-id-short] REST 路径变量 sessionId 已 short 直键，直接入 ctx（不再 parseSessionUuid
         // 归一化——registry 注册键同为 short，populateInvokedSkillsAttachment 可命中；原 UUID.fromString
         // 必抛异常的历史错位根因消除）。

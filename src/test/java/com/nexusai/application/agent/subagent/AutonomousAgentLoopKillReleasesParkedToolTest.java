@@ -112,7 +112,9 @@ class AutonomousAgentLoopKillReleasesParkedToolTest {
                                                Consumer<SubagentMessage> messageSink,
                                                AbortController abortControllerOverride,
                                                ToolUseContext parentTucOverride,
-                                               TeammateIdentity teammateIdentityOverride) {
+                                               TeammateIdentity teammateIdentityOverride,
+                                               String effortOverride,
+                                               PermissionMode permissionModeOverride) {
             // 捕获 runOneTurn 透传的 work 桥（= 工具 TUC 的 abortController）
             this.capturedBridge = abortControllerOverride;
             // [T1] 捕获 runOneTurn 透传的 Leader 归属父 TUC（本用例不依赖其值，仅保持签名一致）

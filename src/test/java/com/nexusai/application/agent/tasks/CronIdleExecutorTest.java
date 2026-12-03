@@ -1753,4 +1753,42 @@ class CronIdleExecutorTest {
         // 推送顺序契约：起轮 → 收口 → 空闲（idle 最后：收口边沿触发的对账不得抢在 complete 之前定稿）
         assertThat(pushed).containsExactly("status:thinking", "complete", "status:idle");
     }
+
+    @Test
+    @DisplayName("Fix-Lifecycle 附录 D: 已关闭会话与已删会话 teammate_terminated 不得误唤醒 headless（同时保留 R4 legacy）")
+    void closedSessionAndDeletedTeammateTerminated_neverWakeHeadless() {
+        String deletedTeammateSess = "sess-tm-del-01";
+        SessionMapper sessionMapper = mock(SessionMapper.class);
+        when(sessionMapper.selectOneById(any())).thenReturn(null);
+        ReflectionTestUtils.setField(executor, "sessionMapper", sessionMapper);
+
+        AtomicInteger runCount = new AtomicInteger();
+        LlmAgentLoop loop = mock(LlmAgentLoop.class);
+        when(loop.run(any(RunRequest.class))).thenAnswer(inv -> {
+            runCount.incrementAndGet();
+            return null;
+        });
+        @SuppressWarnings("unchecked")
+        ObjectProvider<LlmAgentLoop> provider = mock(ObjectProvider.class);
+        when(provider.getObject()).thenReturn(loop);
+        ReflectionTestUtils.setField(executor, "loopProvider", provider);
+
+        // 1) 未显式 closeSession 但 DB 行已删的 teammate_terminated 通知：绝不得走 R4 headless
+        QueueItem tmItem = NotificationQueue.createTrustedTeammateTerminatedItem(
+            deletedTeammateSess, "team1", "alice@team1", "alice", "alice has shut down.");
+        assertThat(queue.tryEnqueuePendingNotification(tmItem)).isTrue();
+        boolean processed = executor.poll(cmds -> cmds.forEach(
+            c -> ReflectionTestUtils.invokeMethod(executor, "runOneAgentLoop", c)));
+        assertThat(processed).as("已删会话的 teammate_terminated 不得被 poll 消费").isFalse();
+        assertThat(queue.size()).as("poll 必须同步清掉该死会话通知，防孤儿滞留").isZero();
+        assertThat(runCount.get()).as("绝不得唤醒 headless").isZero();
+
+        // 2) 显式 closeSessionForTaskNotifications 的会话：即使已有普通 task-notification 直接送入 runOneAgentLoop 也直接早退
+        String closedSess = "sess-closed-02";
+        queue.closeSessionForTaskNotifications(closedSess);
+        QueueItem inFlightOrdinary = new QueueItem("普通后台任务通知", NotificationQueue.MODE_TASK_NOTIFICATION,
+            Priority.LATER, null, null, false, null, false, null, closedSess);
+        ReflectionTestUtils.invokeMethod(executor, "runOneAgentLoop", inFlightOrdinary);
+        assertThat(runCount.get()).as("已关闭会话的在飞 task-notification 绝不得启动 headless").isZero();
+    }
 }

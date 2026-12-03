@@ -303,6 +303,9 @@ public class TeamDeleteTool implements Tool {
         String effectiveLeadSessionId = (sessionId != null && !sessionId.isBlank())
                 ? sessionId : leadSessionIdFromConfig(teamName);
 
+        // [Fix-Mailbox] 在删 config.json 之前按真实 owner 清理本队内存 mailbox ledger（防跨会话误删与泄漏）
+        TeammateMailbox.forgetTeamLedger(effectiveLeadSessionId, teamName);
+
         // CC :199-207 cleanupTeamDirectories + unregisterTeamForSessionCleanup + clearLeaderTeamName
         // [P0-7 · D6] 只包 :261 一行：cleanupTeamDirectories 历史上有 UncheckedIOException 穿网
         //   （TeamHelpers 内层 lambda 抛出、外层只 catch IOException）⇒ REST 变 500 / 工具报错。

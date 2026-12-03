@@ -304,10 +304,11 @@ public final class CompactConversation {
             log.info("[CompactConversation] pre_compact: messages={} preTokens={} isAuto={}",
                 messages.size(), preCompactTokenCount, isAutoCompact);
 
-            // ── 4. PreCompact hooks + mergeHookInstructions（compact.ts:413-424）──
+            // ── 4. PreCompact hooks + 阻断守卫 + mergeHookInstructions（compact.ts:413-424 / CC 2.1.334 S3n）──
             String trigger = isAutoCompact ? "auto" : "manual";
             CompactHooks.PreCompactHookResult hookResult =
                 CompactHooks.executePreCompactHooks(ctx, trigger, customInstructions);
+            throwIfPreCompactBlocked(hookResult, ctx, isAutoCompact);
             String mergedInstructions = mergeHookInstructions(customInstructions, hookResult.newCustomInstructions());
             String userDisplayMessage = hookResult.userDisplayMessage();
 
@@ -663,17 +664,49 @@ public final class CompactConversation {
     }
 
     // ════════════════════════════════════════════════════════════════════
+    // PreCompact 阻断守卫（CC 2.1.334 S3n exe=357430483）
+    // ════════════════════════════════════════════════════════════════════
+
+    /**
+     * 若 PreCompact hook 返回阻断则记 warn、按需发单条 warning 通知并抛 {@link PreCompactBlockedException}。
+     *
+     * <p>供全量（{@link #compactConversation}）、部分（{@link PartialCompactConversation}）与
+     * reactive-only（{@code CompactCommand.compactViaReactive}）三处共享，保证在
+     * {@code CompactStart} 与摘要 Provider 之前拦截压缩。
+     */
+    public static void throwIfPreCompactBlocked(
+            CompactHooks.PreCompactHookResult hookResult,
+            CompactConversationContext ctx,
+            boolean suppressNotification) {
+        if (hookResult == null || !hookResult.isBlocked()) {
+            return;
+        }
+        log.warn("[CompactConversation] {}: {}", PreCompactBlockedException.PREFIX, hookResult.blockedBy());
+        if (!suppressNotification && ctx != null && ctx.getNotification() != null) {
+            ctx.getNotification().accept(new CompactionNotification(
+                "compaction-blocked-by-hook",
+                "compaction blocked by PreCompact hook",
+                "immediate",
+                "warning"));
+        }
+        throw new PreCompactBlockedException(hookResult.blockedBy(), hookResult.blockedByOrganization());
+    }
+
+    // ════════════════════════════════════════════════════════════════════
     // 错误通知（compact.ts:1108-1123）
     // ════════════════════════════════════════════════════════════════════
 
     /**
      * 是否应加错误通知 · 对齐 CC {@code hasExactErrorMessage} 双条件
-     * （compact.ts:1112-1114）：跳过 USER_ABORT / NOT_ENOUGH。
+     * （compact.ts:1112-1114）：跳过 USER_ABORT / NOT_ENOUGH / PreCompact 阻断（已发 warning 通知）。
      *
      * @param error 压缩异常
      * @return true=加通知，false=跳过
      */
     public static boolean shouldAddErrorNotification(Throwable error) {
+        if (error instanceof PreCompactBlockedException) {
+            return false;
+        }
         String msg = error != null && error.getMessage() != null ? error.getMessage() : "";
         return !CompactConstants.ERROR_MESSAGE_USER_ABORT.equals(msg)
             && !CompactConstants.ERROR_MESSAGE_NOT_ENOUGH_MESSAGES.equals(msg);

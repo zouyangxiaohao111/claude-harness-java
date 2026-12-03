@@ -8301,6 +8301,8 @@ public class LlmAgentLoop implements AgentLoop {
                         firstTokenMs[0] = System.currentTimeMillis();
                     }
                     reasoningBuf.append(reasoningChunk);
+                    // [SDK 真流式 · reasoning] 推理增量进 runStream 事件流（AgentEvent.ReasoningChunk）
+                    bufferEvent(new AgentEvent.ReasoningChunk(state.sessionId(), state.turnCount(), reasoningChunk));
                     if (ctx.wsTemplate() != null && ctx.streamTopic() != null) {
                         com.nexusai.eventbus.ws.StreamEventSeq.send(ctx.wsTemplate(), ctx.streamTopic(),
                             com.nexusai.eventbus.ws.MessageChunkEvent.ofReasoning(
@@ -10317,6 +10319,14 @@ public class LlmAgentLoop implements AgentLoop {
                                     notifyStopHookError(stopParentTuc, loopStopCollect.hookErrors());
                                 }
                             }
+                            // [fix-hooks] 对齐 CC exe=366606800: preventContinuation 恒优先于 blockingErrors，
+                            //   先完成上面的 blocking 消息注入与 summary 发射，再先判 preventContinuation 停当前轮。
+                            if (loopStopCollect.preventedContinuation()) {
+                                log.info("HOOK Stop preventContinuation (in-loop): graceful exit, stopReason={}",
+                                    loopStopCollect.stopReason());
+                                state.setExitReason(ExitReason.STOP_HOOK_PREVENTED);
+                                break;
+                            }
                             if (!blockingTexts.isEmpty()) {
                                 if (stopHookBlockingReentries >= maxStopHookBlockingReentries()) {
                                     // [SH-02 E4] stop_hook_blocking 重入上限安全阀 · CC query.ts:1300-1305
@@ -10365,12 +10375,6 @@ public class LlmAgentLoop implements AgentLoop {
                                 //   autoCompactor, microCompactor, cumulativeOutputTokens,
                                 //   stopHookActive=true)（[V-TOK/DEC-RV-04] 累计透传）
                                 return loop(ctx, params, state, consumedCommandUuids, autoCompactor, autoCompactTracking, microCompactor, settingsResolver, countTokensClient, imageStore, pdfProcessor, injectedQueuedMessages, cumulativeOutputTokens, /*stopHookActive=*/true, stopHookBlockingReentries + 1, /*suppressTurnZeroDrain=*/true, skillListingResume);
-                            }
-                            if (loopStopCollect.preventedContinuation()) {
-                                log.info("HOOK Stop preventContinuation (in-loop): graceful exit, stopReason={}",
-                                    loopStopCollect.stopReason());
-                                state.setExitReason(ExitReason.STOP_HOOK_PREVENTED);
-                                break;
                             }
                         }
                     }
@@ -10670,9 +10674,9 @@ public class LlmAgentLoop implements AgentLoop {
                                 notifyStopHookError(stopParentTuc, stopCollect.hookErrors());
                             }
                         }
-                        // [P1-4] 语义分流（CC stopHooks.ts:333-344：preventedContinuation 优先于
-                        //   blockingErrors 早返）。Java exit=2 结果双置 preventContinuation+blockingError，
-                        //   故以 blockingError 为主信号（先判）→ 重入；纯 preventContinuation → 优雅终止。
+                        // [fix-hooks] 语义分流（对齐 CC stopHooks.ts:333-344 / exe=366606800）：
+                        //   preventedContinuation 恒优先于 blockingErrors 停当前轮（非 JSON exit=2
+                        //   已在 CommandHookExecutor 修正为 preventContinuation=false，不再双置）。
                         //
                         // [B2 2026-11-04] **§14 也消费 goal 三态** —— 旧实现只在此注入 blockingError、
                         //   零 goal 回写 ⇒ 走 §14 的轮次即使评估器判了达成也不落终态（UI 永远显示
@@ -10708,8 +10712,8 @@ public class LlmAgentLoop implements AgentLoop {
                         if (goalNotMetHere) {
                             anyBlocking = true;
                         }
-                        if (!anyBlocking && stopCollect.preventedContinuation()) {
-                            // [P1-4] 通道 2: preventContinuation → 优雅终止（CC stopHooks.ts:333-336）
+                        if (stopCollect.preventedContinuation()) {
+                            // [fix-hooks] 通道 2: preventContinuation 优先于 blockingError → 优雅终止（CC exe=366606800）
                             log.info("HOOK Stop preventContinuation: graceful exit, stopReason={}",
                                 stopCollect.stopReason());
                             state.setExitReason(ExitReason.STOP_HOOK_PREVENTED);
@@ -10866,8 +10870,8 @@ public class LlmAgentLoop implements AgentLoop {
                             //   模型面不受影响（isMeta 绝不用于模型侧过滤，同 P2-14 in-loop/§14 先例）。
                             state.appendMessage(toMessage(Role.user, msg, null, null, true));
                         }
-                        // CC stopHooks.ts:383-395: preventContinuation → 'TaskCompleted hook prevented continuation'
-                        if (r.preventContinuation() && r.blockingError() == null) {
+                        // CC stopHooks.ts:383-395 / exe=366606800: preventContinuation 独立于 blockingError 生效
+                        if (r.preventContinuation()) {
                             teammatePreventedContinuation = true;
                             teammateStopReason = r.stopReason() != null && !r.stopReason().isBlank()
                                 ? r.stopReason() : "TaskCompleted hook prevented continuation";
@@ -10904,8 +10908,8 @@ public class LlmAgentLoop implements AgentLoop {
                             //   TaskCompleted 兄弟点（lastUserMessageId 归属 + countNonMetaMessages 条数）。
                             state.appendMessage(toMessage(Role.user, msg, null, null, true));
                         }
-                        // CC stopHooks.ts:425-437: preventContinuation → 'TeammateIdle hook prevented continuation'
-                        if (r.preventContinuation() && r.blockingError() == null) {
+                        // CC stopHooks.ts:425-437 / exe=366606800: preventContinuation 独立于 blockingError 生效
+                        if (r.preventContinuation()) {
                             teammatePreventedContinuation = true;
                             teammateStopReason = r.stopReason() != null && !r.stopReason().isBlank()
                                 ? r.stopReason() : "TeammateIdle hook prevented continuation";

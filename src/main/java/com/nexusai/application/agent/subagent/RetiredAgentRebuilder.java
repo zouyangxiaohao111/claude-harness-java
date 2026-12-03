@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 /**
@@ -51,7 +52,163 @@ public final class RetiredAgentRebuilder {
     private static final String META_PREFIX = "agent-";
     private static final String META_SUFFIX = ".meta.json";
 
+    /** CC 2.1.334 {@code Ge = 172_800_000L}（48 小时严格小于窗口）。 */
+    public static final long ORPHAN_WINDOW_MS = 172_800_000L;
+
     private RetiredAgentRebuilder() { /* utility */ }
+
+    /**
+     * 孤儿 teammate 候选记录（只读磁盘扫描产出，绝不改写 meta/transcript）。
+     *
+     * @param ownerSessionId        所属主会话 ID
+     * @param agentId               稳定 teammate agentId（{@code name@team}）
+     * @param agentName             teammate 名称
+     * @param teamName              team 名称
+     * @param hasNonEmptyTranscript 是否存在非空 {@code .jsonl} 转录文件
+     * @param lastModifiedMs        transcript 末次修改时间（无 transcript 时为 meta 末次修改时间）
+     * @param metaLastModifiedMs    meta sidecar 末次修改时间（毫秒；不可得为 -1）
+     * @param revivedAtMs           meta 中 {@code revivedAt} 时间戳（毫秒；缺失/非法为 -1）
+     * @param stoppedByUser         是否被用户显式停止
+     * @param within48hWindow       是否满足非空转录且严格 {@code nowMs - transcriptMtime < 48h}
+     * @param resumable             {@code hasNonEmptyTranscript && within48hWindow && !stoppedByUser}
+     */
+    public record OrphanTeammateCandidate(
+        String ownerSessionId,
+        String agentId,
+        String agentName,
+        String teamName,
+        boolean hasNonEmptyTranscript,
+        long lastModifiedMs,
+        long metaLastModifiedMs,
+        long revivedAtMs,
+        boolean stoppedByUser,
+        boolean within48hWindow,
+        boolean resumable
+    ) {}
+
+    /**
+     * 扫描指定会话磁盘上未终态且非活体的孤儿 teammate（只读，不修改任何磁盘文件）。
+     *
+     * <p>严格校验 {@code ownerSessionId} 非空且非 {@code NO_SESSION}、会话目录存在；
+     * 仅保留 teammate（{@code taskKind} 非空或 {@code agentId} 含 {@code @}）、
+     * 排除 {@code finished == true} 与当前活体；无/空 {@code .jsonl} 必须纳入候选并归入不可续（failed），
+     * 48h 窗口严格按 {@code nowMs - transcriptMtime < ORPHAN_WINDOW_MS} 判定。
+     */
+    public static List<OrphanTeammateCandidate> scanOrphanTeammates(
+            Path sessionDir, String ownerSessionId,
+            Predicate<String> isLiveAgent, long nowMs) {
+        if (sessionDir == null || ownerSessionId == null || ownerSessionId.isBlank()
+                || com.nexusai.common.SessionKeys.isNoSession(ownerSessionId)) {
+            return List.of();
+        }
+        Path sessionRoot = sessionDir.resolve(ownerSessionId);
+        Path dir = sessionRoot.resolve(SUBAGENTS_DIR);
+        if (!Files.isDirectory(sessionRoot) || !Files.isDirectory(dir)) {
+            return List.of();
+        }
+
+        List<Path> metas = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(dir)) {
+            stream.filter(RetiredAgentRebuilder::isMetaFile).sorted().forEach(metas::add);
+        } catch (Exception e) {
+            log.warn("[orphan-scan] 列 subagents 目录失败 session={} dir={}: {}",
+                ownerSessionId, dir, e.toString());
+            return List.of();
+        }
+
+        List<OrphanTeammateCandidate> candidates = new ArrayList<>();
+        for (Path meta : metas) {
+            String agentId = agentIdOf(meta);
+            if (agentId == null) {
+                continue;
+            }
+            JsonNode node;
+            try {
+                node = JSON.readTree(Files.readString(meta));
+                if (node == null || !node.isObject()) {
+                    log.warn("[orphan-scan] meta 非 JSON 对象，跳过 agentId={} file={}", agentId, meta);
+                    continue;
+                }
+            } catch (Exception e) {
+                log.warn("[orphan-scan] meta 不可读，跳过 agentId={} file={}: {}",
+                    agentId, meta, e.toString());
+                continue;
+            }
+
+            String taskKind = node.hasNonNull("taskKind") ? node.get("taskKind").asText(null) : null;
+            boolean isTeammate = (taskKind != null && !taskKind.isBlank()) || agentId.contains("@");
+            if (!isTeammate) {
+                continue;
+            }
+            if (node.path(AgentTranscript.FINISHED_KEY).asBoolean(false)) {
+                continue;
+            }
+            if (isLiveAgent != null && isLiveAgent.test(agentId)) {
+                continue;
+            }
+
+            String agentName = node.hasNonNull("name") ? node.get("name").asText(null) : null;
+            String teamName = node.hasNonNull("teamName") ? node.get("teamName").asText(null) : null;
+            int atIdx = agentId.indexOf('@');
+            if ((agentName == null || agentName.isBlank()) && atIdx > 0) {
+                agentName = agentId.substring(0, atIdx);
+            }
+            if ((teamName == null || teamName.isBlank()) && atIdx > 0 && atIdx + 1 < agentId.length()) {
+                teamName = agentId.substring(atIdx + 1);
+            }
+            if (agentName == null || agentName.isBlank()) {
+                agentName = agentId;
+            }
+
+            long metaMtime = -1L;
+            try {
+                metaMtime = Files.getLastModifiedTime(meta).toMillis();
+            } catch (Exception ignore) {
+                // keep -1L
+            }
+            long revivedAtMs = parseIsoMillis(
+                node.hasNonNull(AgentTranscript.REVIVED_AT_KEY)
+                    ? node.get(AgentTranscript.REVIVED_AT_KEY).asText(null) : null);
+
+            Path transcript = AgentTranscript.getTranscriptPath(sessionDir, ownerSessionId, agentId);
+            boolean hasNonEmptyTranscript = false;
+            long transcriptMtime = -1L;
+            if (Files.isRegularFile(transcript)) {
+                try {
+                    long size = Files.size(transcript);
+                    transcriptMtime = Files.getLastModifiedTime(transcript).toMillis();
+                    hasNonEmptyTranscript = size > 0L;
+                } catch (Exception ignore) {
+                    hasNonEmptyTranscript = false;
+                }
+            }
+
+            boolean stoppedByUser = node.path("stoppedByUser").asBoolean(false)
+                || AgentTranscript.isStoppedByUserOrMeta(sessionDir, ownerSessionId, agentId);
+            long effectiveLastModifiedMs = transcriptMtime >= 0L ? transcriptMtime : metaMtime;
+            boolean within48hWindow = hasNonEmptyTranscript
+                && transcriptMtime >= 0L
+                && (nowMs - transcriptMtime) < ORPHAN_WINDOW_MS;
+            boolean resumable = hasNonEmptyTranscript && within48hWindow && !stoppedByUser;
+
+            candidates.add(new OrphanTeammateCandidate(
+                ownerSessionId, agentId, agentName, teamName,
+                hasNonEmptyTranscript, effectiveLastModifiedMs, metaMtime, revivedAtMs,
+                stoppedByUser, within48hWindow, resumable));
+        }
+        return candidates;
+    }
+
+    private static long parseIsoMillis(String iso) {
+        if (iso == null || iso.isBlank()) {
+            return -1L;
+        }
+        try {
+            return Instant.parse(iso.trim()).toEpochMilli();
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
 
     /**
      * 一次扫描的计数（日志/测试/观测用）。

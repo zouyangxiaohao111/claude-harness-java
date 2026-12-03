@@ -169,8 +169,8 @@ class SwarmPermissionLoopTest {
         asWorker();
         new SwarmPermissionPoller().pollMailboxResponses();
         assertThat(receivedInput.get()).as("onAllow 必须收到 leader 的 updatedInput").isEqualTo(Map.of("command", "ls -la"));
-        // 已标已读（对齐 CC markMessageAsReadByIndex :403）
-        assertThat(TeammateMailbox.readMailbox(WORKER, TEAM).get(0).read()).isTrue();
+        // 消费即删（对齐 CC 2.1.334 p3s/Dn 投递后从磁盘数组移除）
+        assertThat(TeammateMailbox.readMailbox(WORKER, TEAM)).isEmpty();
     }
 
     @Test

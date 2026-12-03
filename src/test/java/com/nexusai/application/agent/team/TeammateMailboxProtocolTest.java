@@ -149,12 +149,27 @@ class TeammateMailboxProtocolTest {
         assertNull(TeammateMailbox.isPlanApprovalRequest("{}"), "非 plan_approval_request 返回 null");
 
         String resp = "{\"type\":\"plan_approval_response\",\"requestId\":\"p-1\",\"approved\":true,"
-            + "\"timestamp\":\"t\",\"permissionMode\":\"default\"}";
+            + "\"timestamp\":\"t\",\"permissionMode\":\"default\",\"planDigest\":\"abc123\"}";
         TeammateMailbox.PlanApprovalResponseMessage parsedResp = TeammateMailbox.isPlanApprovalResponse(resp);
         assertNotNull(parsedResp);
         assertTrue(parsedResp.approved());
         assertEquals("default", parsedResp.permissionMode());
+        assertEquals("abc123", parsedResp.planDigest());
         assertNull(TeammateMailbox.isPlanApprovalResponse("{}"), "非 plan_approval_response 返回 null");
+
+        // [Fix-Plan] auto 合法枚举放行解析（具体降级交消费侧 le()），非法枚举继续拒析
+        String autoResp = "{\"type\":\"plan_approval_response\",\"requestId\":\"p-2\",\"approved\":true,"
+            + "\"timestamp\":\"t\",\"permissionMode\":\"auto\"}";
+        TeammateMailbox.PlanApprovalResponseMessage parsedAuto = TeammateMailbox.isPlanApprovalResponse(autoResp);
+        assertNotNull(parsedAuto);
+        assertEquals("auto", parsedAuto.permissionMode());
+        assertNull(parsedAuto.planDigest());
+        assertNull(TeammateMailbox.isPlanApprovalResponse(
+            "{\"type\":\"plan_approval_response\",\"requestId\":\"p-3\",\"approved\":true,"
+                + "\"timestamp\":\"t\",\"permissionMode\":\"invalid\"}"));
+        assertEquals(64, TeammateMailbox.planDigestSha256("hello plan").length());
+        assertEquals(TeammateMailbox.planDigestSha256("hello plan"), TeammateMailbox.planDigestSha256("hello plan"));
+        assertNull(TeammateMailbox.planDigestSha256(null));
     }
 
     // ── P-5 shutdown_rejected（+ request/approved）─────────────────────────────

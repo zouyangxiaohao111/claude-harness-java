@@ -234,7 +234,7 @@ class LlmAgentLoopSnipMicroWiringTest {
         // [P4-4] 生产路径调用 5 参重载（第 5 参 = per-query() AutoCompactTrackingState，CC
         //   autoCompact.ts:275 `tracking` 形参），非实例字段 getTracking() ——桩/校验随之更新。
         when(auto.autoCompactIfNeeded(anyList(), anyInt(), anyString(), any(), any()))
-            .thenReturn(new AutoCompactor.AutoCompactResult(false, List.of(), null, 0, null, null));
+            .thenReturn(new AutoCompactor.AutoCompactResult(false, List.of(), null, 0, null, null, false));
 
         FeatureFlags flags = historySnipOn ? snipOnFlags() : FeatureFlags.ALL_DISABLED;
         AgentLoopContext ctx = TestContexts.agentLoopContext(null, factory, null, null, null, flags);

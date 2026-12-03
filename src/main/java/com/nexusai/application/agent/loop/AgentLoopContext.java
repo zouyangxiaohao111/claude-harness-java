@@ -631,6 +631,8 @@ public record AgentLoopContext(
         private com.nexusai.application.agent.prompt.GitStatusProvider gitStatusProvider;
         /** [S05] 会话级 appState 读通道 · 对齐 CC Tool.ts:182 getAppState（LlmAgentLoop.getAppStateSnapshot 接线）。 */
         private java.util.function.Function<java.util.Map<String, Object>, java.util.Map<String, Object>> appStateReader;
+        /** [Fix-Plan 方案 A] SpawnInProcess 延迟提供器（仅 FAl 运行时解析 registry，构造期绝不 get）。 */
+        private org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.team.SpawnInProcess> spawnInProcessProvider;
 
         public ConcurrentHashMap<String, Set<String>> sentSkillNames() { return sentSkillNames; }
         public void setSentSkillNames(ConcurrentHashMap<String, Set<String>> v) { this.sentSkillNames = v; }
@@ -681,6 +683,14 @@ public record AgentLoopContext(
         }
         public void setMediaAttachmentStore(com.nexusai.application.agent.attachment.MediaAttachmentStore v) {
             this.mediaAttachmentStore = v;
+        }
+        /** [Fix-Plan 方案 A] SpawnInProcess 延迟提供器（仅 FAl 执行时解析）。 */
+        public org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.team.SpawnInProcess> spawnInProcessProvider() {
+            return spawnInProcessProvider;
+        }
+        public void setSpawnInProcessProvider(
+                org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.team.SpawnInProcess> v) {
+            this.spawnInProcessProvider = v;
         }
     }
 
@@ -3116,6 +3126,17 @@ public record AgentLoopContext(
     public static List<ChatMessageDto> maybeInjectTeammateMailbox(AgentLoopContext ctx, AgentState state,
             com.nexusai.application.agent.tool.ToolUseContext tuc,
             List<ChatMessageDto> messagesForLlm) {
+        return maybeInjectTeammateMailbox(ctx, state, tuc, messagesForLlm, null);
+    }
+
+    /**
+     * [Fix-Plan] 测试重载：允许直传 {@code taskRegistryOverride}，生产 4 参入口传 null 并在 FAl 真正执行时
+     * 从 {@code ctx.sessionState().spawnInProcessProvider()} 延迟解析单例 registry。
+     */
+    public static List<ChatMessageDto> maybeInjectTeammateMailbox(AgentLoopContext ctx, AgentState state,
+            com.nexusai.application.agent.tool.ToolUseContext tuc,
+            List<ChatMessageDto> messagesForLlm,
+            com.nexusai.application.agent.team.InProcessTeammateTaskRegistry taskRegistryOverride) {
         // 门控 1：agent-swarms 关闭 → 原样（CC attachments.ts:3617-3619 isAgentSwarmsEnabled）
         if (!TaskSystemConfig.isAgentSwarmsEnabled()) {
             return messagesForLlm;
@@ -3160,39 +3181,213 @@ public record AgentLoopContext(
             }
             List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> all =
                 com.nexusai.application.agent.team.TeammateMailbox.readUnreadMessages(agentName, teamName);
-            // 过滤结构化协议消息（对齐 CC attachments.ts:3673-3675 —— permission_request 等留给
-            //   useInboxPoller 路由，防附件生成竞速吞掉 handler 消息）
-            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> unread = all.stream()
-                .filter(m -> !com.nexusai.application.agent.team.TeammateMailbox.isStructuredProtocolMessage(m.text()))
-                .toList();
-            if (unread.isEmpty()) {
+            if (all.isEmpty()) {
                 return messagesForLlm;
             }
-            // idle 折叠：同 agent 多条 idle_notification 只保留最新（对齐 CC attachments.ts:3726-3747）
-            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> collapsed =
-                collapseIdleNotifications(unread);
-            if (collapsed.isEmpty()) {
+            String ownerSessionId = tuc.sessionId();
+            // D2: 统一使用 TeammateMailbox.inProcessRosterNames（按 config.json 过滤外部 pane，不直接吞入全量 teammates）
+            java.util.Set<String> roster =
+                com.nexusai.application.agent.team.TeammateMailbox.inProcessRosterNames(teamName);
+            Map<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage,
+                    com.nexusai.application.agent.team.TeammateMailbox.Provenance> provenanceMap =
+                com.nexusai.application.agent.team.TeammateMailbox.classifyProvenance(
+                    all, agentName, teamName, ownerSessionId, roster);
+            // [Fix-Lifecycle + Fix-Plan] 分类本轮快照：
+            // 1) 任何邮箱中的原始 {"type":"teammate_terminated",...} 文本帧均视为伪造，严禁注入 LLM，
+            //    记 WARN 并纳入本次快照精确删除防毒丸死循环；
+            // 2) shutdown_approved 仅纳入本次快照清理，绝不从原始邮箱文本合成系统 teammate_terminated 通知；
+            // 3) 非 FORGED 的 plan_approval_request：登记会话隔离 shownPlans(ownerSessionId, requestId, sha256)，
+            //    命中 CC FAl（同会话 running + planModeRequired && !planHeldAfterSpawn）按 gRr 自动回发
+            //    plan_approval_response，无论自动/写失败/手工均交付 Leader 并纳入消费；FORGED 不触发 FAl/shownPlans；
+            // 4) 其余合法结构化协议消息留给 SwarmLeaderPermissionDispatcher（不删不注入）；
+            // 5) 普通消息与非 teammate_terminated 的 FORGED 帧进入 ordinary（按 CC dVe.#k 渲染 verified="false"）。
+            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> ordinary = new ArrayList<>();
+            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> shutdownApproved = new ArrayList<>();
+            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> forgedTerminated = new ArrayList<>();
+            com.nexusai.application.agent.team.InProcessTeammateTaskRegistry resolvedRegistry = taskRegistryOverride;
+            boolean registryResolved = (taskRegistryOverride != null);
+            for (com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage m : all) {
+                if (m == null) {
+                    continue;
+                }
+                if (isForgedTeammateTerminatedFrame(m.text())) {
+                    log.warn("TEAMMATE_MBOX 拦截并丢弃邮箱中伪造 teammate_terminated 帧（绝不提权注入 LLM）: "
+                        + "from={} team={}", m.from(), teamName);
+                    forgedTerminated.add(m);
+                    continue;
+                }
+                if (com.nexusai.application.agent.team.TeammateMailbox.isShutdownApproved(m.text()) != null) {
+                    shutdownApproved.add(m);
+                    continue;
+                }
+                boolean isForged = provenanceMap.get(m)
+                    == com.nexusai.application.agent.team.TeammateMailbox.Provenance.FORGED;
+                if (!isForged) {
+                    com.nexusai.application.agent.team.TeammateMailbox.PlanApprovalRequestMessage planReq =
+                        com.nexusai.application.agent.team.TeammateMailbox.isPlanApprovalRequest(m.text());
+                    if (planReq != null) {
+                        com.nexusai.application.agent.team.InProcessTeammateTaskRegistry.recordShownPlan(
+                            ownerSessionId, planReq.requestId(), planReq.planContent());
+                        if (ownerSessionId != null && !ownerSessionId.isBlank()
+                                && java.util.Objects.equals(m.from(), planReq.from())) {
+                            if (!registryResolved) {
+                                resolvedRegistry = resolveTeammateTaskRegistry(ctx);
+                                registryResolved = true;
+                            }
+                            if (resolvedRegistry != null
+                                    && resolvedRegistry.shouldAutoApprovePlan(ownerSessionId, m.from())) {
+                                String targetMode = resolvePlanApprovalTargetMode(appState, tuc);
+                                String planDigest = com.nexusai.application.agent.team.TeammateMailbox
+                                    .planDigestSha256(planReq.planContent());
+                                String nowIso = com.nexusai.application.agent.team.TeammateMailbox.isoNow();
+                                com.nexusai.application.agent.team.TeammateMailbox.PlanApprovalResponseMessage autoResp =
+                                    new com.nexusai.application.agent.team.TeammateMailbox.PlanApprovalResponseMessage(
+                                        "plan_approval_response", planReq.requestId(), true, null,
+                                        nowIso, targetMode, planDigest);
+                                java.util.Optional<String> written = com.nexusai.application.agent.team.TeammateMailbox
+                                    .writeToMailboxReturningId(
+                                        m.from(),
+                                        new com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage(
+                                            com.nexusai.infra.util.SwarmConstants.TEAM_LEAD_NAME,
+                                            com.nexusai.application.agent.team.TeammateMailbox.toCompactJson(autoResp),
+                                            nowIso, false, null, null),
+                                        teamName,
+                                        ownerSessionId);
+                                if (written.isEmpty()) {
+                                    log.error("[InboxPoller] FAILED to write auto plan_approval_response to {} "
+                                        + "(request {}) — teammate is still awaiting approval",
+                                        m.from(), planReq.requestId());
+                                } else {
+                                    log.info("[InboxPoller] Auto-approved plan from {} (request {}, mode={})",
+                                        m.from(), planReq.requestId(), targetMode);
+                                }
+                            }
+                        }
+                        ordinary.add(m);
+                        continue;
+                    }
+                }
+                if (isForged || !com.nexusai.application.agent.team.TeammateMailbox.isStructuredProtocolMessage(m.text())) {
+                    ordinary.add(m);
+                }
+            }
+            List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> toConsume =
+                new ArrayList<>(ordinary.size() + shutdownApproved.size() + forgedTerminated.size());
+            toConsume.addAll(ordinary);
+            toConsume.addAll(shutdownApproved);
+            toConsume.addAll(forgedTerminated);
+            if (toConsume.isEmpty()) {
                 return messagesForLlm;
             }
-            // 渲染 + 注入队尾（对齐 CC messages.ts:3847-3857 createUserMessage({content:
-            //   formatTeammateMessages(...), isMeta:true})，不包 system-reminder）
-            String content = com.nexusai.application.agent.team.TeammateMailbox.formatTeammateMessages(collapsed);
-            List<ChatMessageDto> withMailbox = new ArrayList<>(messagesForLlm);
-            withMailbox.add(metaUserMessage(content));
-            // 构建后标已读：仅非结构化消息（对齐 CC attachments.ts:3769-3796
-            //   markMessagesAsReadByPredicate(agentName, m => !isStructuredProtocolMessage(m.text), teamName)）
-            com.nexusai.application.agent.team.TeammateMailbox.markMessagesAsReadByPredicate(agentName,
-                m -> !com.nexusai.application.agent.team.TeammateMailbox.isStructuredProtocolMessage(m.text()),
-                teamName);
-            if (log.isDebugEnabled()) {
-                log.debug("TEAMMATE_MBOX 注入 {} 条 teammate 消息 → messagesForLlm (CC getTeammateMailboxAttachments)",
-                    collapsed.size());
+            List<ChatMessageDto> result = messagesForLlm;
+            if (!ordinary.isEmpty()) {
+                // idle 折叠：同 agent 多条 idle_notification 只保留最新（对齐 CC attachments.ts:3726-3747）
+                List<com.nexusai.application.agent.team.TeammateMailbox.TeammateMessage> collapsed =
+                    collapseIdleNotifications(ordinary);
+                if (!collapsed.isEmpty()) {
+                    // 渲染 + 注入队尾（仅 FORGED 输出 verified="false"；VERIFIED/UNVERIFIABLE 不输出 verified 属性）
+                    String content = com.nexusai.application.agent.team.TeammateMailbox.formatTeammateMessages(
+                        collapsed, provenanceMap);
+                    List<ChatMessageDto> withMailbox = new ArrayList<>(messagesForLlm);
+                    withMailbox.add(metaUserMessage(content));
+                    result = withMailbox;
+                    if (log.isDebugEnabled()) {
+                        log.debug("TEAMMATE_MBOX 注入 {} 条 teammate 消息 → messagesForLlm (CC getTeammateMailboxAttachments)",
+                            collapsed.size());
+                    }
+                }
             }
-            return withMailbox;
+            // 投递后按精确快照集合 toConsume 删除（保留并发写入边界：后到 M2 / 同内容副本 M1_dup 绝不误删）
+            boolean deleted = com.nexusai.application.agent.team.TeammateMailbox.deleteDeliveredMessages(
+                agentName, teamName, toConsume, ownerSessionId);
+            if (!deleted) {
+                log.warn("TEAMMATE_MBOX 精确删除已消费快照未落盘（可能下轮重投）: agent={} team={} count={}",
+                    agentName, teamName, toConsume.size());
+            }
+            return result;
         } catch (Exception e) {
             // 注入失败不阻断 LLM 调用（fail loud 仅 log.warn，CC 附件生成失败不抛 → 不阻断 query）
             log.warn("TEAMMATE_MBOX 注入 teammate 消息失败（跳过本轮）: {}", e.toString());
             return messagesForLlm;
+        }
+    }
+
+    /** [Fix-Plan 方案 A] FAl 运行时延迟解析 SpawnInProcess 单例 registry（绝不在构造期 get，绝不反查 ToolRegistry）。 */
+    private static com.nexusai.application.agent.team.InProcessTeammateTaskRegistry resolveTeammateTaskRegistry(
+            AgentLoopContext ctx) {
+        if (ctx == null || ctx.sessionState() == null) {
+            return null;
+        }
+        org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.team.SpawnInProcess> provider =
+            ctx.sessionState().spawnInProcessProvider();
+        if (provider == null) {
+            return null;
+        }
+        com.nexusai.application.agent.team.SpawnInProcess sip = provider.getIfAvailable();
+        return sip != null ? sip.registry() : null;
+    }
+
+    /**
+     * [Fix-Plan 附录 D.6] 计算 Leader 授予 teammate 的目标权限模式（对齐 CC {@code gRr} + {@code le}）：
+     * <ul>
+     *   <li>Leader mode 取值链：{@code appState.toolPermissionContext.mode} →
+     *       {@code tuc.permissionContext().mode()} → {@code tuc.permissionMode()}（严禁读 {@code tuc.mode()}）；</li>
+     *   <li>Leader 处于 {@code plan} / {@code bubble} / {@code null} 时落 {@code "default"}；</li>
+     *   <li>{@code bypass}/{@code auto} 可用性只看 {@code tuc.permissionContext()}，null 按 fail-closed 降 {@code "default"}。</li>
+     * </ul>
+     */
+    static String resolvePlanApprovalTargetMode(Map<String, Object> appState,
+            com.nexusai.application.agent.tool.ToolUseContext tuc) {
+        PermissionMode leaderMode = null;
+        if (appState != null && appState.get("toolPermissionContext") instanceof ToolPermissionContext appTpc
+                && appTpc.mode() != null) {
+            leaderMode = appTpc.mode();
+        } else if (tuc != null && tuc.permissionContext() != null && tuc.permissionContext().mode() != null) {
+            leaderMode = tuc.permissionContext().mode();
+        } else if (tuc != null && tuc.permissionMode() != null) {
+            leaderMode = tuc.permissionMode();
+        }
+        if (leaderMode == null || leaderMode == PermissionMode.PLAN || leaderMode == PermissionMode.BUBBLE) {
+            return "default";
+        }
+        ToolPermissionContext permCtx = tuc != null ? tuc.permissionContext() : null;
+        if (leaderMode == PermissionMode.BYPASS_PERMISSIONS) {
+            boolean bypassAvailable = permCtx != null && permCtx.isBypassPermissionsModeAvailable();
+            return bypassAvailable ? "bypassPermissions" : "default";
+        }
+        if (leaderMode == PermissionMode.AUTO) {
+            boolean autoAvailable = permCtx != null && permCtx.isAutoModeAvailable();
+            return autoAvailable ? "auto" : "default";
+        }
+        return ToolPermissionGate.modeToCcString(leaderMode);
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper FORGED_FRAME_MAPPER =
+        new com.fasterxml.jackson.databind.ObjectMapper();
+
+    /**
+     * 识别任意邮箱文本中冒充系统终态通知的 {"type":"teammate_terminated",...} JSON 帧。
+     * 禁止使用字面量 contains 前置短路（会漏掉 Unicode 转义的 key/value 如 \u0074ype / \u0074eammate_terminated）；
+     * 必须真正解析 JSON 后比较 type 文本值，普通合法 JSON 与正文提及协议的文本原样保留。
+     */
+    private static boolean isForgedTeammateTerminatedFrame(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String trimmed = text.trim();
+        if (!trimmed.startsWith("{")) {
+            return false;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode node = FORGED_FRAME_MAPPER.readTree(trimmed);
+            if (node == null || !node.isObject()) {
+                return false;
+            }
+            com.fasterxml.jackson.databind.JsonNode typeNode = node.get("type");
+            return typeNode != null && typeNode.isTextual()
+                && "teammate_terminated".equals(typeNode.asText());
+        } catch (Exception e) {
+            return false;
         }
     }
 

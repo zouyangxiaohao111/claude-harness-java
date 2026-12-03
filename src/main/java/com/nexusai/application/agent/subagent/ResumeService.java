@@ -136,6 +136,12 @@ public class ResumeService {
      */
     private StopMarkers stopMarkers;
 
+    /**
+     * [Fix-Recovery-Close BLOCKER-2] 可选直注 NotificationQueue（缺省时自动从
+     * {@code backgroundTaskRunner.notificationQueue()} 解析同一实例）。
+     */
+    private com.nexusai.application.agent.tasks.NotificationQueue notificationQueue;
+
     @org.springframework.beans.factory.annotation.Autowired
     public void setSubagentTool(SubagentTool subagentTool) {
         this.subagentTool = subagentTool;
@@ -149,6 +155,34 @@ public class ResumeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setStopMarkers(StopMarkers stopMarkers) {
         this.stopMarkers = stopMarkers;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setNotificationQueue(com.nexusai.application.agent.tasks.NotificationQueue notificationQueue) {
+        this.notificationQueue = notificationQueue;
+    }
+
+    private com.nexusai.application.agent.tasks.NotificationQueue resolveNotificationQueue() {
+        if (this.notificationQueue != null) {
+            return this.notificationQueue;
+        }
+        return backgroundTaskRunner != null ? backgroundTaskRunner.notificationQueue() : null;
+    }
+
+    private static boolean isOwnerSessionClosed(
+            com.nexusai.application.agent.tasks.NotificationQueue nq, String sessionId) {
+        return nq != null && sessionId != null && !sessionId.isBlank()
+            && nq.isSessionClosedForTaskNotifications(sessionId);
+    }
+
+    private static void closeSessionLeaseQuietly(AutoCloseable lease) {
+        if (lease != null) {
+            try {
+                lease.close();
+            } catch (Exception ignore) {
+                // best-effort lease release
+            }
+        }
     }
 
     /**
@@ -346,8 +380,50 @@ public class ResumeService {
         }
         // [stop] 门 B 用的停止周期快照（CC resume 开始时快照 sn，准入后比对）。
         int stopSnapshot = stopMarkers != null ? stopMarkers.stopCount(agentIdStr) : 0;
+        // [Fix-Recovery-Close BLOCKER-2] 绑定同一 ownerSessionId 的 NotificationQueue 关闭租约：
+        // - 会话已关闭：立即拒绝，0 写盘 / 0 注册 / 0 Provider；
+        // - 途中关闭：置位 cancelledBySessionClose，若已启动则按 (taskId, owner, abortController) 精确取消清理；
+        // - startupLock 内严禁反向调用 NotificationQueue，根绝死锁。
+        final Object startupLock = new Object();
+        final java.util.concurrent.atomic.AtomicBoolean cancelledBySessionClose =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<String> launchedTaskIdRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<com.nexusai.application.agent.tool.AbortController> launchedAbortRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        final com.nexusai.application.agent.tasks.NotificationQueue nq = resolveNotificationQueue();
+        AutoCloseable sessionCloseLease = null;
         ResumeQuota.Release slot = null;
         try {
+            if (nq != null && sessionId != null && !sessionId.isBlank()) {
+                sessionCloseLease = nq.registerActiveTaskNotificationDispatch(sessionId, () -> {
+                    String tid;
+                    com.nexusai.application.agent.tool.AbortController ac;
+                    synchronized (startupLock) {
+                        cancelledBySessionClose.set(true);
+                        tid = launchedTaskIdRef.get();
+                        ac = launchedAbortRef.get();
+                    }
+                    if (tid != null && ac != null && backgroundTaskRunner != null) {
+                        boolean cancelled = backgroundTaskRunner.cancelOwnedAsyncAgent(tid, sessionId, ac, true);
+                        if (!cancelled) {
+                            log.info("[ResumeService] 会话关闭取消未命中当前代际（已逐出或换代），明确跳过不回落: taskId={} session={}",
+                                tid, sessionId);
+                        }
+                    } else if (ac != null) {
+                        ac.abort();
+                    } else if (tid != null) {
+                        log.warn("[ResumeService] 会话关闭时缺少 owned AbortController 绑定，明确跳过取消避免误杀他代际: taskId={} session={}",
+                            tid, sessionId);
+                    }
+                });
+                if (sessionCloseLease == null) {
+                    log.warn("[ResumeService] 拒绝 resume（owner 会话已关闭）: agentId={} session={}",
+                        agentIdStr, sessionId);
+                    throw new IllegalStateException(
+                        "Cannot resume agent: owner session is closed (" + sessionId + ")");
+                }
+            }
             // ── 门 2：still stopping（对齐 CC uo(): Gq(agentId) = stopPendingAgentIds.has(id)）──
             //   killAsyncAgent 已置 KILLED 并 abort，但旧 worker 尚未退出；此时 resume 会与它并发。
             if (backgroundTaskRunner != null) {
@@ -388,9 +464,20 @@ public class ResumeService {
                             + " automatically again." + ResumeErrorCode.START_NEW_AGENT_SUFFIX);
                 }
             }
-            return doResumeAgentBackground(agentId, prompt, sessionDir, sessionId,
-                parentContentReplacementState, agentIdStr, userInitiated, lineage, stopSnapshot);
+            try {
+                return doResumeAgentBackground(agentId, prompt, sessionDir, sessionId,
+                    parentContentReplacementState, agentIdStr, userInitiated, lineage, stopSnapshot,
+                    nq, startupLock, cancelledBySessionClose, launchedTaskIdRef, launchedAbortRef);
+            } catch (com.nexusai.application.agent.tasks.TaskLock.LockAcquisitionException
+                    | java.util.concurrent.RejectedExecutionException e) {
+                log.warn("[ResumeService] resume 遇到 typed 瞬态竞争，包装为 AGENT_RESUME_TRANSIENT: agentId={} err={}",
+                    agentIdStr, e.toString());
+                throw new ResumeErrorCode.ResumeException(
+                    ResumeErrorCode.AGENT_RESUME_TRANSIENT,
+                    "Transient failure while resuming agent " + agentIdStr + ": " + e.getMessage());
+            }
         } finally {
+            closeSessionLeaseQuietly(sessionCloseLease);
             if (slot != null) {
                 slot.release();
             }
@@ -420,11 +507,17 @@ public class ResumeService {
      * resume 主体（读 transcript → 过滤 → 重建 → 后台续跑）。门禁在
      * {@link #resumeAgentBackground} —— 本方法假定三门已过。
      */
-    private ResumeAgentResult doResumeAgentBackground(String agentId, String prompt,
-                                                      Path sessionDir, String sessionId,
-                                                      ContentReplacementState parentContentReplacementState,
-                                                      String agentIdStr, boolean userInitiated,
-                                                      boolean lineage, int stopSnapshot) {
+    private ResumeAgentResult doResumeAgentBackground(
+            String agentId, String prompt,
+            Path sessionDir, String sessionId,
+            ContentReplacementState parentContentReplacementState,
+            String agentIdStr, boolean userInitiated,
+            boolean lineage, int stopSnapshot,
+            com.nexusai.application.agent.tasks.NotificationQueue nq,
+            Object startupLock,
+            java.util.concurrent.atomic.AtomicBoolean cancelledBySessionClose,
+            java.util.concurrent.atomic.AtomicReference<String> launchedTaskIdRef,
+            java.util.concurrent.atomic.AtomicReference<com.nexusai.application.agent.tool.AbortController> launchedAbortRef) {
         String sessionIdStr = sessionId;
         // [R3-WF-F IMP-SUB-12 返工] a+16hex transcript 键（D18/B2）：子代理域以
         //   AgentContext.createAgentId() 生成 a+16hex，经 S-12 pack 桥存 ToolUseContext.agentId(UUID)，
@@ -567,6 +660,13 @@ public class ResumeService {
                 ResumeErrorCode.AGENT_STOPPED_BY_USER,
                 ResumeErrorCode.stoppedMeanwhileText(agentIdStr));
         }
+        // [Fix-Recovery-Close BLOCKER-2] 起 worker 与落盘 revivedAt 前复核关闭栅栏：关闭先赢 → 零落盘/零注册/零 Provider
+        if (cancelledBySessionClose.get() || isOwnerSessionClosed(nq, sessionId)) {
+            log.warn("[ResumeService] owner 会话在起后台 worker 前已关闭，中止 resume: agentId={} session={}",
+                agentIdStr, sessionId);
+            throw new IllegalStateException(
+                "Cannot resume agent: owner session was closed before launch (" + sessionId + ")");
+        }
         // [restart-rebuild] 复活标记：写 revivedAt 并清 finished（合并保留其它键）。
         //   WHY 清 finished：复活后的这一轮正在跑，若仍留 finished:true，退役表重建会把
         //   「进行中」说成「已完成」；本轮结束时由 SubagentExecutor Step 22 重新落盘 finished:true。
@@ -575,9 +675,45 @@ public class ResumeService {
         if (!agentIdHex.equals(agentIdStr)) {
             AgentTranscript.markRevived(sessionDir, sessionIdStr, agentIdStr);
         }
+        com.nexusai.application.agent.tool.AbortController previousAbort =
+            backgroundTaskRunner != null ? backgroundTaskRunner.taskAbortController(agentIdStr) : null;
         subagentTool.executeResumeAsync(agentId, prompt, selectedAgent, uiDescription,
             forkParentSystemPrompt, resumedMessages, resumedWorktreePath, resumedReplacementState,
             sessionId);
+
+        String registeredTaskId = null;
+        com.nexusai.application.agent.tool.AbortController registeredAbort = null;
+        if (backgroundTaskRunner != null) {
+            com.nexusai.application.agent.tasks.BackgroundTaskRunner.AsyncAgentRegistration reg =
+                backgroundTaskRunner.getOwnedAsyncAgentRegistration(agentIdStr, sessionId);
+            // [Fix-Recovery-Finalizer] 仅当本次调用实际创建了新的 AbortController 实例且归属匹配时才绑定；
+            // 若控制器与 previousAbort 相同或已被换代/未知，保持 null 明确跳过，严禁回落误杀他代际
+            if (reg != null && reg.abortController() != null && reg.abortController() != previousAbort) {
+                registeredTaskId = reg.task().id();
+                registeredAbort = reg.abortController();
+            }
+        }
+        boolean closedDuringLaunch;
+        synchronized (startupLock) {
+            launchedTaskIdRef.set(registeredTaskId);
+            launchedAbortRef.set(registeredAbort);
+            closedDuringLaunch = cancelledBySessionClose.get();
+        }
+        if (closedDuringLaunch || isOwnerSessionClosed(nq, sessionId)) {
+            if (registeredTaskId != null && registeredAbort != null && backgroundTaskRunner != null) {
+                boolean cancelled = backgroundTaskRunner.cancelOwnedAsyncAgent(
+                    registeredTaskId, sessionId, registeredAbort, true);
+                if (!cancelled) {
+                    log.info("[ResumeService] 启动途中关闭 cancelOwnedAsyncAgent 未命中（已逐出或换代），明确跳过不回落: taskId={} session={}",
+                        registeredTaskId, sessionId);
+                }
+            } else {
+                log.warn("[ResumeService] 启动途中关闭但未捕获有效 owned 绑定，明确跳过取消避免误杀当前同 id 任务: agentId={} session={}",
+                    agentIdStr, sessionId);
+            }
+            throw new IllegalStateException(
+                "Cannot resume agent: owner session was closed during launch (" + sessionId + ")");
+        }
 
         // resume 已启动 → 清「被用户停止」标记（对齐 CC eKt(): 恢复成功后删伴生文件，
         // 否则该 agent 之后的任何自动 resume 都会被同一个标记拦住）。
@@ -645,39 +781,46 @@ public class ResumeService {
             || AgentTranscript.isStoppedByUserOrMeta(sessionDir, sessionId, agentIdStr);
     }
 
+    /** teammate 重拉 4 态（+ OK）历史加载结果 · 唯一权威返回（不吞损坏/IO 异常）。 */
+    public record TeammateResumeLoadResult(
+        AgentTranscript.TranscriptLoadStatus status,
+        List<AgentMessage> messages,
+        String errorMessage
+    ) {}
+
     /**
-     * teammate 重拉的历史重放 · 对齐 CC {@code resumeInProcessTeammate}
-     * （claude.exe 2.1.328 偏移 356099332：{@code rwe} 读 transcript → 同一变形链）。
-     *
-     * <p>与 subagent resume 的差异只在「谁来跑」：teammate 走同会话 in-process 重拉，
-     * 但<b>恢复起点完全相同</b> —— 末尾不完整轮截断（{@code oKt}）+ 三层过滤 + 未闭合
-     * tool_use 补 {@code is_error}（{@code ure}），⛔ 不是「只拿最后一条」。
+     * teammate 重拉的历史重放（严格 4 态）· 对齐 CC {@code resumeInProcessTeammate}
+     * （exe 390,724,180..390,724,412：{@code lge} 抛错 → {@code transcript_load_failed} 硬拒；
+     * 缺失/空 → {@code no_transcript} 降级空历史；OK → 截断 + 三层过滤 + 未闭合 tool_use 补 is_error）。
      *
      * @param sessionDir 会话目录根
      * @param sessionId  会话 ID
-     * @param agentId    teammate agentId（{@code name@team}，即 transcript 键）
-     * @return 可直接作为 {@code resumeMessages} 重放的消息列表；无 transcript → 空列表
-     *         （调用方文案走 {@code (no prior transcript)} 变体）
+     * @param agentId    teammate agentId（{@code name@team}，即稳定 transcript 键）
+     * @return 权威 4 态结果（{@code CORRUPT}/{@code IO_ERROR} 原样返回错误态与空列表，绝不伪装为空历史）
      */
-    public static List<AgentMessage> loadTeammateResumeMessages(Path sessionDir, String sessionId,
-                                                                String agentId) {
-        if (sessionDir == null || sessionId == null || agentId == null || agentId.isBlank()) {
-            return List.of();
+    public static TeammateResumeLoadResult loadTeammateResumeResult(Path sessionDir, String sessionId,
+                                                                    String agentId) {
+        AgentTranscript.TranscriptLoadResult loaded =
+            AgentTranscript.loadAgentTranscriptStrict(sessionDir, sessionId, agentId);
+        if (loaded.status() == AgentTranscript.TranscriptLoadStatus.CORRUPT
+                || loaded.status() == AgentTranscript.TranscriptLoadStatus.IO_ERROR) {
+            log.warn("[ResumeService] teammate transcript 加载失败（硬拒）: agentId={} status={} err={}",
+                agentId, loaded.status(), loaded.errorMessage());
+            return new TeammateResumeLoadResult(loaded.status(), List.of(), loaded.errorMessage());
         }
-        Optional<AgentTranscript.AgentTranscriptResult> transcriptOpt =
-            AgentTranscript.getAgentTranscript(sessionDir, sessionId, agentId);
-        if (transcriptOpt.isEmpty()) {
-            return List.of();
+        if (loaded.status() != AgentTranscript.TranscriptLoadStatus.OK || loaded.transcript() == null) {
+            return new TeammateResumeLoadResult(loaded.status(), List.of(), null);
         }
-        List<AgentMessage> truncated = truncateIncompleteTail(transcriptOpt.get().messages());
+        List<AgentMessage> raw = loaded.transcript().messages();
+        List<AgentMessage> truncated = truncateIncompleteTail(raw);
         List<AgentMessage> filtered = MessageFilters.filterWhitespaceOnlyAssistantMessages(
             MessageFilters.filterOrphanedThinkingOnlyMessages(
                 MessageFilters.filterUnresolvedToolUses(truncated)));
         List<AgentMessage> resumed = fillInterruptedToolResults(filtered);
         log.info("[ResumeService] teammate 重放历史已装配: agentId={} transcript={} → 重放 {} 条 "
                 + "(CC resumeInProcessTeammate: 整段重放，非最后一条)",
-            agentId, transcriptOpt.get().messages().size(), resumed.size());
-        return resumed;
+            agentId, raw.size(), resumed.size());
+        return new TeammateResumeLoadResult(AgentTranscript.TranscriptLoadStatus.OK, resumed, null);
     }
 
     // ────────────────────────────────────────────────────────────────────────

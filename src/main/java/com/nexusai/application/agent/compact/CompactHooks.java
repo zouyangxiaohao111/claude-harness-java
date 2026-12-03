@@ -36,8 +36,17 @@ public final class CompactHooks {
 
     private CompactHooks() { /* 静态工具类 */ }
 
-    /** PreCompact hook 结果 · CC original: executePreCompactHooks 返回值（hooks.ts:3961-3970）。 */
-    public record PreCompactHookResult(String newCustomInstructions, String userDisplayMessage) {}
+    /** PreCompact hook 结果 · CC original: executePreCompactHooks 返回值（hooks.ts:3961-3970 / CC 2.1.334 cwt）。 */
+    public record PreCompactHookResult(
+        String newCustomInstructions,
+        String userDisplayMessage,
+        String blockedBy,
+        boolean blockedByOrganization
+    ) {
+        public boolean isBlocked() {
+            return blockedBy != null && !blockedBy.isBlank();
+        }
+    }
 
     /** PostCompact hook 结果 · CC original: executePostCompactHooks 返回值（hooks.ts:4034-4042）。 */
     public record PostCompactHookResult(String userDisplayMessage) {}
@@ -66,7 +75,7 @@ public final class CompactHooks {
             CompactConversationContext ctx, String trigger, String customInstructions) {
         HookRegistry registry = ctx.getHookRegistry();
         if (registry == null) {
-            return new PreCompactHookResult(null, null);
+            return new PreCompactHookResult(null, null, null, false);
         }
         // [IMP-A2-2 · OPD-CM5-A-07] 对齐 CC 传 context.abortController.signal（compact.ts:418）：
         //   batchAbort=ctx.getAbortController() → HookRegistry 入口 signal 早退
@@ -78,35 +87,47 @@ public final class CompactHooks {
             HookEvent.preCompact(ctx.getSessionId(), trigger, customInstructions),
             ctx.getAbortController());
         if (results == null || results.isEmpty()) {
-            return new PreCompactHookResult(null, null);
+            return new PreCompactHookResult(null, null, null, false);
         }
 
         List<String> successfulOutputs = new ArrayList<>();
         List<String> displayMessages = new ArrayList<>();
+        List<String> blockedEntries = new ArrayList<>();
         for (GenericHook.HookResult result : results) {
-            boolean succeeded = result.outcome() == GenericHook.HookOutcome.SUCCESS;
-            String output = outputOf(result);
+            if (result == null || result.outcome() == GenericHook.HookOutcome.CANCELLED) {
+                continue;
+            }
+            boolean blocked = result.outcome() == GenericHook.HookOutcome.BLOCKING
+                || result.blockingError() != null;
+            boolean succeeded = result.outcome() == GenericHook.HookOutcome.SUCCESS && !blocked;
             String command = commandOf(result);
+            String output = outputOf(result);
+            String effectiveText = blocked ? blockingTextOf(result, output) : output;
             if (succeeded && !output.isEmpty()) {
                 successfulOutputs.add(output);
+            }
+            if (blocked) {
+                blockedEntries.add(formatBlockedEntry(command, effectiveText));
             }
             if (succeeded) {
                 displayMessages.add(output.isEmpty()
                     ? "PreCompact [" + command + "] completed successfully"
                     : "PreCompact [" + command + "] completed successfully: " + output);
             } else {
-                displayMessages.add(output.isEmpty()
+                displayMessages.add(effectiveText.isEmpty()
                     ? "PreCompact [" + command + "] failed"
-                    : "PreCompact [" + command + "] failed: " + output);
+                    : "PreCompact [" + command + "] failed: " + effectiveText);
             }
         }
         String newCustomInstructions = successfulOutputs.isEmpty() ? null : String.join("\n\n", successfulOutputs);
         String userDisplayMessage = displayMessages.isEmpty() ? null : String.join("\n", displayMessages);
+        String blockedBy = blockedEntries.isEmpty() ? null : String.join("\n", blockedEntries);
         if (log.isDebugEnabled() && !results.isEmpty()) {
-            log.debug("[CompactHooks] PreCompact hooks: results={} newInstructions={} display={}",
-                results.size(), successfulOutputs.size(), userDisplayMessage != null);
+            log.debug("[CompactHooks] PreCompact hooks: results={} newInstructions={} display={} blocked={}",
+                results.size(), successfulOutputs.size(), userDisplayMessage != null, blockedBy != null);
         }
-        return new PreCompactHookResult(newCustomInstructions, userDisplayMessage);
+        // 组织策略源（CC mayBeOrganizations）当前缺失，恒填 false，不伪支持
+        return new PreCompactHookResult(newCustomInstructions, userDisplayMessage, blockedBy, false);
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -380,10 +401,39 @@ public final class CompactHooks {
         return "";
     }
 
-    /** hook 命令串（CommandHook.command；非 CommandHook / null → '?'）。 */
+    /** 提取阻断原因文本：优先 blockingError.blockingError()（防非 JSON exit 2 message==null 丢 reason），回落 output。 */
+    private static String blockingTextOf(GenericHook.HookResult result, String fallbackOutput) {
+        if (result != null && result.blockingError() != null
+                && result.blockingError().blockingError() != null) {
+            String trimmed = result.blockingError().blockingError().trim();
+            if (!trimmed.isEmpty()) {
+                return trimmed;
+            }
+        }
+        return fallbackOutput != null ? fallbackOutput : "";
+    }
+
+    /** 拼装单条 blockedBy：若 reason 已含 "[cmd]" 前缀则直接使用（防双括号），否则 "[cmd]: reason" / "[cmd]"。 */
+    private static String formatBlockedEntry(String command, String reason) {
+        String cmdPrefix = "[" + command + "]";
+        if (reason == null || reason.isEmpty()) {
+            return cmdPrefix;
+        }
+        if (reason.startsWith(cmdPrefix)) {
+            return reason;
+        }
+        return cmdPrefix + ": " + reason;
+    }
+
+    /** hook 命令串（优先 blockingError.command，再回落 CommandHook.command；缺省 '?'）。 */
     private static String commandOf(GenericHook.HookResult result) {
-        if (result == null || result.hook() == null) {
+        if (result == null) {
             return "?";
+        }
+        if (result.blockingError() != null
+                && result.blockingError().command() != null
+                && !result.blockingError().command().isBlank()) {
+            return result.blockingError().command();
         }
         if (result.hook() instanceof CommandHook cmd && cmd.command() != null) {
             return cmd.command();

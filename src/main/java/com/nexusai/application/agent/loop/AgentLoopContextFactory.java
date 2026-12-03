@@ -172,6 +172,13 @@ public class AgentLoopContextFactory {
      */
     @Autowired(required = false)
     private org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.tasks.TaskFrameworkService> taskFrameworkServiceProvider;
+    /**
+     * [Fix-Plan 停报-1 方案 A] SpawnInProcess 延迟提供器 · 传入 {@code LoopSessionState}，
+     * 仅在 Leader 收到 plan_approval_request 且真正运行 {@code FAl} 时懒解析单例 registry，
+     * 严禁在构造期 {@code getIfAvailable()} 触发循环依赖，严禁从 ToolRegistry 反查。
+     */
+    @Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.team.SpawnInProcess> spawnInProcessProvider;
     @Autowired(required = false) private ApplicationEventPublisher eventPublisher;
     @Autowired(required = false) private TraceRecorder traceRecorder;
     @Autowired(required = false) private PermissionContextBuilder permissionContextBuilder;
@@ -329,6 +336,12 @@ public class AgentLoopContextFactory {
         this.microCompactor = microCompactor;
     }
 
+    /** [Fix-Plan] 测试 / 非 Spring 场景注入 SpawnInProcess 延迟提供器（仅 FAl 运行时解析，不增构造器扇出）。 */
+    public void setSpawnInProcessProvider(
+            org.springframework.beans.factory.ObjectProvider<com.nexusai.application.agent.team.SpawnInProcess> spawnInProcessProvider) {
+        this.spawnInProcessProvider = spawnInProcessProvider;
+    }
+
     /**
      * [IMP-06] 启动时给阈值体系注入 DB model 上下文窗口解析器 · 对齐 CC
      * {@code getContextWindowForModel} 的 model-aware 语义（provider.maxContextTokens，
@@ -474,6 +487,7 @@ public class AgentLoopContextFactory {
         //   消费端保持「无 bean → 跳过该通道」的既有语义。
         session.setAttachmentService(attachmentService);
         session.setMediaAttachmentStore(mediaAttachmentStore);
+        session.setSpawnInProcessProvider(spawnInProcessProvider);
         return new AgentLoopContext(
             toolRegistry, hookRegistry, mcpServerService,
             notificationQueue, commandLifecycleNotifier,

@@ -511,6 +511,13 @@ public final class HookOutputParser {
             }
         }
 
+        // [fix-hooks] exit 2 + 合法 JSON 不得丢失阻断 · 对齐 CC 2.1.334 exe=360705200:
+        //   JSON 自身未产生 blockingError 时用 stderr 合成，保留 systemMessage/additionalContext 等字段
+        if (exitCode != null && exitCode == 2 && blockingError == null) {
+            String err = (stderr == null || stderr.trim().isEmpty()) ? "No stderr output" : stderr.trim();
+            blockingError = new HookBlockingError("[" + hookCommand + "]: " + err, hookCommand);
+        }
+
         // [H3 v2 修复] Gap 1 (H3-GAP-1): CC hooks.ts:710-736 按 blockingError 有无生成
         //   hook_blocking_error / hook_success attachment (createAttachmentMessage 等价).
         //   blockingError != null → hook_blocking_error (含 blockingError 文本, 注入 LLM 反馈);
@@ -534,9 +541,13 @@ public final class HookOutputParser {
         //   List.of(null) 抛 NPE → null 检查).
         java.util.List<String> systemMessages = systemMessage != null ? List.of(systemMessage) : null;
         java.util.List<String> additionalContexts = additionalContext != null ? List.of(additionalContext) : null;
+        // [fix-hooks] exit 2 + JSON 有阻断时 outcome 为 BLOCKING（不改变 exit 0 + decision:block 的既有 SUCCESS 判定）
+        GenericHook.HookOutcome outcome = (exitCode != null && exitCode == 2 && blockingError != null)
+            ? GenericHook.HookOutcome.BLOCKING
+            : GenericHook.HookOutcome.SUCCESS;
         GenericHook.HookResult result = new GenericHook.HookResult(preventContinuation, blockingError, systemMessages, additionalContexts, message,
             updatedInput, updatedMCPToolOutput, retry, hookPermissionDecisionReason,
-            GenericHook.HookOutcome.SUCCESS, stopReason, permissionBehavior,
+            outcome, stopReason, permissionBehavior,
             permissionRequestResult, null,
             // [2026-08-12 △-01] awaiting 4 字段回填 HookResult 顶层 · 对齐 CC HookResult 18 字段
             //   (utils/hooks.ts:338-357): 旧实现只存 ParsedHookJSONOutput, executeEvent 折叠链

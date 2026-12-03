@@ -17,7 +17,13 @@ import com.nexusai.application.agent.permission.PermissionUpdateApplier;
 import com.nexusai.application.agent.permission.SessionPermissionOverlay;
 import com.nexusai.application.agent.permission.ToolPermissionContext;
 import com.nexusai.repository.session.mapper.SessionMapper;
+import com.nexusai.application.agent.subagent.AutonomousAgentLoop;
 import com.nexusai.application.agent.tasks.TaskSystemConfig;
+import com.nexusai.application.agent.team.InProcessTeammateTaskRegistry;
+import com.nexusai.application.agent.team.InProcessTeammateTaskState;
+import com.nexusai.application.agent.team.SpawnInProcess;
+import com.nexusai.application.agent.team.TeammateIdentity;
+import com.nexusai.application.agent.team.TeammateMailbox;
 import com.nexusai.application.agent.tool.AgentToolConstants;
 import com.nexusai.application.agent.tool.AgentToolResult;
 import com.nexusai.application.agent.tool.Tool;
@@ -25,9 +31,11 @@ import com.nexusai.application.agent.tool.ToolResult;
 import com.nexusai.application.agent.tool.ToolResultBlockParam;
 import com.nexusai.application.agent.tool.ToolUseBlock;
 import com.nexusai.application.agent.tool.ToolUseContext;
+import com.nexusai.infra.util.SwarmConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -87,6 +95,32 @@ public class ExitPlanModeTool implements Tool {
      */
     @Autowired(required = false)
     private AnalyticsTracker analyticsTracker;
+
+    /** [Fix-Plan] 延迟注入 SpawnInProcess（@Lazy 防止 ToolRegistrationConfig:240 循环依赖），仅经 registry() 定位 teammate。 */
+    @Autowired(required = false)
+    @Lazy
+    private SpawnInProcess spawnInProcess;
+
+    /** [Fix-Plan] 测试缝：直注独立 InProcessTeammateTaskRegistry。 */
+    private volatile InProcessTeammateTaskRegistry taskRegistryOverride;
+
+    /** [Fix-Plan] 测试/非 Spring 场景注入 SpawnInProcess。 */
+    public void setSpawnInProcess(SpawnInProcess spawnInProcess) {
+        this.spawnInProcess = spawnInProcess;
+    }
+
+    /** [Fix-Plan] 测试/非 Spring 场景直注任务注册表。 */
+    public void setTaskRegistryForTest(InProcessTeammateTaskRegistry taskRegistryOverride) {
+        this.taskRegistryOverride = taskRegistryOverride;
+    }
+
+    private InProcessTeammateTaskRegistry resolveTaskRegistry() {
+        InProcessTeammateTaskRegistry override = this.taskRegistryOverride;
+        if (override != null) {
+            return override;
+        }
+        return spawnInProcess != null ? spawnInProcess.registry() : null;
+    }
 
     /** [IMP-T G15] 遥测通道注入（非 Spring 场景 / 测试）。 */
     @Autowired(required = false)
@@ -251,8 +285,9 @@ public class ExitPlanModeTool implements Tool {
         }
         try {
             PlanProvider provider = new PlanProviderImpl(ctx.sessionId());
-            String plan = provider.getPlan(null);
-            String planFilePath = provider.getPlanFilePath(null);
+            String planAgentId = (ctx.teammateIdentity() != null || ctx.agentType() != null) ? ctx.agentId() : null;
+            String plan = provider.getPlan(planAgentId);
+            String planFilePath = provider.getPlanFilePath(planAgentId);
             if (plan == null && planFilePath == null) {
                 return input;
             }
@@ -318,8 +353,14 @@ public class ExitPlanModeTool implements Tool {
             return ValidationResult.fail("1",
                 "You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.");
         }
-        ToolPermissionContext tpc = appStateTpc(ctx);
-        PermissionMode mode = tpc != null ? tpc.mode() : null;
+        PermissionMode mode;
+        if (ctx.teammateIdentity() != null) {
+            // [Fix-Plan] teammate 严格检查该 teammate 自身 mode（绝不读 Leader 共享会话 appStateTpc）
+            mode = resolveTeammatePermissionMode(ctx);
+        } else {
+            ToolPermissionContext tpc = appStateTpc(ctx);
+            mode = tpc != null ? tpc.mode() : null;
+        }
         if (mode != PermissionMode.PLAN) {
             if (log.isDebugEnabled()) {
                 log.debug("[ExitPlanModeTool] validateInput 拒绝: 当前 mode={}（期望 PLAN，CC ExitPlanModeV2Tool.ts:205-217 errorCode 1）", mode);
@@ -381,6 +422,18 @@ public class ExitPlanModeTool implements Tool {
      */
     @Override
     public PermissionResult checkPermissions(JsonNode input, ToolUseContext ctx) {
+        if (ctx != null && ctx.teammateIdentity() != null) {
+            // [Fix-Plan] 对齐 CC ExitPlanModeV2Tool exe=363458450：teammate 直接 Allow，
+            // 严禁弹出修改 Leader SetMode(SESSION) 的权限卡。
+            if (log.isDebugEnabled()) {
+                log.debug("[ExitPlanModeTool] checkPermissions teammate={} 返回 Allow（走 mailbox plan_approval_request）",
+                    ctx.teammateIdentity().agentId());
+            }
+            return new PermissionResult.Allow(
+                input != null ? input : JsonNodeFactory.instance.objectNode(),
+                new PermissionDecisionReason.Other("In-process teammate ExitPlanMode submits plan_approval_request"),
+                ctx.toolUseId(), false, null, List.of());
+        }
         if (log.isDebugEnabled()) {
             log.debug("[ExitPlanModeTool] checkPermissions 返回 Ask('Exit plan mode?')（CC ExitPlanModeV2Tool.ts:234-238）");
         }
@@ -410,9 +463,10 @@ public class ExitPlanModeTool implements Tool {
                 "ExitPlanMode is unavailable for cross-session (peer) turns: a peer may not restore or change "
                     + "this session's permission mode.");
         }
+        TeammateIdentity teammateId = ctx.teammateIdentity();
         // CC :244 isAgent = !!context.agentId；Java agentId 恒 UUID 兜底（ToolUseContext:276-278）→
-        // 用 agentType()!=null 判定子 agent（SubagentExecutor:945 设，派生链透传）
-        boolean isAgent = ctx.agentType() != null;
+        // 用 agentType()!=null 或 teammateIdentity()!=null 判定子 agent（SubagentExecutor:945 设，派生链透传）
+        boolean isAgent = ctx.agentType() != null || teammateId != null;
 
         // CC :246-253 filePath/inputPlan/plan —— 接线 PlanProvider 磁盘（对齐 ExitPlanModeV2Tool.ts:246-261）：
         //   filePath = getPlanFilePath(agentId)（主会话 context.agentId 为 undefined → 传 null 得 {slug}.md）
@@ -428,6 +482,12 @@ public class ExitPlanModeTool implements Tool {
         String plan = inputPlan != null ? inputPlan : planProvider.getPlan(planAgentId);
         if (inputPlan != null && filePath != null) {
             writePlanFile(filePath, inputPlan);
+        }
+
+        // [Fix-Plan] Teammate 计划审批提交分支（对齐 CC ExitPlanModeV2Tool exe=363460717）：
+        // 严禁落入下方 Leader sessions.session_permission_rules 或 Leader appState 修改。
+        if (teammateId != null) {
+            return executeTeammatePlanApproval(call, ctx, teammateId, filePath, plan);
         }
 
         // [plan-approval] 退出后的恢复模式写回会话列（跨 send）：只在「审批没替我们切模式」时做；
@@ -499,6 +559,94 @@ public class ExitPlanModeTool implements Tool {
             ctx.sessionId(), isAgent, inputPlan != null,
             appStateTpc(ctx) != null ? appStateTpc(ctx).mode() : null);
         return ToolResult.successWithStructuredOutput(call.id(), summary, structuredOutput);
+    }
+
+    /**
+     * [Fix-Plan] 解析 teammate 自身权限模式（优先同会话 taskState.permissionMode，兜底 ctx.permissionMode；绝不读 Leader appState）。
+     */
+    private PermissionMode resolveTeammatePermissionMode(ToolUseContext ctx) {
+        TeammateIdentity id = ctx.teammateIdentity();
+        InProcessTeammateTaskRegistry registry = resolveTaskRegistry();
+        if (registry != null && id != null && ctx.sessionId() != null && !ctx.sessionId().isBlank()) {
+            java.util.Optional<AutonomousAgentLoop> loopOpt =
+                registry.findByOwnerSessionAndAgentId(ctx.sessionId(), id.agentId());
+            if (loopOpt.isPresent()) {
+                InProcessTeammateTaskState st = loopOpt.get().taskState();
+                if (st != null && st.permissionMode() != null && !st.permissionMode().isBlank()) {
+                    return PermissionMode.fromString(st.permissionMode().trim());
+                }
+            }
+        }
+        return ctx.permissionMode();
+    }
+
+    /**
+     * [Fix-Plan] Teammate 提交 plan_approval_request 闭环入口（对齐 CC ExitPlanModeV2Tool exe=363460717）：
+     * 写 6 字段 plan_approval_request 至 team-lead 邮箱（4 参带 ownerSessionId）→ 写失败直接报错不置 pending →
+     * 写成功仅改目标 teammate 自身 taskState（绝不碰 Leader 会话模式或 sessionMapper）。
+     */
+    private AgentToolResult executeTeammatePlanApproval(ToolUseBlock call, ToolUseContext ctx,
+                                                        TeammateIdentity teammateId,
+                                                        String filePath, String plan) {
+        PermissionMode teammateMode = resolveTeammatePermissionMode(ctx);
+        if (!teammateId.planModeRequired() && teammateMode != PermissionMode.PLAN) {
+            return ToolResult.error(call.id(),
+                "You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.");
+        }
+        if (plan == null || plan.isBlank()) {
+            return ToolResult.error(call.id(),
+                "No plan file found at " + filePath + ". Please write your plan to this file before calling ExitPlanMode.");
+        }
+        InProcessTeammateTaskRegistry registry = resolveTaskRegistry();
+        java.util.Optional<AutonomousAgentLoop> loopOpt = (registry != null)
+            ? registry.findByOwnerSessionAndAgentId(ctx.sessionId(), teammateId.agentId())
+            : java.util.Optional.empty();
+        if (loopOpt.isEmpty()) {
+            return ToolResult.error(call.id(),
+                "Cannot submit plan for approval: active teammate task not found for " + teammateId.agentId());
+        }
+        String agentName = teammateId.agentName();
+        String teamName = teammateId.teamName();
+        if (agentName == null || agentName.isBlank() || teamName == null || teamName.isBlank()) {
+            return ToolResult.error(call.id(), "Cannot submit plan for approval: missing teammate name or team name.");
+        }
+        String requestId = "plan_approval-" + System.currentTimeMillis() + "@" + agentName;
+        String nowIso = TeammateMailbox.isoNow();
+        TeammateMailbox.PlanApprovalRequestMessage reqMsg = new TeammateMailbox.PlanApprovalRequestMessage(
+            "plan_approval_request", agentName, nowIso, filePath != null ? filePath : "", plan, requestId);
+        java.util.Optional<String> written = TeammateMailbox.writeToMailboxReturningId(
+            SwarmConstants.TEAM_LEAD_NAME,
+            new TeammateMailbox.TeammateMessage(
+                agentName, TeammateMailbox.toCompactJson(reqMsg), nowIso, false, teammateId.color(), null),
+            teamName,
+            ctx.sessionId());
+        if (written.isEmpty()) {
+            log.warn("[ExitPlanModeTool] teammate {} 写 plan_approval_request 到 team-lead 邮箱失败（不置 pending）",
+                teammateId.agentId());
+            return ToolResult.error(call.id(),
+                "Failed to write the plan approval request to the lead's inbox — plan not submitted; try again");
+        }
+        String planDigest = TeammateMailbox.planDigestSha256(plan);
+        loopOpt.get().markAwaitingPlanApproval(requestId, planDigest);
+
+        Map<String, Object> structuredOutput = new LinkedHashMap<>();
+        structuredOutput.put("plan", plan);
+        structuredOutput.put("isAgent", true);
+        structuredOutput.put("filePath", filePath);
+        structuredOutput.put("awaitingLeaderApproval", true);
+        structuredOutput.put("requestId", requestId);
+        String summary = awaitingLeaderApprovalEcho(requestId, filePath);
+        log.info("[ExitPlanModeTool] teammate={} 已提交 plan_approval_request={} 至 team-lead 邮箱（保持 plan 模式等待审批）",
+            teammateId.agentId(), requestId);
+        return ToolResult.successWithStructuredOutput(call.id(), summary, structuredOutput);
+    }
+
+    static String awaitingLeaderApprovalEcho(String requestId, String filePath) {
+        String pathNote = (filePath != null && !filePath.isBlank())
+            ? " Your plan file is at: " + filePath + "." : "";
+        return "Your plan has been submitted to the team lead for approval (requestId: "
+            + requestId + ")." + pathNote
+            + " You are still in plan mode. Wait for the team lead's response before implementing changes.";
     }
 
     /**
@@ -662,6 +810,16 @@ public class ExitPlanModeTool implements Tool {
             return new ToolResultBlockParam(toolUseId, "tool_result", errorContent, true);
         }
         Map<String, Object> so = ToolResult.presentationMeta(tr);
+        if (Boolean.TRUE.equals(so.get("awaitingLeaderApproval"))) {
+            String requestId = so.get("requestId") instanceof String s ? s : "";
+            String filePath = so.get("filePath") instanceof String s ? s : null;
+            String awaitingContent = awaitingLeaderApprovalEcho(requestId, filePath);
+            if (log.isDebugEnabled()) {
+                log.debug("[ExitPlanModeTool] mapToToolResultBlockParam: awaitingLeaderApproval=true requestId={}",
+                    requestId);
+            }
+            return new ToolResultBlockParam(toolUseId, "tool_result", awaitingContent, false);
+        }
         String plan = so.get("plan") instanceof String s ? s : null;
         boolean isAgent = Boolean.TRUE.equals(so.get("isAgent"));
         boolean hasTaskTool = Boolean.TRUE.equals(so.get("hasTaskTool"));

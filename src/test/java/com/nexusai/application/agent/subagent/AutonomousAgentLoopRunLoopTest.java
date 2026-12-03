@@ -115,9 +115,8 @@ class AutonomousAgentLoopRunLoopTest {
         assertThat(loop.waitForNextPromptOrShutdown().from()).isEqualTo("bob");
         assertThat(loop.waitForNextPromptOrShutdown().from()).isEqualTo("carol");
 
-        // 已消费消息全部标已读，不会被重复投递
-        assertThat(TeammateMailbox.readMailbox("alice", "research-team"))
-            .allMatch(TeammateMailbox.TeammateMessage::read);
+        // 已消费消息全部删除清空，不会被重复投递
+        assertThat(TeammateMailbox.readMailbox("alice", "research-team")).isEmpty();
     }
 
     @Test
@@ -203,11 +202,11 @@ class AutonomousAgentLoopRunLoopTest {
 
         List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox("alice", "research-team");
         assertThat(all).filteredOn(m -> "real plain instruction".equals(m.text()))
-            .singleElement()
-            .extracting(TeammateMailbox.TeammateMessage::read)
-            .isEqualTo(true);
-        assertThat(all).filteredOn(m -> !"real plain instruction".equals(m.text()))
-            .as("结构化协议帧不得被普通消息轮询提前标已读")
+            .as("已消费的普通消息应从磁盘删除")
+            .isEmpty();
+        assertThat(all)
+            .as("结构化协议帧不得被普通消息轮询提前消费或删除")
+            .hasSize(9)
             .allMatch(m -> !m.read());
     }
 

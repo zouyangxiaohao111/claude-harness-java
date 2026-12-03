@@ -26,6 +26,9 @@ interface TierDef {
   field: keyof AppSettings
   /** 后端当前版本是否真的消费这个档位（false = 只写不读） */
   active: boolean
+  /** [V340] 该档位只接受指定类型的模型（右侧候选过滤 + 后端 400 类型门双兜底）。
+   *  向量/重排两档专用：⛔ 对话模型不能绑过来。 */
+  modelType?: 'embedding' | 'rerank'
 }
 
 const TIERS: TierDef[] = [
@@ -40,6 +43,9 @@ const TIERS: TierDef[] = [
   { role: 'asr', label: 'ASR', glyph: '◔', desc: '语音转文字', field: 'asrModelName', active: false },
   { role: 'fallback', label: '降级模型', glyph: '⇄', desc: '主模型失败时自动降级', field: 'fallbackModelName', active: true },
   { role: 'classifier', label: '权限分类器', glyph: '◬', desc: 'auto 权限模式分类器用模型；留空用主循环模型', field: 'classifierModel', active: true },
+  // [V340 模型档位 · 向量/重排] 知识库检索专用两档（类型过滤=仅对应 type 的模型；⛔ 一键配置不覆盖）
+  { role: 'embedding', label: '向量模型', glyph: '⊞', desc: '知识库向量化 · embedding（只可选 type=embedding 的模型）', field: 'embeddingModelName', active: true, modelType: 'embedding' },
+  { role: 'rerank', label: '重排模型', glyph: '⇅', desc: '检索精排 · rerank（只可选 type=rerank 的模型；留空回 kb_config/自动选用）', field: 'rerankModelName', active: true, modelType: 'rerank' },
 ]
 
 /** L4b 首启引导：仅给向导讲解/绑定涉及的 5 张档位卡挂 data-tour 标记（主/最强/快速/弱/子代理） */
@@ -52,11 +58,15 @@ const ROLE_TOUR: Partial<Record<ModelTierRole, string>> = {
 }
 
 /**
- * 「一键配置到所有档位」覆盖的档位：(全部 − TTS/ASR)。
+ * 「一键配置到所有档位」覆盖的档位：(全部 − TTS/ASR − 向量/重排)。
  *
  * <p><b>为什么排除 TTS / ASR</b>：这两个档位是**专用语音模型**（语音合成 / 语音转文字），
  * 把通用对话模型一键绑过去只会得到一个配错的档位 —— 用户明确要求不参与。
  * 与其让用户事后逐个清掉，不如一开始就不写它们。
+ *
+ * <p><b>[V340] 为什么排除 向量(embedding) / 重排(rerank)</b>：知识库检索专用模型，
+ * 把对话模型批量灌进去 = 检索直接不可用（后端类型门会 400，前端这里先行不写）。
+ * 两档只能手工单选对应 type 的模型（右侧候选已按类型过滤）。
  *
  * <p>导出给「提供商」面板（{@code ProvidersPanel} 模型行 ⋯ 菜单的「配置到所有档位」）复用：
  * 一键配置的档位范围只此一份，⛔ 别在别处再抄一份清单。
@@ -64,7 +74,6 @@ const ROLE_TOUR: Partial<Record<ModelTierRole, string>> = {
 export const APPLY_ALL_ROLES: ModelTierRole[] = [
   'main', 'strong', 'fast', 'subagent', 'weak', 'medium', 'multimodal', 'fallback', 'classifier',
 ]
-
 /**
  * 「一键配置到全部档位」要写的 settings 字段名（与 {@link APPLY_ALL_ROLES} 同序）。
  *
@@ -167,21 +176,24 @@ export function ModelSettingsPanel({ providers, settings, onBindTier, onBindAllT
     return map
   }, [settings])
 
-  /** 可选模型（enabled provider + enabled 对话类模型；禁用模型不列 —— 后端只认 enabled 模型）。 */
+  /** 可选模型（enabled provider + enabled 模型；档位带 modelType 时仅列该类型 ——
+   *  [V340] 向量/重排两档只列 embedding/rerank 模型，⛔ 对话模型混入）。 */
   const modelGroups = useMemo(() => {
     const q = search.trim().toLowerCase()
+    const wantType = currentTier.modelType
     const out: { provider: Provider; models: Provider['models'] }[] = []
     for (const p of providers) {
       if (!p.enabled) continue
       const models = p.models.filter((m) => {
         if (!m.enabled) return false
+        if (wantType && m.type !== wantType) return false
         if (!q) return true
         return m.name.toLowerCase().includes(q) || (m.desc ?? '').toLowerCase().includes(q)
       })
       if (models.length > 0) out.push({ provider: p, models })
     }
     return out
-  }, [providers, search])
+  }, [providers, search, currentTier])
 
   const bind = (providerName: string, modelName: string) => {
     const fullName = `${providerName}/${modelName}`
@@ -232,7 +244,7 @@ export function ModelSettingsPanel({ providers, settings, onBindTier, onBindAllT
             点左边档位 → 右边点模型即绑定
             {configuredTiers.length > 0 && ` · 已配置 ${configuredTiers.length}/${TIERS.length}`}
           </div>
-          <div className="ms-head-tip">悬停模型行可「一键配置」到全部档位（不含 TTS / ASR）</div>
+          <div className="ms-head-tip">悬停模型行可「一键配置」到全部档位（不含 TTS / ASR / 向量 / 重排）</div>
         </div>
         {configuredTiers.length > 0 && (
           <button

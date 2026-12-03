@@ -60,8 +60,15 @@ public record InProcessTeammateTaskState(
      * （types.ts:47 progress?: AgentProgress → LocalAgentTask.tsx:110-131）。
      * 本仓只对齐「活动摘要」这一子集：toolUseCount/tokenCount 不在此承载（由 AgentProgressTracker 管）。
      */
-    List<com.nexusai.application.agent.tasks.MainSessionTaskState.ToolActivity> recentActivities
+    List<com.nexusai.application.agent.tasks.MainSessionTaskState.ToolActivity> recentActivities,
+    /** [Fix-Plan] 挂起的计划审批运行时绑定态（仅内存 runtime-only，不落盘；对齐 CC exe=363445381）。 */
+    PendingPlanApproval pendingPlanApproval,
+    /** [Fix-Plan] 是否由人工按住停留在 plan（默认 false；对齐 CC exe=392336980）。 */
+    boolean planHeldAfterSpawn
 ) {
+    /** [Fix-Plan] 运行时挂起计划审批绑定载体 · 对齐 CC PendingPlanApproval（仅内存，不落盘）。 */
+    public record PendingPlanApproval(String requestId, boolean answered, String planDigest) {}
+
     /** W8-02 REWORK: 带 error 的新副本 · 对齐 CC failed 转换 error: errorMessage（inProcessRunner.ts:1490）。 */
     public InProcessTeammateTaskState withError(String newError) {
         return new InProcessTeammateTaskState(
@@ -69,7 +76,7 @@ public record InProcessTeammateTaskState(
             newError, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
             shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
             abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
-            recentActivities);
+            recentActivities, pendingPlanApproval, planHeldAfterSpawn);
     }
 
     /** W8-02 REWORK: 带 isIdle 的新副本 · 对齐 CC failed 转换 isIdle:true（inProcessRunner.ts:1491）。 */
@@ -79,7 +86,7 @@ public record InProcessTeammateTaskState(
             error, messages, inProgressToolUseIDs, pendingUserMessages, newIsIdle,
             shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
             abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
-            recentActivities);
+            recentActivities, pendingPlanApproval, planHeldAfterSpawn);
     }
 
     /** W8-02 REWORK (GAP-6): 带 currentWorkAbortController 的新副本 · 对齐 CC inProcessRunner.ts:1059-1063
@@ -91,7 +98,7 @@ public record InProcessTeammateTaskState(
             error, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
             shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
             abortController, newCurrentWorkAbortController, unregisterCleanup, onIdleCallbacks,
-            recentActivities);
+            recentActivities, pendingPlanApproval, planHeldAfterSpawn);
     }
 
     /** 带最近活动列表的新副本 · 对齐 CC progress.recentActivities 更新（LocalAgentTask.tsx:110-131）。 */
@@ -102,12 +109,73 @@ public record InProcessTeammateTaskState(
             error, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
             shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
             abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
-            newRecentActivities == null ? List.of() : List.copyOf(newRecentActivities));
+            newRecentActivities == null ? List.of() : List.copyOf(newRecentActivities),
+            pendingPlanApproval, planHeldAfterSpawn);
+    }
+
+    /** [Fix-Plan] 更新挂起计划审批态，同步维护 awaitingPlanApproval（对齐 CC U() exe=363445381）。 */
+    public InProcessTeammateTaskState withPendingPlanApproval(PendingPlanApproval newPendingPlanApproval) {
+        boolean awaiting = newPendingPlanApproval != null && !newPendingPlanApproval.answered();
+        return new InProcessTeammateTaskState(
+            taskId, identity, prompt, model, awaiting, permissionMode,
+            error, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
+            shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
+            abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
+            recentActivities, newPendingPlanApproval, planHeldAfterSpawn);
+    }
+
+    /** [Fix-Plan] 更新本成员 permissionMode（保留挂起计划审批与 held 标志）。 */
+    public InProcessTeammateTaskState withPermissionMode(String newPermissionMode) {
+        return new InProcessTeammateTaskState(
+            taskId, identity, prompt, model, awaitingPlanApproval, newPermissionMode,
+            error, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
+            shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
+            abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
+            recentActivities, pendingPlanApproval, planHeldAfterSpawn);
+    }
+
+    /** [Fix-Plan] 计划审批通过原子转换：清 awaiting/pending/planHeldAfterSpawn 并切换 permissionMode（对齐 CC LAl）。 */
+    public InProcessTeammateTaskState withPlanApproved(String newPermissionMode) {
+        return new InProcessTeammateTaskState(
+            taskId, identity, prompt, model, false, newPermissionMode,
+            error, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
+            shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
+            abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
+            recentActivities, null, false);
+    }
+
+    /** [Fix-Plan] 更新 planHeldAfterSpawn 标志（保留全部 20 个其它字段）。 */
+    public InProcessTeammateTaskState withPlanHeldAfterSpawn(boolean newPlanHeldAfterSpawn) {
+        return new InProcessTeammateTaskState(
+            taskId, identity, prompt, model, awaitingPlanApproval, permissionMode,
+            error, messages, inProgressToolUseIDs, pendingUserMessages, isIdle,
+            shutdownRequested, lastReportedToolCount, lastReportedTokenCount,
+            abortController, currentWorkAbortController, unregisterCleanup, onIdleCallbacks,
+            recentActivities, pendingPlanApproval, newPlanHeldAfterSpawn);
     }
 
     /**
-     * 18 参便利构造器（新增 {@code recentActivities} 之前的形态）· 活动列表默认空。
-     * 保留给既有构造点/测试，避免因新增活动摘要字段而全量改动调用方。
+     * 19 参初始构造器（仅用于真实初始化点，runtime-only 字段默认 pendingPlanApproval=null、planHeldAfterSpawn=false）。
+     */
+    public InProcessTeammateTaskState(
+            String taskId, TeammateIdentity identity, String prompt, String model,
+            boolean awaitingPlanApproval, String permissionMode, String error,
+            List<String> messages, Set<String> inProgressToolUseIDs, List<String> pendingUserMessages,
+            boolean isIdle, boolean shutdownRequested, int lastReportedToolCount, int lastReportedTokenCount,
+            AbortControllerFactory.AbortControllerRef abortController,
+            AbortControllerFactory.AbortControllerRef currentWorkAbortController,
+            Runnable unregisterCleanup, List<Runnable> onIdleCallbacks,
+            List<com.nexusai.application.agent.tasks.MainSessionTaskState.ToolActivity> recentActivities) {
+        this(taskId, identity, prompt, model, awaitingPlanApproval, permissionMode, error,
+                messages, inProgressToolUseIDs, pendingUserMessages, isIdle, shutdownRequested,
+                lastReportedToolCount, lastReportedTokenCount, abortController,
+                currentWorkAbortController, unregisterCleanup, onIdleCallbacks, recentActivities,
+                null, false);
+    }
+
+    /**
+     * 18 参便利构造器（新增 {@code recentActivities} 之前的形态）· 活动列表默认空、runtime plan 字段默认 null/false。
+     * 仅保留给既有初始构造点/测试，内部所有 copy/wither 均显式走 21 参规范构造器。
      */
     public InProcessTeammateTaskState(
             String taskId, TeammateIdentity identity, String prompt, String model,
@@ -120,6 +188,7 @@ public record InProcessTeammateTaskState(
         this(taskId, identity, prompt, model, awaitingPlanApproval, permissionMode, error,
                 messages, inProgressToolUseIDs, pendingUserMessages, isIdle, shutdownRequested,
                 lastReportedToolCount, lastReportedTokenCount, abortController,
-                currentWorkAbortController, unregisterCleanup, onIdleCallbacks, List.of());
+                currentWorkAbortController, unregisterCleanup, onIdleCallbacks, List.of(),
+                null, false);
     }
 }

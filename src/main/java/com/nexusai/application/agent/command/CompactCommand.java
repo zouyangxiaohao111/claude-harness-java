@@ -14,6 +14,7 @@ import com.nexusai.application.agent.compact.MicroCompactor;
 import com.nexusai.application.agent.compact.PostCompactCleanup;
 import com.nexusai.application.agent.compact.SqliteBusyRetry;
 import com.nexusai.application.agent.compact.PostCompactionState;
+import com.nexusai.application.agent.compact.PreCompactBlockedException;
 import com.nexusai.application.agent.compact.ReactiveCompactor;
 import com.nexusai.application.agent.compact.fork.CacheSafeParams;
 import com.nexusai.application.agent.compact.fork.CacheSharingParamsBuilder;
@@ -369,11 +370,15 @@ public final class CompactCommand {
                 // [批 5a] 无需清槽：fork 参数随 ccCtx 引用生命周期回收（原 CacheSafeParamsHolder.clear()）。
             }
         } catch (Exception error) {
-            // ── 8. 错误翻译四分支（compact.ts:125-135）──
+            // ── 8. 错误翻译分支（compact.ts:125-135 + CC 2.1.334 exe=373008935 Qse）──
             if (ctx.abortController() != null && ctx.abortController().isCancelled()) {
                 // aborted → 'Compaction canceled.'（compact.ts:126-127）
                 log.warn("[CompactCommand] 压缩被用户取消: {}", error.toString());
                 throw new IllegalArgumentException(ERROR_COMPACTION_CANCELED);
+            } else if (error instanceof PreCompactBlockedException) {
+                // PreCompact hook 阻断 → 原样消息（不套 'Error during compaction: '，CC exe=373008935）
+                log.warn("[CompactCommand] 压缩被 PreCompact hook 阻断: {}", error.getMessage());
+                throw new IllegalArgumentException(error.getMessage(), error);
             } else if (hasExactErrorMessage(error, CompactConstants.ERROR_MESSAGE_NOT_ENOUGH_MESSAGES)) {
                 // NOT_ENOUGH → 原样（compact.ts:128-129）
                 throw new IllegalArgumentException(CompactConstants.ERROR_MESSAGE_NOT_ENOUGH_MESSAGES);
@@ -563,6 +568,7 @@ public final class CompactCommand {
                 log.debug("[CompactCommand] reactive 并发构建完成: hooksResult={} cacheSafeParams={} "
                     + "· CC compact.ts:159-165 Promise.all", hookResult, cacheSafeParams != null);
             }
+            CompactConversation.throwIfPreCompactBlocked(hookResult, ccCtx, false);
             String mergedInstructions = CompactConversation.mergeHookInstructions(
                 customInstructions, hookResult.newCustomInstructions());
 

@@ -135,6 +135,13 @@ public class SettingsRecord {
     private String multimodalModelName;
     private String ttsModelName;
     private String asrModelName;
+    // [V340 模型档位 · 向量/重排] 知识库检索专用模型档位（V340 建列
+    //   embedding_model_name / rerank_model_name；存全名/裸名，可空）。
+    //   消费链：KbConfigService.readEmbeddingModelId/readRerankModelId ——
+    //   档位(本二列) → kb_config 显式值 → autoPick(同类型首个启用模型)。
+    //   ⛔ 一键配置（APPLY_ALL）不覆盖这两档（专用模型，误绑 = 检索不可用）。
+    private String embeddingModelName;
+    private String rerankModelName;
     // [C-05] auto 记忆目录路径（V34 建列 auto_memory_directory；OPD-CM5-C-05 拍板）
     //   autoMemoryDirectory 存 DB setting，前端"模型配置页-环境配置"可配置，对齐 CC 给默认值
     //   （未配置 null → AutoMemPaths per-project 默认计算）。读链 AutoMemPaths.
@@ -421,6 +428,11 @@ public class SettingsRecord {
     public void setTtsModelName(String ttsModelName) { this.ttsModelName = ttsModelName; }
     public String getAsrModelName() { return asrModelName; }
     public void setAsrModelName(String asrModelName) { this.asrModelName = asrModelName; }
+    // [V340 模型档位 · 向量/重排] embedding_model_name / rerank_model_name ↔ camelCase（MyBatis-Flex 映射）
+    public String getEmbeddingModelName() { return embeddingModelName; }
+    public void setEmbeddingModelName(String embeddingModelName) { this.embeddingModelName = embeddingModelName; }
+    public String getRerankModelName() { return rerankModelName; }
+    public void setRerankModelName(String rerankModelName) { this.rerankModelName = rerankModelName; }
     public String getAutoMemoryDirectory() { return autoMemoryDirectory; }
     public void setAutoMemoryDirectory(String autoMemoryDirectory) { this.autoMemoryDirectory = autoMemoryDirectory; }
     public Boolean getAutoMemoryEnabled() { return autoMemoryEnabled; }

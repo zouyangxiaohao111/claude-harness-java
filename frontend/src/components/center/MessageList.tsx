@@ -1217,6 +1217,28 @@ function CompactSummaryCard({ msg, highlighted }: { msg: ChatMessageDto; highlig
  * 后端把这类行 append 在当轮尾部（seq 单调）⇒ 它们天然落在消息末尾，不再被收进该轮折叠区。
  * ⛔ 不进用户气泡、不新开轮次。
  */
+/** [cron-visible] 定时任务区间头：开始条（❋ + 任务名 / 开始时间）。 */
+function CronRangeHead({ msg, state }: { msg: ChatMessageDto; state: string }) {
+  return (
+    <div className={`cron-range-head cron-${state}`} data-msg-id={msg.id}>
+      <span className="cr-icon" aria-hidden="true">❋</span>
+      <span className="cr-title">{msg.content || '定时任务 · 开始'}</span>
+      <span className="cr-pulse" aria-hidden="true" />
+    </div>
+  )
+}
+
+/** [cron-visible] 定时任务区间尾：结束条（完成 / 失败 / 取消 / 运行中）。 */
+function CronRangeFoot({ msg, state }: { msg?: ChatMessageDto; state: string }) {
+  const icon = state === 'failed' ? '✕' : state === 'cancelled' ? '⏹' : state === 'running' ? '◌' : '✓'
+  return (
+    <div className={`cron-range-foot cron-${state}`} data-msg-id={msg?.id}>
+      <span className="cr-icon" aria-hidden="true">{icon}</span>
+      <span className="cr-text">{msg?.content ?? '定时任务 · 运行中…'}</span>
+    </div>
+  )
+}
+
 function SystemInjectedRow({ msg }: { msg: ChatMessageDto }) {
   const [open, setOpen] = useState(false)
   const raw = (msg.content ?? '').trim()
@@ -1709,6 +1731,10 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
   const isCompactSummary = msg.role === 'user' && msg.isCompactSummary === true
   // CRON · scheduled_task_fire：定时任务触发系统通知（对齐 CC SystemTextMessage.tsx:137 「❋ 任务执行中」）
   const isScheduledFire = msg.role === 'system' && msg.subtype === 'scheduled_task_fire'
+  // [cron-visible] 定时任务结束条（窗口截断 / 无开始锚时的兜底渲染；正常由 CronRangeFoot 渲染）
+  const isScheduledEnd = msg.role === 'system'
+    && (msg.subtype === 'scheduled_task_done' || msg.subtype === 'scheduled_task_failed'
+        || msg.subtype === 'scheduled_task_cancelled')
   // 裁剪/压缩边界消息（role=system + subtype 分界线标记）：compact_boundary 自动/手动压缩分界、
   //   microcompact_boundary 微压缩、snip_boundary snip 裁剪分界；snip_marker 为 snip 内部标记（不渲染）。
   //   渲染为居中「裁剪标记条」（对齐 CC SystemTextMessage / AttachmentMessage 边界视觉：居中 muted + 分隔线）
@@ -2812,6 +2838,10 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
           <span className="sn-icon">❋</span>
           <span className="sn-text">{msg.content || '定时任务已触发，正在执行'}</span>
         </div>
+      ) : isScheduledEnd ? (
+        <CronRangeFoot msg={msg}
+          state={msg.subtype === 'scheduled_task_failed' ? 'failed'
+            : msg.subtype === 'scheduled_task_cancelled' ? 'cancelled' : 'done'} />
       ) : (
         <>
           <div className="body">
@@ -4291,6 +4321,68 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
     () => (foldedSet.size === 0 ? flatRows : flatRows.filter((r) => !foldedSet.has(r.turnKey))),
     [flatRows, foldedSet],
   )
+  /**
+   * [cron-visible] 定时任务区间：把 scheduled_task_fire → done/failed/cancelled 之间的行
+   * 视觉上收进一个带框容器（首尾圆角 + 中段连续边线）。
+   *
+   * <p><b>WHY 只标注、不改渲染分组</b>：MessageList 的行渲染与折叠 / 轮键 / 流式序号强耦合，
+   * 把 map 回调抽成独立函数再分组会动到核心渲染路径；这里只预计算每行的区间角色
+   * （head/body/foot），渲染结构不变，风险最小。
+   *
+   * <p>窗口截断兜底：只有 foot 没有 head（开始行已滑出加载窗口）→ 不标 foot，走原行渲染；
+   * 只有 head 没有 foot（进行中 / 结束行尚未到达）→ open=true，渲染末尾「运行中」尾条。
+   */
+  // [cron-fold] 定时任务区间跟随所属轮的「已完成」折叠态，不单独做折叠行。
+  const cronRange = useMemo(() => {
+    const info = new Map<string, { role: 'head' | 'body' | 'foot'; state: string; headKey: string }>()
+    const ranges: { headKey: string; turnKey: string; bodyIds: string[]; lastBodyKey: string | null }[] = []
+    let active: { headKey: string; turnKey: string; bodyIds: string[]; lastBodyKey: string | null } | null = null
+    const lastBodyKeyByHead = new Map<string, string>()
+    for (const row of visibleRows) {
+      const sub = row.kind === 'msg' ? row.m.subtype : null
+      if (sub === 'scheduled_task_fire') {
+        active = { headKey: row.key, turnKey: row.turnKey, bodyIds: [], lastBodyKey: null }
+        ranges.push(active)
+        info.set(row.key, { role: 'head', state: 'running', headKey: row.key })
+        continue
+      }
+      if (sub === 'scheduled_task_done' || sub === 'scheduled_task_failed'
+          || sub === 'scheduled_task_cancelled') {
+        if (active != null) {
+          const state = sub === 'scheduled_task_done' ? 'done'
+            : sub === 'scheduled_task_failed' ? 'failed' : 'cancelled'
+          info.set(row.key, { role: 'foot', state, headKey: active.headKey })
+          if (active.lastBodyKey != null) lastBodyKeyByHead.set(active.headKey, active.lastBodyKey)
+          active = null
+        }
+        continue
+      }
+      if (active != null) {
+        info.set(row.key, { role: 'body', state: 'running', headKey: active.headKey })
+        active.lastBodyKey = row.key
+        if (row.kind === 'msg' && row.m.id) active.bodyIds.push(row.m.id)
+      }
+    }
+    // [cron-fold] 同一轮内只展示**最后一个**定时任务框；更早的区间收进该轮「已完成」。
+    //   非最后区间的 assistant 正文按中间过程处理（进折叠区），最后区间正文留在框里。
+    const lastHeadByTurn = new Map<string, string>()
+    for (const r of ranges) lastHeadByTurn.set(r.turnKey, r.headKey)
+    const nonLatestBodyIds = new Set<string>()
+    for (const r of ranges) {
+      if (lastHeadByTurn.get(r.turnKey) !== r.headKey) {
+        for (const id of r.bodyIds) nonLatestBodyIds.add(id)
+      }
+    }
+    // [cron-footer] 定时任务框的整轮 footer（产物/变更/来源/消耗）不放进框内：
+    //   区间闭合且有最后一条 body 时，把该 body 的 footer 移到区间尾条之后渲染。
+    const footerMovedBodyKeys = new Set<string>()
+    for (const r of ranges) {
+      const k = lastBodyKeyByHead.get(r.headKey)
+      if (k != null) footerMovedBodyKeys.add(k)
+    }
+    return { info, lastHeadByTurn, nonLatestBodyIds, lastBodyKeyByHead, footerMovedBodyKeys,
+      open: active != null }
+  }, [visibleRows])
   const expandFoldedTurns = useCallback(() => {
     setRevealedFoldKeys((prev) => new Set([...prev, ...foldedTurnKeys]))
   }, [foldedTurnKeys])
@@ -4396,6 +4488,25 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
     return set
   }, [flatRows])
   /**
+   * [cron-fold] 该轮是否含定时任务区间（scheduled_task_fire/done/failed/cancelled）。
+   *
+   * <p>只用于「折叠入口存在性」：定时任务区间收起态跟随轮折叠（不渲染），若该轮只有
+   * cron 区间、没有思考/工具，必须由它自己算作「有中间过程」提供「已完成」开关，
+   * 否则区间隐藏后没有入口 = 永久不可见。
+   */
+  const hasCronRowsByTurn = useMemo(() => {
+    const set = new Set<string>()
+    for (const row of flatRows) {
+      if (row.kind !== 'msg') continue
+      const s = row.m.subtype
+      if (s === 'scheduled_task_fire' || s === 'scheduled_task_done'
+          || s === 'scheduled_task_failed' || s === 'scheduled_task_cancelled') {
+        set.add(row.turnKey)
+      }
+    }
+    return set
+  }, [flatRows])
+  /**
    * [peer-message 2026-11-22 用户裁定] 该轮是否含跨会话来信卡（`.msg.peer-message`）。
    *
    * <p>来信卡收起态不渲染（跟随轮折叠态，见渲染循环），与系统注入行同理：该轮若只有来信卡、
@@ -4457,10 +4568,11 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
         || (row.m.toolCalls ?? []).some((t) => !isSendUserMessage(t))
         || hasSystemRowsByTurn.has(row.turnKey)
         || hasPeerMessageRowsByTurn.has(row.turnKey)
+        || hasCronRowsByTurn.has(row.turnKey)
       if (hasInter) map.set(row.turnKey, row.m.id)
     }
     return map
-  }, [flatRows, hasSystemRowsByTurn, hasPeerMessageRowsByTurn])
+  }, [flatRows, hasSystemRowsByTurn, hasPeerMessageRowsByTurn, hasCronRowsByTurn])
   /**
    * 每轮**最后一条 assistant 行**的 id —— 「最终答复」判据。
    *
@@ -4524,9 +4636,12 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
    *  否则 undefined === id 恒 false 会把无锚行的正文全藏掉（实测 3 条无锚 assistant 全部丢正文）。 */
   const isFinalOfTurnFor = useCallback((row: { turnKey: string; m: ChatMessageDto }) => {
     if (row.m.role !== 'assistant') return true
+    // [cron-fold] 非最后一个定时任务区间的正文一律按「中间过程」处理：收起态收进该轮的
+    //   「已完成」折叠区；最后一个区间的正文留在框里（用户要求只展示最后一个定时任务框）。
+    if (row.m.id && cronRange.nonLatestBodyIds.has(row.m.id)) return false
     const finalId = lastAssistantIdByTurn.get(row.turnKey)
     return finalId == null || finalId === row.m.id
-  }, [lastAssistantIdByTurn])
+  }, [lastAssistantIdByTurn, cronRange])
   /**
    * [2026-11-12] 一行在展开态折叠区里占几个「段」。
    *
@@ -4875,6 +4990,70 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
           padding: 5px 10px;
         }
         .system-notice .sn-icon { color: var(--accent); font-size: 13px; line-height: 1; }
+        /* [cron-visible] 定时任务带框容器（开始 → 执行 → 结束）· 首尾圆角 + 中段连续边线 */
+        .cron-range-head {
+          display: flex; align-items: center; gap: 8px;
+          margin: 12px 0 0; padding: 8px 12px;
+          background: var(--accent-soft);
+          border: 1px solid var(--accent-soft-strong);
+          border-left: 3px solid var(--accent);
+          border-bottom: 0;
+          border-radius: 10px 10px 0 0;
+          font-size: 12.5px; color: var(--accent);
+        }
+        .cron-range-head .cr-title {
+          min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600;
+        }
+        .cron-range-head .cr-icon { flex-shrink: 0; font-size: 13px; }
+        .cron-range-head .cr-pulse {
+          flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%;
+          background: var(--running); margin-left: auto;
+          animation: cron-pulse 1.2s ease-in-out infinite;
+        }
+        @keyframes cron-pulse {
+          0%, 100% { opacity: .35; transform: scale(.9); }
+          50% { opacity: 1; transform: scale(1.15); }
+        }
+        .cron-range-body {
+          margin: 0; padding: 2px 12px 4px;
+          background: #fbfcff;
+          border-left: 3px solid var(--accent);
+          border-right: 1px solid var(--accent-soft-strong);
+        }
+        .cron-range-body.cron-done { border-left-color: var(--success); }
+        .cron-range-body.cron-failed { border-left-color: var(--error); }
+        .cron-range-body.cron-cancelled { border-left-color: var(--ink-tertiary); }
+        .cron-range-body .msg { margin: 0; }
+        .cron-range-foot {
+          display: flex; align-items: center; gap: 8px;
+          margin: 0 0 12px; padding: 8px 12px;
+          background: var(--accent-soft);
+          border: 1px solid var(--accent-soft-strong);
+          border-left: 3px solid var(--accent);
+          border-top: 0;
+          border-radius: 0 0 10px 10px;
+          font-size: 12px; color: var(--accent);
+        }
+        .cron-range-foot .cr-icon { flex-shrink: 0; font-size: 12px; }
+        .cron-range-foot .cr-text {
+          min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .cron-range-foot.cron-done {
+          border-color: rgba(93,184,114,.22); border-left-color: var(--success);
+          background: var(--success-soft); color: var(--success-dark);
+        }
+        .cron-range-foot.cron-failed {
+          border-color: rgba(198,69,69,.22); border-left-color: var(--error);
+          background: var(--error-soft); color: var(--error-dark);
+        }
+        .cron-range-foot.cron-cancelled {
+          border-color: var(--hairline-strong); border-left-color: var(--ink-tertiary);
+          background: var(--surface-3); color: var(--ink-subtle);
+        }
+        /* [cron-footer] 整轮统计行放在定时任务框外面（不是卡片的一部分） */
+        .cron-range-footer {
+          margin: -4px 0 12px; padding: 0 4px;
+        }
         /* 覆盖 globals.css 的 .msg .delete-btn 绝对定位，改由 flex 容器排布 */
         .msg .msg-hover-actions .delete-btn { position: static; }
         /* 删除按钮醒目：橙边框/文字 + 淡橙底（危险删除语义 · 对齐项目 accent #0f5fd4） */
@@ -5770,6 +5949,32 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
       {/* 按 userMessageId 分组渲染（消息链锚定 · 对齐 GET /messages 后端出站链）：
           每组 = 一个 flow（user 消息 + 其 assistant/工具流），工具轮挂主气泡下；排队场景顺序正确 */}
       {visibleRows.map((row) => {
+        // [cron-visible] 定时任务开始 / 结束条由区间容器渲染（不渲染原消息行）。
+        const cronRole = row.kind === 'msg' ? cronRange.info.get(row.key) : undefined
+        // [cron-fold] 同一轮内只展示最后一个定时任务框：更早的区间整体收进该轮「已完成」。
+        //   收起态隐藏（展开该轮后全部显示）；保留承载「已完成」状态行的那一条作为入口。
+        const cronIsOlderInTurn = cronRole != null
+          && !turnOpenFor(row.turnKey)
+          && cronRange.lastHeadByTurn.get(row.turnKey) !== cronRole.headKey
+          && firstIntermediateByTurn.has(row.turnKey)
+          && !firstAssistantRowKeys.has(row.key)
+        if (cronIsOlderInTurn) return null
+        if (row.kind === 'msg' && cronRole?.role === 'head') {
+          return <CronRangeHead key={row.key} msg={row.m} state={cronRole.state} />
+        }
+        if (row.kind === 'msg' && cronRole?.role === 'foot') {
+          // [cron-footer] 整轮 footer（产物/变更/来源/消耗）渲染在框外面，不塞进定时任务卡片。
+          const bodyKey = cronRange.lastBodyKeyByHead.get(cronRole.headKey)
+          const footerNode = bodyKey != null ? footerByRowKey.get(bodyKey) : undefined
+          return (
+            <Fragment key={row.key}>
+              <CronRangeFoot msg={row.m} state={cronRole.state} />
+              {footerNode != null && (
+                <div className="cron-range-footer">{footerNode}</div>
+              )}
+            </Fragment>
+          )
+        }
         // [OBS2] 每一行单独包一层错误边界：React 18+ 未捕获的渲染错误会卸载**整棵**子树，
         //   即「一条消息毒」会带走整个消息列表。逐行隔开后，坏的那条只挂自己那一行。
         //   ⛔ 只加这一层壳，不动行内渲染逻辑。
@@ -5857,14 +6062,16 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
             //   累计 156px，把最新内容推下去（用户原话「最新的没拉上去」）。
             && !(useChatStore.getState().snippedIds[row.m.sessionId] ?? []).includes(row.m.id)
           if (rendersNothing) return null
-          return (
+          const rowNode = (
             <ErrorBoundary key={row.key} tag="MessageList.row.msg" compact
               title="这条消息显示失败" hint="其余内容不受影响。">
               <MemoMessage msg={row.m} onDelete={onDelete} onRunHtml={openHtmlPreview} onOpenRefFile={onOpenRefFile} onOpenKbDoc={onOpenKbDoc}
                 onEditResend={onEditResend}
                 onEditingChange={handleEditingChange}
                 onForkTurn={onForkTurn}
-                footer={footerByRowKey.get(row.key)}
+                footer={cronRole?.role === 'body' && cronRange.footerMovedBodyKeys.has(row.key)
+                  ? undefined
+                  : footerByRowKey.get(row.key)}
                 highlighted={row.m.id === highlightedMsgId}
                 processExpanded={turnOpen}
                 collapsedTailKeep={isRunningTurn ? (tailKeepByRowKey.get(row.key) ?? 0) : 0}
@@ -5899,6 +6106,10 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
                 onToggleProcess={toggleTurnProcess} />
             </ErrorBoundary>
           )
+          // [cron-visible] 定时任务区间内的行包进带框容器中段
+          return cronRole?.role === 'body'
+            ? <div key={row.key} className={`cron-range-body cron-${cronRole.state}`}>{rowNode}</div>
+            : rowNode
         }
         if (row.kind === 'err') {
           return (
@@ -5955,6 +6166,9 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
           </ErrorBoundary>
         )
       })}
+      {/* [cron-visible] 进行中：只有开始条、结束条尚未到达 → 补一条「运行中」尾条，
+          让区间在黑盒执行期间也是闭合的（否则容器看起来只有上边框）。 */}
+      {cronRange.open && <CronRangeFoot key="cron-range-running" state="running" />}
       {/* [peer-hold] 待确认 / 已拒绝来信 → 对话流内联卡片（数据来自待收件列表接口，非消息表 heldState）。
           「卡住直到选择」：pending 行会一直留在这里，接受后由 store 移除、拒绝后消失；
           行内失败原因随行保留（⛔ 不弹假成功）。*/}

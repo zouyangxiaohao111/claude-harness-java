@@ -1,5 +1,6 @@
 package com.nexusai.application.agent.subagent;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -312,14 +313,29 @@ public class AgentTranscript {
             Files.createDirectories(path.getParent());
             ObjectNode node;
             try {
-                node = Files.exists(path)
-                    ? (ObjectNode) JSON.readTree(Files.readString(path))
-                    : JSON.createObjectNode();
+                if (Files.exists(path)) {
+                    JsonNode parsed = JSON.readTree(Files.readString(path));
+                    node = (parsed != null && parsed.isObject())
+                        ? (ObjectNode) parsed
+                        : JSON.createObjectNode();
+                } else {
+                    node = JSON.createObjectNode();
+                }
             } catch (Exception corrupt) {
                 // 坏 JSON：按旧行为当作"无 meta"重建，而不是让 spawn 因 sidecar 坏了失败。
                 node = JSON.createObjectNode();
             }
-            node.put("agentType", metadata.agentType());
+            // [fix-resume] teammate sidecar（taskKind 非空）若已有自定义 agentType，
+            //   不得被每轮 SubagentExecutor 的默认 "general-purpose" 覆盖。
+            String existingTaskKind = textOrNull(node, "taskKind");
+            String existingAgentType = textOrNull(node, "agentType");
+            boolean preserveCustomTeammateType = existingTaskKind != null && !existingTaskKind.isBlank()
+                && existingAgentType != null && !existingAgentType.isBlank()
+                && (metadata.agentType() == null || metadata.agentType().isBlank()
+                    || "general-purpose".equals(metadata.agentType()));
+            if (!preserveCustomTeammateType) {
+                node.put("agentType", metadata.agentType());
+            }
             putOrRemove(node, "worktreePath", metadata.worktreePath());
             putOrRemove(node, "description", metadata.description());
             putOrRemove(node, "cwd", metadata.cwd());
@@ -523,64 +539,133 @@ public class AgentTranscript {
             return MetadataState.MISSING;
         }
         try {
-            JSON.readTree(Files.readString(path));
-            return MetadataState.OK;
+            JsonNode parsed = JSON.readTree(Files.readString(path));
+            return parsed != null && parsed.isObject() ? MetadataState.OK : MetadataState.UNREADABLE;
         } catch (Exception e) {
             return MetadataState.UNREADABLE;
         }
     }
 
     /**
-     * 逐出分流用的 sidecar 扩展字段 · 对齐 CC {@code Qt()}（偏移 356127769）：
-     * {@code taskKind===undefined → "subagent"}，有 taskKind → {@code "teammate"}。
-     *
-     * @param agentType agent 类型（meta.agentType，可空）
-     * @param taskKind  CC {@code taskKind}（本仓 meta 目前不写 ⇒ null ⇒ subagent）
-     * @param name      teammate 名（CC team 文件里有，本仓可空）
-     * @param teamName  team 名（可空）
+     * 逐出分流与恢复元数据 sidecar 扩展字段 · 对齐 CC {@code Qt()} 与 {@code resumeInProcessTeammate}
+     * （10 参权威 record，磁盘旧 4 键 .meta.json 缺字段读 null 兼容）。
      */
-    public record MetaExtras(String agentType, String taskKind, String name, String teamName) {
+    public record MetaExtras(
+        String agentType,
+        String taskKind,
+        String name,
+        String teamName,
+        String model,
+        String color,
+        Boolean planModeRequired,
+        String effort,
+        String permissionMode,
+        Boolean modePickedByPerson
+    ) {
+        public static MetaExtras empty() {
+            return new MetaExtras(null, null, null, null, null, null, null, null, null, null);
+        }
+
         public boolean teammate() {
             return taskKind != null && !taskKind.isBlank();
         }
     }
 
-    /** 读逐出分流扩展字段（meta 不可读 → 全 null）。 */
+    /** 读逐出分流与恢复扩展字段（meta 缺失/不可读 → {@link MetaExtras#empty()}；兼容旧 4 键）。 */
     public static MetaExtras readMetaExtras(Path sessionDir, String sessionId, String agentId) {
         if (sessionDir == null || sessionId == null || agentId == null) {
-            return new MetaExtras(null, null, null, null);
+            return MetaExtras.empty();
         }
         try {
             Path path = getMetadataPath(sessionDir, sessionId, agentId);
             if (!Files.exists(path)) {
-                return new MetaExtras(null, null, null, null);
+                return MetaExtras.empty();
             }
             JsonNode node = JSON.readTree(Files.readString(path));
+            if (node == null || !node.isObject()) {
+                return MetaExtras.empty();
+            }
             return new MetaExtras(
                 textOrNull(node, "agentType"),
                 textOrNull(node, "taskKind"),
                 textOrNull(node, "name"),
-                textOrNull(node, "teamName"));
+                textOrNull(node, "teamName"),
+                textOrNull(node, "model"),
+                textOrNull(node, "color"),
+                booleanOrNull(node, "planModeRequired"),
+                textOrNull(node, "effort"),
+                textOrNull(node, "permissionMode"),
+                booleanOrNull(node, "modePickedByPerson"));
         } catch (Exception e) {
-            return new MetaExtras(null, null, null, null);
+            return MetaExtras.empty();
         }
     }
 
-    /** 写逐出分流扩展字段（保留其它字段；值 null → 删除该键）。 */
-    public static void writeMetaExtras(Path sessionDir, String sessionId, String agentId,
-                                       MetaExtras extras) {
+    /**
+     * 写逐出分流与恢复扩展字段（保留其它字段与已有身份键；损坏 JSON 不覆写并返回 false）。
+     *
+     * @return true = 已成功落盘；false = 参数缺失 / 既有 JSON 损坏 / IO 失败
+     */
+    public static boolean writeMetaExtras(Path sessionDir, String sessionId, String agentId,
+                                          MetaExtras extras) {
         if (extras == null) {
-            return;
+            return false;
         }
-        updateMetadataNode(sessionDir, sessionId, agentId, node -> {
-            // agentType 与 taskKind 同属 CC sidecar；读侧 readMetaExtras 四键齐读、
-            // 重拉侧（TeammateRelauncher）用 agentType 还原原 agent 定义 ⇒ 写侧必须一并落盘，
-            // 否则「写了 MetaExtras 却读不到 agentType」= 半截接线。
-            putOrRemove(node, "agentType", extras.agentType());
-            putOrRemove(node, "taskKind", extras.taskKind());
-            putOrRemove(node, "name", extras.name());
-            putOrRemove(node, "teamName", extras.teamName());
+        return updateMetadataNode(sessionDir, sessionId, agentId, node -> {
+            // 不得用 null/空覆写已有身份键（agentType/taskKind/name/teamName）；
+            // 亦不得用 "general-purpose" 降级已有自定义 agentType。
+            if (extras.agentType() != null && !extras.agentType().isBlank()) {
+                String existingAgentType = textOrNull(node, "agentType");
+                if (existingAgentType == null || existingAgentType.isBlank()
+                        || !"general-purpose".equals(extras.agentType())) {
+                    node.put("agentType", extras.agentType());
+                }
+            }
+            putPreservingExisting(node, "taskKind", extras.taskKind());
+            putPreservingExisting(node, "name", extras.name());
+            putPreservingExisting(node, "teamName", extras.teamName());
+            putOrRemove(node, "model", extras.model());
+            putOrRemove(node, "color", extras.color());
+            putOrRemoveBoolean(node, "planModeRequired", extras.planModeRequired());
+            putOrRemove(node, "effort", extras.effort());
+            putOrRemove(node, "permissionMode", extras.permissionMode());
+            putOrRemoveBoolean(node, "modePickedByPerson", extras.modePickedByPerson());
         });
+    }
+
+    /**
+     * [Fix-Plan] 单键原子更新既有合法 sidecar 的 {@code permissionMode}（严禁 read-merge-write TOCTOU）：
+     * 与 metadata writer 共享 {@code AgentTranscript.class} 锁，锁内检查文件存在且为合法 JSON 对象，
+     * 仅 {@code put("permissionMode", mode)}，安全原子写盘；缺失、非文件、损坏或 IO 失败一律返回 {@code false}，
+     * 绝不新建文件、绝不覆写其它 key。
+     */
+    public static boolean updatePermissionModeIfOk(Path sessionDir, String sessionId, String agentId, String mode) {
+        if (sessionDir == null || sessionId == null || sessionId.isBlank()
+                || agentId == null || agentId.isBlank()
+                || mode == null || mode.isBlank()) {
+            return false;
+        }
+        Path path = getMetadataPath(sessionDir, sessionId, agentId);
+        synchronized (AgentTranscript.class) {
+            try {
+                if (!Files.exists(path) || !Files.isRegularFile(path)) {
+                    log.warn("updatePermissionModeIfOk: sidecar 不存在或非普通文件，拒绝创建 {}", path);
+                    return false;
+                }
+                JsonNode parsed = JSON.readTree(Files.readString(path));
+                if (parsed == null || !parsed.isObject()) {
+                    log.warn("updatePermissionModeIfOk: 既有 sidecar 非 JSON 对象，拒绝覆写 {}", path);
+                    return false;
+                }
+                ObjectNode node = (ObjectNode) parsed;
+                node.put("permissionMode", mode);
+                com.nexusai.infra.util.AtomicFileWriter.writeUtf8(path, JSON.writeValueAsString(node));
+                return true;
+            } catch (Exception e) {
+                log.warn("updatePermissionModeIfOk: 更新 sidecar permissionMode 失败 {}: {}", path, e.getMessage());
+                return false;
+            }
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -679,9 +764,17 @@ public class AgentTranscript {
         synchronized (AgentTranscript.class) {
             try {
                 Files.createDirectories(path.getParent());
-                ObjectNode node = Files.exists(path)
-                    ? (ObjectNode) JSON.readTree(Files.readString(path))
-                    : JSON.createObjectNode();
+                ObjectNode node;
+                if (Files.exists(path)) {
+                    JsonNode parsed = JSON.readTree(Files.readString(path));
+                    if (parsed == null || !parsed.isObject()) {
+                        log.warn("既有 agent 元数据非 JSON 对象，拒绝覆写 {}: {}", path, parsed);
+                        return false;
+                    }
+                    node = (ObjectNode) parsed;
+                } else {
+                    node = JSON.createObjectNode();
+                }
                 mutator.accept(node);
                 Files.writeString(path, JSON.writeValueAsString(node));
                 return true;
@@ -696,7 +789,25 @@ public class AgentTranscript {
         return node.has(field) && !node.get(field).isNull() ? node.path(field).asText(null) : null;
     }
 
+    private static Boolean booleanOrNull(JsonNode node, String field) {
+        return node.has(field) && node.get(field).isBoolean() ? node.get(field).booleanValue() : null;
+    }
+
+    private static void putPreservingExisting(ObjectNode node, String field, String value) {
+        if (value != null && !value.isBlank()) {
+            node.put(field, value);
+        }
+    }
+
     private static void putOrRemove(ObjectNode node, String field, String value) {
+        if (value == null) {
+            node.remove(field);
+        } else {
+            node.put(field, value);
+        }
+    }
+
+    private static void putOrRemoveBoolean(ObjectNode node, String field, Boolean value) {
         if (value == null) {
             node.remove(field);
         } else {
@@ -1091,6 +1202,96 @@ public class AgentTranscript {
             log.warn("读取 agent transcript 失败 {}: {}", path, e.getMessage());
             return Optional.empty();
         }
+    }
+
+    /** 严格 4 态（+ OK）transcript 加载状态 · 区分缺失/空 vs 损坏/IO 错误（不吞错、不覆写）。 */
+    public enum TranscriptLoadStatus { OK, MISSING, EMPTY, CORRUPT, IO_ERROR }
+
+    /** 严格 transcript 加载结果值对象。 */
+    public record TranscriptLoadResult(
+        TranscriptLoadStatus status,
+        AgentTranscriptResult transcript,
+        String errorMessage
+    ) {}
+
+    /**
+     * 严格 4 态读取 agent transcript（专供 resume 链区分缺失/空 vs 坏 JSONL / IO 失败）。
+     *
+     * <p>原 {@link #getAgentTranscript} 保持不变以兼容非 resume 读点。
+     */
+    public static TranscriptLoadResult loadAgentTranscriptStrict(
+            Path sessionDir, String sessionId, String agentId) {
+        if (sessionDir == null || sessionId == null || sessionId.isBlank()
+                || agentId == null || agentId.isBlank()) {
+            return new TranscriptLoadResult(TranscriptLoadStatus.MISSING, null, null);
+        }
+        Path path = getTranscriptPath(sessionDir, sessionId, agentId);
+        if (!Files.exists(path)) {
+            return new TranscriptLoadResult(TranscriptLoadStatus.MISSING, null, null);
+        }
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(path);
+        } catch (IOException e) {
+            log.warn("严格读取 agent transcript IO 失败 {}: {}", path, e.getMessage());
+            return new TranscriptLoadResult(TranscriptLoadStatus.IO_ERROR, null, e.getMessage());
+        }
+        List<AgentMessage> all = new ArrayList<>();
+        List<ContentReplacementRecord> contentReplacements = new ArrayList<>();
+        int nonBlankLines = 0;
+        for (String line : lines) {
+            if (line == null || line.isBlank()) {
+                continue;
+            }
+            nonBlankLines++;
+            JsonNode node;
+            try {
+                node = JSON.readTree(line);
+            } catch (JsonProcessingException e) {
+                log.warn("严格读取 agent transcript 损坏 JSONL {}: {}", path, e.getMessage());
+                return new TranscriptLoadResult(TranscriptLoadStatus.CORRUPT, null,
+                    "Corrupt transcript JSONL line: " + e.getMessage());
+            }
+            if (node == null || !node.isObject()) {
+                log.warn("严格读取 agent transcript 非对象行 {}: {}", path, node);
+                return new TranscriptLoadResult(TranscriptLoadStatus.CORRUPT, null,
+                    "Transcript JSONL line is not a JSON object");
+            }
+            if (isContentReplacementNode(node)) {
+                contentReplacements.addAll(parseContentReplacement(node, agentId));
+            } else {
+                AgentMessage msg = parseMessageNode(node);
+                if (msg != null) {
+                    all.add(msg);
+                }
+            }
+        }
+        if (nonBlankLines == 0) {
+            return new TranscriptLoadResult(TranscriptLoadStatus.EMPTY, null, null);
+        }
+        List<AgentMessage> agentMessages = all.stream()
+            .filter(m -> agentId.equals(m.agentId()) && m.isSidechain())
+            .toList();
+        if (agentMessages.isEmpty()) {
+            return new TranscriptLoadResult(TranscriptLoadStatus.EMPTY, null, null);
+        }
+        Set<String> parentUuids = agentMessages.stream()
+            .map(AgentMessage::parentUuid)
+            .filter(Objects::nonNull)
+            .collect(Collectors.toSet());
+        AgentMessage leaf = findLatestLeaf(agentMessages, parentUuids);
+        if (leaf == null) {
+            return new TranscriptLoadResult(TranscriptLoadStatus.EMPTY, null, null);
+        }
+        List<AgentMessage> transcript = buildConversationChain(all, leaf);
+        List<AgentMessage> agentTranscript = transcript.stream()
+            .filter(m -> agentId.equals(m.agentId()))
+            .toList();
+        if (agentTranscript.isEmpty()) {
+            return new TranscriptLoadResult(TranscriptLoadStatus.EMPTY, null, null);
+        }
+        return new TranscriptLoadResult(TranscriptLoadStatus.OK,
+            new AgentTranscriptResult(agentTranscript, contentReplacements), null);
     }
 
     /**

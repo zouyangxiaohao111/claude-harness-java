@@ -15,11 +15,15 @@ import java.util.List;
  * @param providerType provider type（LlmProvider.type()：'anthropic' | 'openai_compatible' |
  *                     'openai_sdk' ...）· A 命中率口径协议分派载荷；未知/便捷构造 → null
  *                     （{@link #isAnthropic()}=false → 非 anthropic read/input 语义）
+ * @param errorMessage 非正常退出时的错误信息（STREAM_ERROR / PROMPT_TOO_LONG 等，正常/中止为 null）
+ * @param aborted      本次 fork 是否被取消（AbortController / state.cancelled / ExitReason.ABORTED）
  */
 public record ForkedAgentResult(
         List<ChatMessageDto> messages,
         ForkUsage totalUsage,
-        String providerType) {
+        String providerType,
+        String errorMessage,
+        boolean aborted) {
 
     public ForkedAgentResult {
         if (messages == null) {
@@ -31,11 +35,18 @@ public record ForkedAgentResult(
     }
 
     /**
+     * 3 参兼容构造 · errorMessage=null, aborted=false。
+     */
+    public ForkedAgentResult(List<ChatMessageDto> messages, ForkUsage totalUsage, String providerType) {
+        this(messages, totalUsage, providerType, null, false);
+    }
+
+    /**
      * 便捷构造 · providerType 未知 → null（{@link #isAnthropic()}=false）。
      * 兼容既有 2 参调用点（测试 fake ForkedQuery 构造 / 语义不变）。
      */
     public ForkedAgentResult(List<ChatMessageDto> messages, ForkUsage totalUsage) {
-        this(messages, totalUsage, null);
+        this(messages, totalUsage, null, null, false);
     }
 
     /**

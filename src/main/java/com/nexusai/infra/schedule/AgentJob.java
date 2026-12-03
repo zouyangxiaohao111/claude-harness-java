@@ -1,7 +1,7 @@
 package com.nexusai.infra.schedule;
 
-import com.nexusai.application.agent.subagent.AgentMessageBus;
-import com.nexusai.application.agent.subagent.AgentMessageBus.InboxMessage;
+import com.nexusai.application.agent.team.TeammateIdentity;
+import com.nexusai.application.agent.team.TeammateMailbox;
 import com.nexusai.application.agent.tasks.BackgroundTask;
 import com.nexusai.application.agent.tasks.BackgroundTaskRunner;
 import com.nexusai.application.agent.tasks.NotificationQueue;
@@ -11,6 +11,8 @@ import com.nexusai.application.agent.tool.config.CronEnabledGates;
 import com.nexusai.domain.schedule.ScheduleService;
 import com.nexusai.model.schedule.dto.ScheduleDto;
 import com.nexusai.model.schedule.dto.ScheduleKind;
+import com.nexusai.infra.util.AgentIdFormatter;
+import com.nexusai.infra.util.SwarmConstants;
 import org.quartz.Job;
 import org.quartz.JobExecutionContext;
 import org.quartz.JobExecutionException;
@@ -22,6 +24,7 @@ import org.springframework.stereotype.Component;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -40,7 +43,7 @@ import java.util.UUID;
  *
  * <p>v4 (CRON-D4 对齐 CC onFireTask, useScheduledTasks.ts:91-108): fire 按
  * {@code dto.agentId()} 分发——非空 → teammate 路由（findTeammateByAgentId 等价 →
- * 非 terminal → AgentMessageBus.sendToAgent 注入 prompt；teammate 不存在/terminal →
+ * 非 terminal → TeammateMailbox.writeToMailbox 注入 prompt；teammate 不存在/terminal →
  * scheduleService.delete 孤儿清理）；空 → 保持 v3 lead 入队。agentId 非空分支
  * <b>绝不</b>入 lead 队列（CC :92-99 return 短路，C5 不变量）。
  *
@@ -92,9 +95,6 @@ public class AgentJob implements Job {
 
     @Autowired(required = false)
     private BackgroundTaskRunner backgroundTaskRunner;
-
-    @Autowired(required = false)
-    private AgentMessageBus agentMessageBus;
 
     /**
      * 运行时门控 · CC original: isKilled (cronScheduler.ts:231 check() 每 tick 顶部 gate /
@@ -186,7 +186,13 @@ public class AgentJob implements Job {
             if (agentId != null && !agentId.isBlank()) {
                 // CRON-D4: teammate 路由或孤儿清理（CC useScheduledTasks.ts:92-99 return 短路，
                 // agentId 非空分支绝不入 lead —— C5 不变量）
-                routeToTeammateOrCleanup(scheduleId, agentId, command);
+                // [Fix-Cron] 投递失败/异常必须显式短路：不执行 applyFireLifecycle，
+                //   否则 one-shot cron 会被误消耗、活体 teammate 的 schedule 被误删。
+                boolean delivered = routeToTeammateOrCleanup(
+                    scheduleId, agentId, command, dto.sessionId());
+                if (!delivered) {
+                    return false;
+                }
             } else {
                 // agentId 为空 → 保持 CRON-D1 lead 入队（对齐 CC onFireTask :110-114 lead 路径）
                 // CRON-D5 改1: 透传 dto.sessionId()（SESSION scope 非空 / DURABLE null），
@@ -242,8 +248,9 @@ public class AgentJob implements Job {
                 }
             }
             // CRON-F4: fire 后生命周期 —— 对所有 fire 路径生效（teammate 注入 / lead 入队 / 孤儿清理）。
-            // 注意 routeToTeammateOrCleanup 内部 Bean 未注入时 early return，此时未真正 fire，
-            // 不进入生命周期（fail-closed，不产生幻影 markFired）。
+            // [Fix-Cron] routeToTeammateOrCleanup 返回 false（Bean 未注入/查不到身份/写盘失败/异常）
+            // 时已在上方 return false，不进入生命周期（fail-closed，不产生幻影 markFired，
+            // 也不消耗 one-shot）。
             applyFireLifecycle(scheduleId);
             return true;
         } catch (Exception e) {
@@ -369,50 +376,125 @@ public class AgentJob implements Job {
      *
      * <p>等价实现：
      * <ul>
-     *   <li>teammate 存在且非 terminal → {@code agentMessageBus.sendToAgent(agentId,
-     *       new InboxMessage("user_message", prompt))}（等价 CC injectUserMessageToTeammate
-     *       InProcessTeammateTask.tsx:68-84 把 prompt 注入 teammate 消息队列；CC :78
-     *       pendingUserMessages 追加）；return</li>
+     *   <li>teammate 存在且非 terminal → 写生产唯一消费入口 {@link TeammateMailbox#writeToMailbox}
+     *       （{@code AutonomousAgentLoop.pollMailboxForNextPrompt} 读 {@code readMailbox}），
+     *       等价 CC injectUserMessageToTeammate（InProcessTeammateTask.tsx:68-84）；return true</li>
      *   <li>teammate 不存在或 terminal（CC :97 不成立）→ 孤儿 cron 删除：
      *       {@code scheduleService.delete(scheduleId)}（等价 CC :106 removeCronTasks，
-     *       Java ScheduleService.delete = unregister + deleteById + sessionJobs 同步）;
-     *       return</li>
+     *       Java ScheduleService.delete = unregister + deleteById + sessionJobs 同步）；
+     *       return true（真正孤儿照旧清理）</li>
      * </ul>
      *
-     * <p>WHY（意图）：teammate 已消失/终态的任务 cron 若继续每 tick fire 只会投到空处
-     * （CC :103-105 注释 "clean up the orphaned cron so it doesn't keep firing into nowhere"）。
-     * agentId 非空分支绝不入 lead 队列（CC :99 return 短路）。
+     * <p><b>JVM 多会话归属</b>（用户 2026-12-02 裁定）：投递目标身份优先取 teammate 真实 loop
+     * identity（name@team + parentSessionId），并校验 schedule 绑定的 session 与 teammate
+     * 实际 owner 一致；同名成员跨会话不得误投/误删。身份不足时保留活体 cron，不裸名全局查找。
      *
-     * <p>Quartz 反射实例化 Job：BackgroundTaskRunner/AgentMessageBus 未注入时
-     * （required=false + null 短路），无法路由也不入 lead，fail-closed 记录 warn 后 return。
+     * <p><b>失败语义</b>：查找/身份/写盘失败或异常一律 return false —— 调用方不执行
+     * {@code applyFireLifecycle}，活体 cron 不被删除、one-shot 不被消耗。
      *
-     * @param scheduleId 调度 id（孤儿清理目标）
-     * @param agentId    teammate agentId（ScheduleDto.agentId 透传）
-     * @param command    待注入 prompt（ScheduleDto.command）
+     * <p>Quartz 反射实例化 Job：BackgroundTaskRunner 未注入时 fail-closed return false。
+     *
+     * @param scheduleId    调度 id（孤儿清理目标）
+     * @param agentId       teammate agentId（ScheduleDto.agentId 透传）
+     * @param command       待注入 prompt（ScheduleDto.command）
+     * @param boundSessionId schedule 绑定的 session（ScheduleDto.sessionId；空 = 无会话锚）
+     * @return true = 已投递或已清理真正孤儿；false = 未投递且必须保留 cron
      */
-    private void routeToTeammateOrCleanup(String scheduleId, String agentId, String command) {
-        if (backgroundTaskRunner == null || agentMessageBus == null) {
-            log.warn("[Quartz] CRON-D4 LIMIT: BackgroundTaskRunner/AgentMessageBus 未注入, "
+    private boolean routeToTeammateOrCleanup(String scheduleId, String agentId,
+                                             String command, String boundSessionId) {
+        if (backgroundTaskRunner == null) {
+            log.warn("[Quartz] CRON-D4 LIMIT: BackgroundTaskRunner 未注入, "
                     + "teammate cron id={} agentId={} 无法路由, 不 lead 入队", scheduleId, agentId);
-            return;
+            return false;
         }
-        // CC :93-96 findTeammateTaskByAgentId → BackgroundTaskRunner.findTeammateByAgentId
-        BackgroundTask teammate = backgroundTaskRunner.findTeammateByAgentId(agentId);
+        BackgroundTask teammate;
+        try {
+            // CC :93-96 findTeammateTaskByAgentId → BackgroundTaskRunner.findTeammateByAgentId
+            teammate = backgroundTaskRunner.findTeammateByAgentId(agentId);
+        } catch (Exception e) {
+            log.warn("[Quartz] CRON-D4: teammate 查找异常, 保留活体 cron scheduleId={} agentId={}: {}",
+                scheduleId, agentId, e.toString());
+            return false;
+        }
         // CC :97 teammate && !isTerminalTaskStatus(teammate.status)
         if (teammate != null && !teammate.status().isTerminal()) {
-            // CC :98 injectUserMessageToTeammate — 等价把 prompt 注入 teammate inbox
-            agentMessageBus.sendToAgent(agentId,
-                new InboxMessage(InboxMessage.TYPE_USER_MESSAGE, command));
-            log.info("[Quartz] CRON-D4: teammate cron 注入 prompt, scheduleId={}, "
-                    + "agentId={}, taskId={}, prompt长度={}",
-                scheduleId, agentId, teammate.id(), command.length());
-            return;
+            try {
+                // 身份优先级：真实 registry identity → schedule agentId 的 name@team 解析。
+                Optional<TeammateIdentity> identityOpt =
+                    backgroundTaskRunner.resolveTeammateIdentity(teammate.id());
+                TeammateIdentity identity = identityOpt != null ? identityOpt.orElse(null) : null;
+
+                // 会话归属校验：JVM 多会话，同名成员可存在于不同 leader 会话/team。
+                String teammateSession = teammate.sessionId() != null
+                    ? teammate.sessionId()
+                    : (identity != null ? identity.parentSessionId() : null);
+                if (boundSessionId != null && !boundSessionId.isBlank()
+                        && teammateSession != null && !teammateSession.isBlank()
+                        && !boundSessionId.equals(teammateSession)) {
+                    log.warn("[Quartz] CRON-D4: 会话归属不匹配（schedule session={} teammate session={}）"
+                            + ", 跳过投递并保留 cron scheduleId={} agentId={}",
+                        boundSessionId, teammateSession, scheduleId, agentId);
+                    return false;
+                }
+
+                String agentName = identity != null ? identity.agentName() : null;
+                String teamName = identity != null ? identity.teamName() : null;
+                if (agentName == null || agentName.isBlank()
+                        || teamName == null || teamName.isBlank()) {
+                    AgentIdFormatter.AgentId parsed = AgentIdFormatter.parseAgentId(agentId);
+                    if (parsed != null) {
+                        if (agentName == null || agentName.isBlank()) {
+                            agentName = parsed.agentName();
+                        }
+                        if (teamName == null || teamName.isBlank()) {
+                            teamName = parsed.teamName();
+                        }
+                    }
+                }
+                if (agentName == null || agentName.isBlank()
+                        || teamName == null || teamName.isBlank()) {
+                    log.warn("[Quartz] CRON-D4: teammate 身份不足（agentName={}, teamName={}）"
+                            + ", 保留活体 cron scheduleId={} agentId={}",
+                        agentName, teamName, scheduleId, agentId);
+                    return false;
+                }
+
+                // CC :98 injectUserMessageToTeammate —— 写唯一消费入口 TeammateMailbox。
+                //   ⛔ 不再走 AgentMessageBus（生产不可达，且双发会造成重复投递）。
+                boolean written;
+                try {
+                    written = TeammateMailbox.writeToMailbox(
+                        agentName,
+                        TeammateMailbox.TeammateMessage.of(
+                            SwarmConstants.TEAM_LEAD_NAME, command, TeammateMailbox.isoNow(), null),
+                        teamName);
+                } catch (IllegalStateException | IllegalArgumentException e) {
+                    log.warn("[Quartz] CRON-D4: teammate inbox 写入异常 scheduleId={} agentId={}: {}",
+                        scheduleId, agentId, e.toString());
+                    written = false;
+                }
+                if (!written) {
+                    log.warn("[Quartz] CRON-D4: teammate inbox 写入失败, 保留 cron scheduleId={}",
+                        scheduleId);
+                    return false;
+                }
+                log.info("[Quartz] CRON-D4: teammate cron 投递 prompt, scheduleId={}, "
+                        + "agentId={}, taskId={}, agentName={}, teamName={}, prompt长度={}",
+                    scheduleId, agentId, teammate.id(), agentName, teamName, command.length());
+                return true;
+            } catch (Exception e) {
+                // 任何异常都不吞成“成功”：不删活体 cron、不执行生命周期。
+                log.warn("[Quartz] CRON-D4: 活体 teammate 投递异常, 保留 cron scheduleId={} "
+                        + "agentId={}: {}", scheduleId, agentId, e.toString());
+                return false;
+            }
         }
         // CC :101-108 teammate 已消失/终态 → 孤儿 cron 清理 (removeCronTasks 等价 delete)
         log.warn("[Quartz] CRON-D4: teammate agentId={} 已消失或终态(status={}), "
                 + "清理孤儿 cron scheduleId={} (对齐 CC useScheduledTasks.ts:101-108)",
             agentId, teammate != null ? teammate.status().getStatusString() : "无匹配任务", scheduleId);
         scheduleService.delete(scheduleId);
+        return true;
     }
 
     /**

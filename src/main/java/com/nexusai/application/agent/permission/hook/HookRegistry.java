@@ -4416,10 +4416,14 @@ public class HookRegistry implements SessionFileAccessHooks.PostToolUseRegistrar
      *       为 List&lt;String&gt;，仅承载命令清单，promptText 不可表达</li>
      *   <li>abort 早返（stopHooks.ts:265-282）在循环体内逐 result 检查；Java 批量收集后由
      *       调用方一次性检查（收集与检查之间无 yield 点，语义等价）</li>
-     *   <li>exit=2 blocking 的 Java HookResult 同时置 preventContinuation=true（CommandHookExecutor
-     *       既有映射）；CC 真源 exit=2 仅 yield blockingError。故 preventContinuation 累计排除
-     *       blockingError 结果（{@code r.preventContinuation() && r.blockingError() == null}），
-     *       避免 blocking 路径污染 summary 的 preventedContinuation 标志</li>
+     *   <li>exit=2 的两条真实来源：
+     *       <ul>
+     *         <li>非 JSON exit=2：CommandHookExecutor 只产 blockingError（preventContinuation=false）；</li>
+     *         <li>exit=2 + JSON {@code {"continue":false}}：HookOutputParser 合成 blockingError
+     *             且 preventContinuation=true（双置）。</li>
+     *       </ul>
+     *       CC stopHooks 对 preventContinuation 无条件累计；双置时停轮优先，不得因 blockingError
+     *       丢弃标志。</li>
      * </ul>
      *
      * @param event     Stop 或 SubagentStop 事件
@@ -4494,8 +4498,9 @@ public class HookRegistry implements SessionFileAccessHooks.PostToolUseRegistrar
             }
             // CC stopHooks.ts:252-256: preventContinuation → preventedContinuation=true
             //   + stopReason = result.stopReason || 'Stop hook prevented continuation'
-            //   [Java 差异] 排除 blockingError 结果（Java exit=2 映射双置，见类注释）
-            if (r.preventContinuation() && r.blockingError() == null) {
+            //   CC 不按 blockingError 排除；本仓非 JSON exit=2 已由 CommandHookExecutor 置
+            //   preventContinuation=false，不存在需要排除的 exit=2 双置。
+            if (r.preventContinuation()) {
                 preventedContinuation = true;
                 stopReason = r.stopReason() != null && !r.stopReason().isBlank()
                     ? r.stopReason() : "Stop hook prevented continuation";

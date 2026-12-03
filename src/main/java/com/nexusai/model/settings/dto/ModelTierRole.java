@@ -14,10 +14,15 @@ package com.nexusai.model.settings.dto;
  * <p><b>消费链路现状</b>（供 UI 如实标注用，勿假设「配了就生效」）：
  * <ul>
  *   <li><b>真实生效</b>：{@code main} / {@code fast} / {@code weak} / {@code medium} /
- *       {@code strong} / {@code subagent} / {@code classifier} / {@code fallback}</li>
+ *       {@code strong} / {@code subagent} / {@code classifier} / {@code fallback} /
+ *       {@code embedding} / {@code rerank}</li>
  *   <li><b>只写不读</b>（有 resolver 但无调用方，配了当前版本不上发 LLM）：
  *       {@code multimodal} / {@code tts} / {@code asr}</li>
  * </ul>
+ *
+ * <p>[V340] {@code embedding} / {@code rerank} 两档 = 知识库检索的专用模型，
+ * 由 {@code KbConfigService.readEmbeddingModelId/readRerankModelId} 按
+ * <b>档位(settings) → kb_config → autoPick</b> 顺序消费；一键配置（APPLY_ALL）⛔ 不覆盖这两档。
  */
 public enum ModelTierRole {
 
@@ -41,6 +46,10 @@ public enum ModelTierRole {
     TTS("tts"),
     /** ASR · 语音转文字（当前版本只写不读）。 */
     ASR("asr"),
+    /** 向量模型 · 知识库 embedding（[V340] 检索模型解析优先级第一档位）。 */
+    EMBEDDING("embedding"),
+    /** 重排模型 · 知识库 rerank（[V340] 检索模型解析优先级第一档位；留空回 kb_config→autoPick）。 */
+    RERANK("rerank"),
     /** 权限分类器 · auto 权限模式分类器用模型；留空用主循环模型。 */
     CLASSIFIER("classifier");
 

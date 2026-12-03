@@ -92,33 +92,72 @@ class InProcessTeammateTaskRegistryEvictionTest {
     }
 
     @Test
-    @DisplayName("终态窗口内不逐出、窗口后逐出并退役（task 记录消失 ⇒ 活跃名字清空）")
+    @DisplayName("Fix-Lifecycle: COMPLETED 与 FAILED 默认 0ms 立即同步逐出并退役（不等待 30s 窗口）")
     void completed_evictsAfterWindow_andRetires() throws Exception {
-        spawner.registry().setEvictAfterMs(250);
         String taskId = spawn("alice", "team-a");
 
         assertThat(spawner.registry().complete(taskId)).as("running → completed 必须推进").isTrue();
 
-        // 窗口内：task 记录与 loop 都还在（SendMessage 仍应看到 agent-stopped 带 status）
-        Thread.sleep(60);
-        assertThat(framework.getTask(taskId)).as("窗口内 task 记录必须保留").isPresent();
-        assertThat(spawner.registry().get(taskId)).as("窗口内 loop 条目必须保留").isPresent();
-        assertThat(names.retiredEntryById("alice@team-a")).as("窗口内不得提前退役").isNull();
-
-        // 以「退役已写入」为完成判据（退役是管线最后一步之一；单等 loop 删除会踩到
-        //   task evict → registry remove → retire 之间的正常时间窗）
-        awaitTrue("窗口后必须完成逐出管线（退役已写入）", 3_000,
-            () -> names.retiredEntryById("alice@team-a") != null);
-        assertThat(spawner.registry().get(taskId)).as("窗口后 loop 条目必须被逐出").isEmpty();
-        assertThat(framework.getTask(taskId)).as("窗口后 task 记录必须被 evict").isEmpty();
+        // COMPLETED 默认 0ms 同步逐出完成
+        assertThat(spawner.registry().get(taskId)).as("COMPLETED 必须立即同步逐出 loop").isEmpty();
+        assertThat(framework.getTask(taskId)).as("COMPLETED 必须立即同步 evict task").isEmpty();
         assertThat(names.retiredEntryById("alice@team-a"))
-            .as("任务记录消失后才退役（否则误走 subagent resume）").isNotNull();
+            .as("任务记录消失后立即退役").isNotNull();
         assertThat(names.retiredEntryById("alice@team-a").terminalStatus()).isEqualTo("completed");
         assertThat(names.retiredEntryById("alice@team-a").transcriptPath())
             .as("退役条目必须带 transcriptPath").isNotNull();
         assertThat(names.resolveActiveEntry("session-1", "alice")).as("活跃表必须已清").isNull();
         assertThat(names.resolveEntry("session-1", "alice")).as("解析顺序：活跃 → 退役").isNotNull();
         assertThat(names.resolveEntry("session-1", "alice").agentId()).isEqualTo("alice@team-a");
+
+        // FAILED 同样 0ms 立即同步逐出
+        String failTaskId = spawn("dave", "team-a");
+        assertThat(spawner.registry().fail(failTaskId, "boom")).isTrue();
+        assertThat(spawner.registry().get(failTaskId)).as("FAILED 必须立即同步逐出").isEmpty();
+        assertThat(names.retiredEntryById("dave@team-a").terminalStatus()).isEqualTo("failed");
+    }
+
+    @Test
+    @DisplayName("Fix-Lifecycle: KILLED 3秒可控时钟窗口内未逐出，到期或提前 evictTerminalTask 逐出且不双执行")
+    void killed_threeSecondControllableClock_andEarlyEvictNoDoubleRun() {
+        assertThat(InProcessTeammateTaskRegistry.COMPLETED_FAILED_EVICT_MS).isEqualTo(0L);
+        assertThat(InProcessTeammateTaskRegistry.KILLED_EVICT_AFTER_MS).isEqualTo(3_000L);
+
+        List<Runnable> scheduledTasks = new ArrayList<>();
+        List<Long> scheduledDelays = new ArrayList<>();
+        java.util.concurrent.ScheduledExecutorService controllableClock =
+            org.mockito.Mockito.mock(java.util.concurrent.ScheduledExecutorService.class);
+        org.mockito.Mockito.when(controllableClock.schedule(
+                org.mockito.ArgumentMatchers.any(Runnable.class),
+                org.mockito.ArgumentMatchers.anyLong(),
+                org.mockito.ArgumentMatchers.any(TimeUnit.class)))
+            .thenAnswer(inv -> {
+                scheduledTasks.add(inv.getArgument(0));
+                scheduledDelays.add(inv.getArgument(1));
+                return org.mockito.Mockito.mock(java.util.concurrent.ScheduledFuture.class);
+            });
+        spawner.registry().setSchedulerForTest(controllableClock);
+
+        List<String> stages = new CopyOnWriteArrayList<>();
+        spawner.registry().setLifecycleObserver((stage, id, agentId) -> stages.add(stage.name()));
+
+        String taskId = spawn("eve", "team-a");
+        assertThat(spawner.registry().kill(taskId)).isTrue();
+
+        // 3s 窗内未逐出，且确实以 3000ms 排程
+        assertThat(scheduledDelays).containsExactly(3_000L);
+        assertThat(spawner.registry().get(taskId)).as("3s 窗口内 KILLED 不得提前逐出").isPresent();
+        assertThat(framework.getTask(taskId)).isPresent();
+        assertThat(stages).isEmpty();
+
+        // 窗内提前显式 evictTerminalTask → 执行一次 4 步管线
+        spawner.registry().evictTerminalTask(taskId);
+        assertThat(spawner.registry().get(taskId)).isEmpty();
+        assertThat(stages).containsExactly("TASK_EVICTED", "REGISTRY_REMOVED", "RETIRED", "QUOTA_RELEASED");
+
+        // 随后 3s 定时任务到期再触发 → 幂等忽略，绝不双执行
+        scheduledTasks.get(0).run();
+        assertThat(stages).as("定时到期与提前逐出绝不得双执行").hasSize(4);
     }
 
     @Test

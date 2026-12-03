@@ -4,6 +4,11 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.nexusai.application.agent.compact.CompactProgressEvent.HooksStart;
 import com.nexusai.application.agent.compact.fork.CacheSafeParams;
+import com.nexusai.application.agent.permission.hook.CommandHook;
+import com.nexusai.application.agent.permission.hook.CommandHookExecutor;
+import com.nexusai.application.agent.permission.hook.GenericHook;
+import com.nexusai.application.agent.permission.hook.HookEventType;
+import com.nexusai.application.agent.permission.hook.HookRegistry;
 import com.nexusai.application.agent.telemetry.Telemetry;
 import com.nexusai.application.agent.tool.SDKStatus;
 import com.nexusai.application.agent.tool.SpinnerMode;
@@ -981,5 +986,121 @@ class CompactConversationTest {
         Map<String, Object> attrsOf(String eventName) {
             return attrsByEvent.get(eventName);
         }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // [Fix-PreCompact-Guard] 真实 HookRegistry 阻断全量压缩闭环
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] manual 全量压缩被 PreCompact exit 2 阻断：CompactStart=0, Provider=0, 单条 warning 通知, CompactEnd+NULL 闭合")
+    void preCompactBlocked_manualThrowsBeforeCompactStartAndEmitsSingleWarningNotification() {
+        CommandHook hook = new CommandHook("audit-hook.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "audit freeze", "audit freeze", 2, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("audit-precompact", ev -> exit2, HookEventType.PRE_COMPACT);
+
+        AtomicInteger summaryCalls = new AtomicInteger();
+        List<CompactProgressEvent> events = new ArrayList<>();
+        List<CompactConversation.CompactionNotification> notifications = new ArrayList<>();
+        List<SDKStatus> sdkStatuses = new ArrayList<>();
+
+        CompactConversationContext c = ctx((messages, prompt, preTokens) -> {
+            summaryCalls.incrementAndGet();
+            return new CompactConversation.SummaryResult("should never be called", null);
+        }, events);
+        c.setHookRegistry(registry);
+        c.setNotification(notifications::add);
+        c.setSdkStatusSetter(sdkStatuses::add);
+
+        List<ChatMessageDto> history = List.of(
+            msg("u1", Role.user, "hello"),
+            msg("a1", Role.assistant, "world"));
+
+        assertThatThrownBy(() -> CompactConversation.compactConversation(history, c, false, null, false, null))
+            .isInstanceOf(PreCompactBlockedException.class)
+            .hasMessage("Compaction blocked by PreCompact hook: [audit-hook.sh]: audit freeze")
+            .satisfies(ex -> {
+                PreCompactBlockedException blocked = (PreCompactBlockedException) ex;
+                assertThat(blocked.blockedBy()).isEqualTo("[audit-hook.sh]: audit freeze");
+                assertThat(blocked.blockedByOrganization()).isFalse();
+            });
+
+        assertThat(summaryCalls.get()).as("阻断后不得调用摘要 Provider").isZero();
+        assertThat(events).anyMatch(e -> e instanceof HooksStart hs && hs.hookType() == HooksStart.HookType.PRE_COMPACT);
+        assertThat(events).noneMatch(e -> e instanceof CompactProgressEvent.CompactStart);
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.CompactEnd);
+        assertThat(sdkStatuses).contains(SDKStatus.COMPACTING);
+        assertThat(sdkStatuses.get(sdkStatuses.size() - 1)).isEqualTo(SDKStatus.NULL);
+        assertThat(notifications).hasSize(1);
+        assertThat(notifications.get(0).key()).isEqualTo("compaction-blocked-by-hook");
+        assertThat(notifications.get(0).color()).isEqualTo("warning");
+        assertThat(notifications).noneMatch(n -> "error-compacting-conversation".equals(n.key()));
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] auto 全量压缩被 PreCompact 阻断时抑制通知（0 通知），Provider=0，CompactEnd+NULL 闭合")
+    void preCompactBlocked_autoSuppressesNotification() {
+        CommandHook hook = new CommandHook("auto-gate.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult decisionBlock = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult(
+                "{\"decision\":\"block\",\"reason\":\"auto hold\"}", "", "", 0, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("auto-precompact", ev -> decisionBlock, HookEventType.PRE_COMPACT);
+
+        AtomicInteger summaryCalls = new AtomicInteger();
+        List<CompactProgressEvent> events = new ArrayList<>();
+        List<CompactConversation.CompactionNotification> notifications = new ArrayList<>();
+        List<SDKStatus> sdkStatuses = new ArrayList<>();
+
+        CompactConversationContext c = ctx((messages, prompt, preTokens) -> {
+            summaryCalls.incrementAndGet();
+            return new CompactConversation.SummaryResult("should never run", null);
+        }, events);
+        c.setHookRegistry(registry);
+        c.setNotification(notifications::add);
+        c.setSdkStatusSetter(sdkStatuses::add);
+
+        assertThatThrownBy(() -> CompactConversation.compactConversation(
+                List.of(msg("u1", Role.user, "hi")), c, true, null, true, null))
+            .isInstanceOf(PreCompactBlockedException.class)
+            .hasMessage("Compaction blocked by PreCompact hook: [auto-gate.sh]: auto hold");
+
+        assertThat(summaryCalls.get()).isZero();
+        assertThat(notifications).as("auto 路径必须抑制通知").isEmpty();
+        assertThat(events).noneMatch(e -> e instanceof CompactProgressEvent.CompactStart);
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.CompactEnd);
+        assertThat(sdkStatuses.get(sdkStatuses.size() - 1)).isEqualTo(SDKStatus.NULL);
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] 不同 session owner 的阻断 hook 不拦截目标会话正常压缩")
+    void preCompactBlocked_differentOwnerHookDoesNotBlockTargetSession() {
+        CommandHook hook = new CommandHook("other-owner.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "other session only", "other session only", 2, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("other-session-block", ev ->
+            "other-session".equals(ev.sessionId()) ? exit2 : GenericHook.HookResult.proceed(),
+            HookEventType.PRE_COMPACT);
+
+        AtomicInteger summaryCalls = new AtomicInteger();
+        List<CompactProgressEvent> events = new ArrayList<>();
+        CompactConversationContext c = ctx((messages, prompt, preTokens) -> {
+            summaryCalls.incrementAndGet();
+            return new CompactConversation.SummaryResult("<summary>normal ok</summary>", null);
+        }, events);
+        c.setHookRegistry(registry);
+
+        CompactionResult res = CompactConversation.compactConversation(
+            List.of(msg("u1", Role.user, "hi"), msg("a1", Role.assistant, "ok")), c, false, null, false, null);
+
+        assertThat(summaryCalls.get()).isEqualTo(1);
+        assertThat(res.summaryMessages()).isNotEmpty();
+        assertThat(events).anyMatch(e -> e instanceof CompactProgressEvent.CompactStart);
     }
 }

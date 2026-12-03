@@ -801,7 +801,7 @@ public class AutoCompactor {
             List<ChatMessageDto> messages, int snipTokensFreed, String querySource,
             CompactConversationContext ccContext, AutoCompactTrackingState tracking) {
         if (messages == null || messages.isEmpty()) {
-            return new AutoCompactResult(false, messages, null, 0, null, null);
+            return new AutoCompactResult(false, messages, null, 0, null, null, false);
         }
         // [P1a F-08 · 单例可变会话字段] querySource = 调用内局部变量（对齐 CC autoCompact.ts:163
         //   的形参 querySource），绝不写回实例字段（旧实现 `this.querySource = …` 会把 A 会话的
@@ -831,7 +831,7 @@ public class AutoCompactor {
             if (log.isDebugEnabled()) {
                 log.debug("[AutoCompactor] DISABLE_COMPACT 早退，跳过自动压缩");
             }
-            return new AutoCompactResult(false, messages, null, 0, null, null);
+            return new AutoCompactResult(false, messages, null, 0, null, null, false);
         }
 
         // ── 2. 熔断器 consecutiveFailures ≥ 阈值（autoCompact.ts:260-265，INV-5）──
@@ -841,7 +841,7 @@ public class AutoCompactor {
         if (tracking.getConsecutiveFailures() >= circuitBreakerThreshold) {
             log.warn("[AutoCompactor] 熔断器打开: consecutiveFailures={} 阈值={}，跳过自动压缩（INV-5）",
                 tracking.getConsecutiveFailures(), circuitBreakerThreshold);
-            return new AutoCompactResult(false, messages, null, 0, null, null);
+            return new AutoCompactResult(false, messages, null, 0, null, null, false);
         }
 
         // ── 3. shouldAutoCompact（递归守卫 + DISABLE env + 阈值 − snipTokensFreed，autoCompact.ts:268-277）──
@@ -852,7 +852,7 @@ public class AutoCompactor {
                 log.debug("[AutoCompactor] 未达阈值（含 snipTokensFreed={} 减法），跳过自动压缩",
                     snipTokensFreed);
             }
-            return new AutoCompactResult(false, messages, null, 0, null, null);
+            return new AutoCompactResult(false, messages, null, 0, null, null, false);
         }
 
         int originalTokens = tokenCounter.count(messages);
@@ -861,74 +861,88 @@ public class AutoCompactor {
             originalTokens, threshold, querySource);
 
         // ── 4. SM 优先 trySessionMemoryCompaction（autoCompact.ts:287-310，REQ-12）──
-        // [FIX-SM] effSessionId/effAgentId 来自 ccContext（生产非 null，见上方推导）
-        // [compact-signal-fix] SM 尝试**之前**发 compact_start —— 前端据此把输入框发送键变成
-        //   「停止」（压缩可取消，对齐 CC compact 期间的中断外观）。ccContext != null 守卫
-        //   两处都要（便捷重载 tryAutoCompact / 测试直构会传 null ⇒ 无进度通道）。
-        //   ⛔ 成对性由下方 finally 保证：前端 running 态无超时兜底（仅 compact_end 分支
-        //   hideAfterMs 非 null），缺 end 会把发送键永久卡成停止键（要 F5 才恢复）。
-        if (ccContext != null) {
-            ccContext.getOnCompactProgress().accept(new CompactProgressEvent.CompactStart());
+        // [Fix-Compact · CC 2.1.334 inProcessRunner exe=392323800-392324350]
+        // teammate 按调用态谓词跳过 SM 优先分支，直通步 5 CompactConversation 真实完整上下文摘要/替换管线；
+        // 主会话与普通非 teammate 路径 SM 优先行为 100% 保持不变（不设全局开关）。
+        boolean skipSessionMemoryForTeammate = "teammate".equalsIgnoreCase(effQuerySource)
+            || (ccContext != null && ccContext.getToolUseContext() != null
+                && ccContext.getToolUseContext().teammateIdentity() != null);
+        if (skipSessionMemoryForTeammate) {
             if (log.isDebugEnabled()) {
-                log.debug("[AutoCompactor] SM 优先分支发 compact_start（压缩横幅置 running）: session={} agent={}",
-                    effSessionId, effAgentId);
+                log.debug("[AutoCompactor] teammate 路径跳过 SM 优先分支，直通 CompactConversation: session={} agent={} querySource={}",
+                    effSessionId, effAgentId, effQuerySource);
             }
-        }
-        try {
-            CompactionResult smResult = trySessionMemoryCompaction(messages, effSessionId, effAgentId, model);
-            if (smResult != null) {
-                // SM 成功链：setLastSummarizedMessageId(undefined) + runPostCompactCleanup +
-                // [gate] notifyCompaction + markPostCompaction（INV-8 · autoCompact.ts:287-310）。
-                // [sm-cursor-sessionize P0-2] 只清本会话游标（旧 static volatile 语义会跨会话清空，
-                // A 压缩成功 → B 的 lastSummarizedMessageId 被清 → B 的 SM 提取时机错乱）。
-                SessionMemoryService.setLastSummarizedMessageId(effSessionId, null);
-                // [P1a F-08] 显式两参传参（querySource + 会话标识）—— 旧 `runPostCompactCleanup.run()`
-                //   读默认闭包的 this.querySource/this.sessionId ⇒ 生产 sessionId 字段恒 null（零 setter
-                //   调用）⇒ clearSystemPromptSections 与 resetMicrocompactState 的 per-session 效果双失。
-                postCompactCleanup.accept(effQuerySource, effSessionId);
-                // [SM-07] notifyCompaction 按 PROMPT_CACHE_BREAK_DETECTION 门控（DRIFT-9）·
-                //   CC autoCompact.ts:302-304 `if (feature('PROMPT_CACHE_BREAK_DETECTION'))`
-                //   —— feature 关闭时不动 cache-read 基线（旧实现无条件调用）。
-                if (promptCacheBreakDetectionGate.getAsBoolean()) {
-                    notifyCompaction.accept(
-                        (querySource == null || querySource.isEmpty()) ? "compact" : querySource,
-                        effAgentId);
-                }
-                // [G3] 传 effAgentId（ccContext.getAgentId()：主线程=null · 子代理=UUID 串）。
-                PostCompactionState.markPostCompaction(effSessionId, effAgentId);
-                // [IMP-CM-13] SM 成功复位 tracking · CC 对齐 query.ts:519-526 公共复位
-                //   （consecutiveFailures: 0）——autoCompact.ts SM 分支自身不返回 consecutiveFailures，
-                //   但调用方 query.ts:470 `if (compactionResult)` 对任何压缩成功（SM/legacy 同分支）
-                //   执行公共复位 {compacted:true, turnId:uuid(), turnCounter:0, consecutiveFailures:0}，
-                //   故 SM 成功同样复位熔断计数 + 轮换 turnId + 归零 turnCounter（旧注释 DRIFT-10 误读，
-                //   仅看 autoCompact.ts 未见 query.ts 公共复位，属偏离 CC）。recordSuccess 复位后
-                //   tengu_post_autocompact_turn 在 SM 成功后正常发射（LlmAgentLoop:4700-4712 以
-                //   tracking.isCompacted() 为门，CC query.ts:1523-1533 同构）。
-                tracking.recordSuccess();
-                // [compact-signal-fix] 有意与 CC 分歧：CC 的 SM 分支不发任何 onCompactProgress
-                //   事件（CC 全部 14 处调用点都在 compactConversation/reactive 内，且这两事件只
-                //   驱动 TUI spinner 文案，不是进度条）；本仓 Web 进度横幅是 CC 无对应物的自造物，
-                //   用户已裁定补发。start/end 成对由 finally 保证，防止发送键永久卡成停止。
-                log.info("[AutoCompactor] SM 优先压缩成功: preTokens={} postTokens={} · source=SESSION_MEMORY",
-                    smResult.preCompactTokenCount(), smResult.postCompactTokenCount());
-                return new AutoCompactResult(
-                    true,
-                    CompactionResult.buildPostCompactMessages(smResult),
-                    "SESSION_MEMORY",
-                    Math.max(0, smResult.preCompactTokenCount() - smResult.postCompactTokenCount()),
-                    smResult,
-                    // [IMP-A4-3] SM 成功不携带 consecutiveFailures（CC :306-309 SM 分支无该字段）
-                    null);
-            }
-        } finally {
-            // [compact-signal-fix] finally 成对收口：SM 成功 / 返回 null 回落 legacy 分支 / 链中途
-            //   抛异常，三条路都恰好发一次 compact_end ⇒「SM 的 start 一定被闭合」。
-            //   ⛔ 只发事件，**不 catch** —— 异常照常向上抛（SM 调用在下方 legacy try 之外）。
+        } else {
+            // [FIX-SM] effSessionId/effAgentId 来自 ccContext（生产非 null，见上方推导）
+            // [compact-signal-fix] SM 尝试**之前**发 compact_start —— 前端据此把输入框发送键变成
+            //   「停止」（压缩可取消，对齐 CC compact 期间的中断外观）。ccContext != null 守卫
+            //   两处都要（便捷重载 tryAutoCompact / 测试直构会传 null ⇒ 无进度通道）。
+            //   ⛔ 成对性由下方 finally 保证：前端 running 态无超时兜底（仅 compact_end 分支
+            //   hideAfterMs 非 null），缺 end 会把发送键永久卡成停止键（要 F5 才恢复）。
             if (ccContext != null) {
-                ccContext.getOnCompactProgress().accept(new CompactProgressEvent.CompactEnd());
+                ccContext.getOnCompactProgress().accept(new CompactProgressEvent.CompactStart());
                 if (log.isDebugEnabled()) {
-                    log.debug("[AutoCompactor] SM 优先分支 compact_start/compact_end 成对收口（finally）: session={} agent={}",
+                    log.debug("[AutoCompactor] SM 优先分支发 compact_start（压缩横幅置 running）: session={} agent={}",
                         effSessionId, effAgentId);
+                }
+            }
+            try {
+                CompactionResult smResult = trySessionMemoryCompaction(messages, effSessionId, effAgentId, model);
+                if (smResult != null) {
+                    // SM 成功链：setLastSummarizedMessageId(undefined) + runPostCompactCleanup +
+                    // [gate] notifyCompaction + markPostCompaction（INV-8 · autoCompact.ts:287-310）。
+                    // [sm-cursor-sessionize P0-2] 只清本会话游标（旧 static volatile 语义会跨会话清空，
+                    // A 压缩成功 → B 的 lastSummarizedMessageId 被清 → B 的 SM 提取时机错乱）。
+                    SessionMemoryService.setLastSummarizedMessageId(effSessionId, null);
+                    // [P1a F-08] 显式两参传参（querySource + 会话标识）—— 旧 `runPostCompactCleanup.run()`
+                    //   读默认闭包的 this.querySource/this.sessionId ⇒ 生产 sessionId 字段恒 null（零 setter
+                    //   调用）⇒ clearSystemPromptSections 与 resetMicrocompactState 的 per-session 效果双失。
+                    postCompactCleanup.accept(effQuerySource, effSessionId);
+                    // [SM-07] notifyCompaction 按 PROMPT_CACHE_BREAK_DETECTION 门控（DRIFT-9）·
+                    //   CC autoCompact.ts:302-304 `if (feature('PROMPT_CACHE_BREAK_DETECTION'))`
+                    //   —— feature 关闭时不动 cache-read 基线（旧实现无条件调用）。
+                    if (promptCacheBreakDetectionGate.getAsBoolean()) {
+                        notifyCompaction.accept(
+                            (querySource == null || querySource.isEmpty()) ? "compact" : querySource,
+                            effAgentId);
+                    }
+                    // [G3] 传 effAgentId（ccContext.getAgentId()：主线程=null · 子代理=UUID 串）。
+                    PostCompactionState.markPostCompaction(effSessionId, effAgentId);
+                    // [IMP-CM-13] SM 成功复位 tracking · CC 对齐 query.ts:519-526 公共复位
+                    //   （consecutiveFailures: 0）——autoCompact.ts SM 分支自身不返回 consecutiveFailures，
+                    //   但调用方 query.ts:470 `if (compactionResult)` 对任何压缩成功（SM/legacy 同分支）
+                    //   执行公共复位 {compacted:true, turnId:uuid(), turnCounter:0, consecutiveFailures:0}，
+                    //   故 SM 成功同样复位熔断计数 + 轮换 turnId + 归零 turnCounter（旧注释 DRIFT-10 误读，
+                    //   仅看 autoCompact.ts 未见 query.ts 公共复位，属偏离 CC）。recordSuccess 复位后
+                    //   tengu_post_autocompact_turn 在 SM 成功后正常发射（LlmAgentLoop:4700-4712 以
+                    //   tracking.isCompacted() 为门，CC query.ts:1523-1533 同构）。
+                    tracking.recordSuccess();
+                    // [compact-signal-fix] 有意与 CC 分歧：CC 的 SM 分支不发任何 onCompactProgress
+                    //   事件（CC 全部 14 处调用点都在 compactConversation/reactive 内，且这两事件只
+                    //   驱动 TUI spinner 文案，不是进度条）；本仓 Web 进度横幅是 CC 无对应物的自造物，
+                    //   用户已裁定补发。start/end 成对由 finally 保证，防止发送键永久卡成停止。
+                    log.info("[AutoCompactor] SM 优先压缩成功: preTokens={} postTokens={} · source=SESSION_MEMORY",
+                        smResult.preCompactTokenCount(), smResult.postCompactTokenCount());
+                    return new AutoCompactResult(
+                        true,
+                        CompactionResult.buildPostCompactMessages(smResult),
+                        "SESSION_MEMORY",
+                        Math.max(0, smResult.preCompactTokenCount() - smResult.postCompactTokenCount()),
+                        smResult,
+                        // [IMP-A4-3] SM 成功不携带 consecutiveFailures（CC :306-309 SM 分支无该字段）
+                        null,
+                        false);
+                }
+            } finally {
+                // [compact-signal-fix] finally 成对收口：SM 成功 / 返回 null 回落 legacy 分支 / 链中途
+                //   抛异常，三条路都恰好发一次 compact_end ⇒「SM 的 start 一定被闭合」。
+                //   ⛔ 只发事件，**不 catch** —— 异常照常向上抛（SM 调用在下方 legacy try 之外）。
+                if (ccContext != null) {
+                    ccContext.getOnCompactProgress().accept(new CompactProgressEvent.CompactEnd());
+                    if (log.isDebugEnabled()) {
+                        log.debug("[AutoCompactor] SM 优先分支 compact_start/compact_end 成对收口（finally）: session={} agent={}",
+                            effSessionId, effAgentId);
+                    }
                 }
             }
         }
@@ -995,7 +1009,14 @@ public class AutoCompactor {
                 result,
                 // [IMP-A4-3] legacy 成功返回 consecutiveFailures: 0（CC autoCompact.ts:332）
                 //   ——调用方写回 0，与 recordSuccess 内部复位一致（幂等）。
-                0);
+                0,
+                false);
+        } catch (PreCompactBlockedException blocked) {
+            // [Fix-PreCompact-Guard · CC 2.1.334 tWs exe=357482410] PreCompact hook 阻断：
+            // 保留原完整历史、不返回假成功、不递增 consecutiveFailures（consecutiveFailures=null）、不触发熔断。
+            log.warn("[AutoCompactor] PreCompact hook 阻断自动压缩，保留原上下文且不计入熔断: {}",
+                blocked.getMessage());
+            return new AutoCompactResult(false, messages, null, 0, null, null, true);
         } catch (Exception e) {
             // ── 7. 失败计数（autoCompact.ts:334-349，INV-5）──
             // ⚠️ CC 实际源码（grep 自验 2026-08-04）：catch 内 consecutiveFailures 无条件 +1
@@ -1018,7 +1039,7 @@ public class AutoCompactor {
                 log.warn("[AutoCompactor] 熔断器触发: 连续 {} 次失败，本会话跳过后续自动压缩尝试"
                     + "（CC autoCompact.ts:343-348）", nextFailures);
             }
-            return new AutoCompactResult(false, messages, null, 0, null, nextFailures);
+            return new AutoCompactResult(false, messages, null, 0, null, nextFailures, false);
         }
     }
 
@@ -1239,7 +1260,10 @@ public class AutoCompactor {
         //     <li>未压缩（早退/熔断/未达阈值）→ null（CC :254/:264/:276 仅 {wasCompacted:false}）</li>
         //   </ul>
         //   可空 Integer → 调用方读侧 null 安全（未携带 → 不写回 tracking）。
-        Integer consecutiveFailures) {
+        Integer consecutiveFailures,
+        // [Fix-PreCompact-Guard] 是否由 PreCompact hook 阻断（CC 2.1.334 tWs kind='hook_blocked'）：
+        //   true 时 wasCompacted=false、consecutiveFailures=null（不计入熔断）、messages 保持原列表。
+        boolean hookBlocked) {
 
         public AutoCompactResult {
             if (messages == null) {

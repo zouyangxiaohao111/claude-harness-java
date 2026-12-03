@@ -1,5 +1,6 @@
 package com.nexusai.application.agent.tasks;
 
+import com.nexusai.common.SessionKeys;
 import com.nexusai.model.session.dto.AttachmentRequest;
 import com.nexusai.model.session.dto.ChatMessageDto;
 import com.nexusai.repository.session.entity.QueueOperationRecord;
@@ -9,8 +10,11 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -61,6 +65,123 @@ public class NotificationQueue {
 
     /** CC mode 常量：子 agent 仅消费 mode='task-notification' 的通知 (query.ts:1577) */
     public static final String MODE_TASK_NOTIFICATION = "task-notification";
+
+    /**
+     * 内部受信通知来源令牌（仅 {@link NotificationQueue} 内部工厂可签发，外部构造无法伪造）。
+     */
+    public static final class TrustedNotificationToken {
+        private static final TrustedNotificationToken TEAMMATE_TERMINATED =
+            new TrustedNotificationToken("teammate_terminated");
+
+        private final String kind;
+
+        private TrustedNotificationToken(String kind) {
+            this.kind = kind;
+        }
+
+        public String kind() {
+            return kind;
+        }
+    }
+
+    /** 受信 teammate 终态通知 XML 标识（仅服务端 3 个受信终态点经受信工厂构造；<summary> 避开 "Background command " 防误折）。 */
+    public static final String TEAMMATE_TERMINATED_TAG = "<teammate-terminated>";
+
+    /**
+     * 判定队列项是否为服务端受信 teammate_terminated 通知：
+     * 严格要求由内部 {@link #createTrustedTeammateTerminatedItem} 签发 typed 令牌，
+     * 绝不凭正文子串 contains 提权普通后台命令输出。
+     */
+    public static boolean isTeammateTerminationNotification(@Nullable QueueItem item) {
+        return item != null
+            && MODE_TASK_NOTIFICATION.equals(item.mode())
+            && item.trustedNotificationToken() == TrustedNotificationToken.TEAMMATE_TERMINATED;
+    }
+
+    /** 构造受信 teammate_terminated XML 载荷（不包含 "Background command " 前缀，避免 LlmAgentLoop 误折）。 */
+    public static String formatTeammateTerminatedNotification(@Nullable String teamName,
+                                                              @Nullable String agentId,
+                                                              @Nullable String agentName,
+                                                              @Nullable String message) {
+        String safeName = (agentName != null && !agentName.isBlank())
+            ? agentName.trim()
+            : (agentId != null && !agentId.isBlank() ? agentId.trim() : "teammate");
+        String safeMsg = (message != null && !message.isBlank())
+            ? message.trim()
+            : (safeName + " was terminated.");
+        StringBuilder sb = new StringBuilder();
+        sb.append("<task-notification>\n");
+        sb.append(TEAMMATE_TERMINATED_TAG).append('\n');
+        if (teamName != null && !teamName.isBlank()) {
+            sb.append("<team-name>").append(escapeXml(teamName.trim())).append("</team-name>\n");
+        }
+        if (agentId != null && !agentId.isBlank()) {
+            sb.append("<agent-id>").append(escapeXml(agentId.trim())).append("</agent-id>\n");
+        }
+        sb.append("<agent-name>").append(escapeXml(safeName)).append("</agent-name>\n");
+        sb.append("<status>terminated</status>\n");
+        sb.append("<summary>Teammate ").append(escapeXml(safeName)).append(" terminated</summary>\n");
+        sb.append("<result>").append(escapeXml(safeMsg)).append("</result>\n");
+        sb.append("</teammate-terminated>\n");
+        sb.append("</task-notification>");
+        return sb.toString();
+    }
+
+    /** 按附录 A 固定 12 参契约构造受信 teammate_terminated 队列项（ownerSessionId 非法则返回 null）。 */
+    public static QueueItem createTrustedTeammateTerminatedItem(@Nullable String ownerSessionId,
+                                                                @Nullable String teamName,
+                                                                @Nullable String agentId,
+                                                                @Nullable String agentName,
+                                                                @Nullable String message) {
+        String key = canonicalOwnerSessionKey(ownerSessionId);
+        if (key == null) {
+            return null;
+        }
+        String xml = formatTeammateTerminatedNotification(teamName, agentId, agentName, message);
+        return new QueueItem(
+            xml,
+            MODE_TASK_NOTIFICATION,
+            Priority.NEXT,
+            null,
+            null,
+            true,
+            null,
+            false,
+            new MessageOrigin("task-notification", null),
+            key,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            TrustedNotificationToken.TEAMMATE_TERMINATED
+        );
+    }
+
+    private static String escapeXml(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    /** 校验并返回精确 owner 会话键（拦截 null/空白/NO_SESSION；禁止经 deprecated SessionKeys 短化或别名猜测）。 */
+    public static String canonicalOwnerSessionKey(@Nullable String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || SessionKeys.isNoSession(sessionId)) {
+            return null;
+        }
+        String trimmed = sessionId.trim();
+        if (SessionKeys.isNoSession(trimmed)) {
+            return null;
+        }
+        return trimmed;
+    }
+
+    /** 判断候选 sessionId 是否归属同一 ownerSessionId（精确身份匹配，不做别名折叠）。 */
+    public static boolean matchesOwnerSession(@Nullable String candidateSessionId, @Nullable String ownerSessionId) {
+        String a = canonicalOwnerSessionKey(candidateSessionId);
+        String b = canonicalOwnerSessionKey(ownerSessionId);
+        return a != null && a.equals(b);
+    }
 
     /** CC mode 常量：用户输入 (query.ts:1633 consumedCommands 含 mode==='prompt') */
     public static final String MODE_PROMPT = "prompt";
@@ -265,8 +386,29 @@ public class NotificationQueue {
          * {@code CronIdleExecutor} 按同一信封构造 {@code RunRequest.peerExecutionOrigin}。
          * null = 非 peer 项（全部既有 workload）。
          */
-        @Nullable com.nexusai.application.agent.messaging.PeerEnvelope peerEnvelope
+        @Nullable com.nexusai.application.agent.messaging.PeerEnvelope peerEnvelope,
+        /**
+         * [Fix-Lifecycle M1a] 内部受信通知来源令牌（第 18 组件，{@code @JsonIgnore} 不改 wire 协议）：
+         * 仅 {@link NotificationQueue#createTrustedTeammateTerminatedItem} 可签发；全部 2..17 参构造恒 null。
+         */
+        @Nullable @com.fasterxml.jackson.annotation.JsonIgnore TrustedNotificationToken trustedNotificationToken
     ) {
+        /**
+         * 17-arg 兼容构造（trustedNotificationToken=null）— 保留全部既有 17 参构造方（如 PeerRuntimeAdapter）
+         * 源码与字节码兼容，且禁止外部构造冒充受信终态项。
+         */
+        public QueueItem(String value, String mode, @Nullable Priority priority, @Nullable String agentId,
+                         @Nullable String uuid, boolean isMeta, @Nullable String workload,
+                         boolean skipSlashCommands, @Nullable MessageOrigin origin,
+                         @Nullable String sessionId, @Nullable String boundProject,
+                         @Nullable String scheduleId, @Nullable List<AttachmentRequest> attachments,
+                         @Nullable List<ChatMessageDto.UserAttachmentInfo> userAttachments,
+                         @Nullable List<String> imagePasteIds, @Nullable String notifyChats,
+                         @Nullable com.nexusai.application.agent.messaging.PeerEnvelope peerEnvelope) {
+            this(value, mode, priority, agentId, uuid, isMeta, workload, skipSlashCommands, origin,
+                sessionId, boundProject, scheduleId, attachments, userAttachments, imagePasteIds,
+                notifyChats, peerEnvelope, null);
+        }
         /**
          * 15-arg 兼容构造（peerEnvelope=null · notifyChats=null）— [sendmessage-cross-session · B] 既有 15 参
          * canonical 调用方零改动（peer 项只由 {@code PeerRuntimeAdapter} 构造并显式携带信封）。
@@ -408,6 +550,19 @@ public class NotificationQueue {
     /** CC messageQueueManager.ts:53 — const commandQueue: QueuedCommand[] = []（Array + splice） */
     private final List<QueueItem> queue = new ArrayList<>();
 
+    /**
+     * [Fix-Lifecycle 附录 D] 已关闭 task-notification 的 ownerSessionId 集合（按 canonical owner 隔离）。
+     * 进程生命周期保留（严禁任意容量上限/LRU/timer 盲逐出，防晚到回调复活 headless）。
+     */
+    private final Set<String> closedTaskNotificationSessions = ConcurrentHashMap.newKeySet();
+
+    /**
+     * [Fix-Lifecycle 附录 D] 按 ownerSessionId 登记的在飞 task-notification 消费取消钩子：
+     * 与 {@link #closeSessionForTaskNotifications} 共用本类 synchronized 监视器形成严格线性化点，
+     * 消除「已出队/已过 isClosed 检查 → 尚未登记 AgentState → delete 漏 cancel」TOCTOU 窗口。
+     */
+    private final Map<String, Set<Runnable>> activeTaskNotificationDispatches = new ConcurrentHashMap<>();
+
     // ============================================================================
     // [queue-audit] 队列审计 sink（对齐 CC queue-operation · OD-D11）· 仅诊断旁路
     // ============================================================================
@@ -525,11 +680,119 @@ public class NotificationQueue {
     }
 
     /**
-     * 入队（后台通知，默认 LATER）— 对齐 CC enqueuePendingNotification (messageQueueManager.ts:142-149)。
-     * 用户输入永不因系统消息饿死。
+     * [Fix-Lifecycle 附录 D / Fix-Recovery-Close] 原子关闭指定 ownerSessionId 的 task-notification 通道：
+     * 同一 {@code synchronized (this)} 临界区内原子完成 (1) 登记关闭栅栏、(2) 移除该会话全部排队
+     * {@code MODE_TASK_NOTIFICATION} 项、(3) 摘出全部已登记在飞消费取消回调；
+     * <b>释放 {@code NotificationQueue.this} 监视器后</b>再逐个执行取消回调（单回调异常不得跳过余者），
+     * 严禁持 NQ monitor 执行任何外部回调/锁获取/terminate/evict/IO，根治 AB-BA 死锁。
+     * 按 owner 严格隔离，绝不影响其他会话。
+     *
+     * @param ownerSessionId 运行期 owner 会话键（支持 short / 存量派生 UUID；null/空白/NO_SESSION 拒绝并返空）
+     * @return 被原子移除的本会话 {@code MODE_TASK_NOTIFICATION} 项列表
      */
-    public synchronized void enqueuePendingNotification(QueueItem item) {
-        if (item == null) return;
+    public List<QueueItem> closeSessionForTaskNotifications(@Nullable String ownerSessionId) {
+        String key = canonicalOwnerSessionKey(ownerSessionId);
+        if (key == null) {
+            log.warn("NotificationQueue.closeSessionForTaskNotifications: 忽略非法 ownerSessionId={}", ownerSessionId);
+            return List.of();
+        }
+        List<QueueItem> removed;
+        List<Runnable> callbacksToRun;
+        synchronized (this) {
+            closedTaskNotificationSessions.add(key);
+            removed = new ArrayList<>();
+            for (int i = queue.size() - 1; i >= 0; i--) {
+                QueueItem cmd = queue.get(i);
+                if (cmd != null && MODE_TASK_NOTIFICATION.equals(cmd.mode())
+                        && matchesOwnerSession(cmd.sessionId(), key)) {
+                    removed.add(0, cmd);
+                    queue.remove(i);
+                }
+            }
+            Set<Runnable> inFlight = activeTaskNotificationDispatches.remove(key);
+            callbacksToRun = (inFlight != null && !inFlight.isEmpty())
+                ? new ArrayList<>(inFlight) : List.of();
+        }
+        // 以下全部在释放 NotificationQueue.this 监视器后执行，严禁持锁调用任何外部动作
+        for (QueueItem cmd : removed) {
+            submitAudit(auditRecord("remove", cmd));
+        }
+        int cancelledInFlight = 0;
+        for (Runnable cancel : callbacksToRun) {
+            if (cancel == null) continue;
+            try {
+                cancel.run();
+                cancelledInFlight++;
+            } catch (Exception e) {
+                log.warn("NotificationQueue.closeSessionForTaskNotifications: 在飞取消回调异常 session={}: {}",
+                    key, e.toString());
+            }
+        }
+        if (!removed.isEmpty() || cancelledInFlight > 0) {
+            log.info("NotificationQueue.closeSessionForTaskNotifications: session={} 已原子关闭，"
+                    + "移除排队通知={}，取消在飞消费={}", key, removed.size(), cancelledInFlight);
+        }
+        if (!removed.isEmpty()) {
+            fireOnChange();
+        }
+        return removed;
+    }
+
+    /**
+     * [Fix-Lifecycle 附录 D] 查询指定 ownerSessionId 是否已关闭 task-notification 通道。
+     */
+    public synchronized boolean isSessionClosedForTaskNotifications(@Nullable String ownerSessionId) {
+        String key = canonicalOwnerSessionKey(ownerSessionId);
+        return key != null && closedTaskNotificationSessions.contains(key);
+    }
+
+    /**
+     * [Fix-Lifecycle 附录 D] 与 {@link #closeSessionForTaskNotifications} 线性化的在飞消费租约登记。
+     *
+     * <p>同一 synchronized 锁内判定：若会话已关闭，立即返回 {@code null}（调用方绝不启动 run）；
+     * 否则登记 {@code onSessionClose} 并返回释放句柄（在 finally 中关闭摘除）。
+     */
+    public synchronized AutoCloseable registerActiveTaskNotificationDispatch(
+            @Nullable String ownerSessionId, Runnable onSessionClose) {
+        String key = canonicalOwnerSessionKey(ownerSessionId);
+        if (key == null) {
+            return () -> {};
+        }
+        if (closedTaskNotificationSessions.contains(key)) {
+            return null;
+        }
+        Runnable hook = onSessionClose != null ? onSessionClose : () -> {};
+        activeTaskNotificationDispatches
+            .computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet())
+            .add(hook);
+        return () -> {
+            synchronized (NotificationQueue.this) {
+                Set<Runnable> set = activeTaskNotificationDispatches.get(key);
+                if (set != null) {
+                    set.remove(hook);
+                    if (set.isEmpty()) {
+                        activeTaskNotificationDispatches.remove(key, set);
+                    }
+                }
+            }
+        };
+    }
+
+    /**
+     * 入队（后台通知，默认 LATER，返回是否被接收）— 同一 synchronized 锁内校验会话关闭栅栏：
+     * 已关闭 ownerSessionId 的 {@code MODE_TASK_NOTIFICATION} 原子拒入队并 WARN，封堵回队/晚到回调。
+     */
+    public synchronized boolean tryEnqueuePendingNotification(@Nullable QueueItem item) {
+        if (item == null) return false;
+        if (MODE_TASK_NOTIFICATION.equals(item.mode()) && item.sessionId() != null && !item.sessionId().isBlank()) {
+            String key = canonicalOwnerSessionKey(item.sessionId());
+            if (key != null && closedTaskNotificationSessions.contains(key)) {
+                log.warn("NotificationQueue.tryEnqueuePendingNotification: 拒绝已关闭会话的 task-notification 入队"
+                        + " sessionId={} canonical={} uuid={} origin={}",
+                    item.sessionId(), key, item.uuid(), originDesc(item.origin()));
+                return false;
+            }
+        }
         QueueItem normalized = normalizePriority(item, Priority.LATER);
         queue.add(normalized);
         if (log.isDebugEnabled()) {
@@ -541,6 +804,15 @@ public class NotificationQueue {
         submitAudit(auditRecord("enqueue", normalized));
         // [P3] 队列变更通知（事件驱动消费）
         fireOnChange();
+        return true;
+    }
+
+    /**
+     * 入队（后台通知，默认 LATER）— 对齐 CC enqueuePendingNotification (messageQueueManager.ts:142-149)。
+     * 用户输入永不因系统消息饿死。
+     */
+    public synchronized void enqueuePendingNotification(QueueItem item) {
+        tryEnqueuePendingNotification(item);
     }
 
     /** CC :128-135/142-149 — priority 缺省在入队方法内补 (command.priority ?? default)。origin 透传（S07）+ sessionId 透传（CRON-D5）+ boundProject 透传（批次X Q2）。 */
@@ -565,7 +837,8 @@ public class NotificationQueue {
         return new QueueItem(item.value(), item.mode(), fallback, item.agentId(),
             item.uuid(), item.isMeta(), item.workload(), item.skipSlashCommands(), item.origin(),
             item.sessionId(), item.boundProject(), item.scheduleId(), item.attachments(),
-            item.userAttachments(), item.imagePasteIds(), item.notifyChats(), item.peerEnvelope());
+            item.userAttachments(), item.imagePasteIds(), item.notifyChats(), item.peerEnvelope(),
+            item.trustedNotificationToken());
     }
 
     /** debug 日志用 origin 描述（channel → "channel:server"，null → "null"）。 */

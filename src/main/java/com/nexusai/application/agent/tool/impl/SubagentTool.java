@@ -410,6 +410,12 @@ public class SubagentTool implements Tool {
     private BackgroundTaskRunner backgroundTaskRunner;
 
     /**
+     * [Fix-Recovery-Close BLOCKER-2] 可选直注 NotificationQueue（缺省时自动从
+     * {@code backgroundTaskRunner.notificationQueue()} 解析同一实例）。
+     */
+    private com.nexusai.application.agent.tasks.NotificationQueue notificationQueue;
+
+    /**
      * CC isBackgroundTasksDisabled 对等开关 · 对齐 AgentTool.tsx:70-73
      * (CLAUDE_AUTO_BACKGROUND_TASKS / tengu_auto_background_agents 时后台任务禁用).
      * <p>ATS-13 sync-background race: run_in_background=true 但后台任务被禁用时,
@@ -1226,6 +1232,29 @@ public class SubagentTool implements Tool {
         this.backgroundTaskRunner = backgroundTaskRunner;
         if (log.isDebugEnabled()) {
             log.debug("[SubagentTool] Phase 3: BackgroundTaskRunner 注入完成");
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setNotificationQueue(com.nexusai.application.agent.tasks.NotificationQueue notificationQueue) {
+        this.notificationQueue = notificationQueue;
+    }
+
+    private com.nexusai.application.agent.tasks.NotificationQueue resolveNotificationQueue(
+            BackgroundTaskRunner runnerRef) {
+        if (this.notificationQueue != null) {
+            return this.notificationQueue;
+        }
+        return runnerRef != null ? runnerRef.notificationQueue() : null;
+    }
+
+    private static void closeSessionLeaseQuietly(AutoCloseable lease) {
+        if (lease != null) {
+            try {
+                lease.close();
+            } catch (Exception ignore) {
+                // best-effort lease release
+            }
         }
     }
 
@@ -3180,16 +3209,19 @@ public class SubagentTool implements Tool {
             // [D4/D11] 路由到公共 setAgentColor(agentType, color) 单一真源（agentColorManager.ts:52-66）
             setAgentColor(subagentType, color);
         }
+        String resolvedEffort = SpawnInProcess.normalizeAbsoluteEffort(
+            agentDef != null ? agentDef.effort().orElse(null) : null);
         String parentSessionId = ctx != null && ctx.sessionId() != null
             ? ctx.sessionId() : null;
-        // [Batch2 S1] cwd = 当前会话 cwd（对齐 CC spawnMultiAgent.ts:337 workingDir = cwd || getCwd()，
-        //   落盘 config.json members.cwd）；无 sessionId 回落 user.dir。
-        String spawnCwd = CwdResolution.getCwd(parentSessionId);
-        if (spawnCwd == null || spawnCwd.isBlank()) {
-            spawnCwd = System.getProperty("user.dir", ".");
-        }
+        // [fix-resume] 严禁对 teammate 走 user.dir 兜底：仅当 parentSessionId 合法时按显式会话解析 cwd，
+        //   非法/缺失时传 null 交 SpawnInProcess.requireLeaderSessionId fail-loud。
+        String spawnCwd = (parentSessionId != null && !parentSessionId.isBlank()
+                && !com.nexusai.common.SessionKeys.isNoSession(parentSessionId))
+            ? CwdResolution.getCwd(parentSessionId)
+            : null;
         SpawnInProcess.InProcessSpawnConfig config = new SpawnInProcess.InProcessSpawnConfig(
-            name, teamName, prompt, color, planModeRequired, resolvedModel, subagentType, spawnCwd);
+            name, teamName, prompt, color, planModeRequired, resolvedModel, subagentType, spawnCwd,
+            null, resolvedEffort, null, false);
         SpawnInProcess.SpawnContext spawnCtx = new SpawnInProcess.SpawnContext(parentSessionId, call.id());
         SpawnInProcess.InProcessSpawnOutput out = spawnInProcess.spawnInProcessTeammate(config, spawnCtx);
         if (!out.success()) {
@@ -3569,9 +3601,19 @@ public class SubagentTool implements Tool {
                 ToolUseContext parentTUCForSession = parentCtx;
                 String parentSessionId = parentTUCForSession != null && parentTUCForSession.sessionId() != null
                     ? parentTUCForSession.sessionId() : null;
-                BackgroundTask task = runnerRef.registerAsyncAgent(
+                BackgroundTaskRunner.AsyncAgentRegistration registration = runnerRef.registerAsyncAgentOwned(
                     agentId, description, prompt,
                     selectedAgent.agentType(), null, parentSessionId);
+                if (registration == null
+                        || registration.task() == null
+                        || registration.abortController() == null) {
+                    log.error("[SubagentTool] Async agent owned registration unavailable: agentId={} sessionId={}",
+                        agentId, parentSessionId);
+                    return ToolResult.error(toolUseId,
+                        "Failed to start async subagent: owned registration unavailable (" + agentId + ")");
+                }
+                BackgroundTask task = registration.task();
+                final AbortController taskAbort = registration.abortController();
                 // [IMP-G4 C7] name→agentId 注册 · 对齐 CC AgentTool.tsx:703-712
                 //   （registerAsyncAgent 之后、spawn 启动之前 —— spawn 失败不残留 stale entry；
                 //   sync agents skipped：coordinator 被阻塞，SendMessage 路由不适用）。
@@ -3581,9 +3623,6 @@ public class SubagentTool implements Tool {
                     registerAsyncAgentName(agentNameRegistry, parentSessionId, registeredName,
                         agentId);
                 }
-                // OPD-TP-21: 取 task-scoped AbortController（runner registerAsyncAgent 创建并保存）·
-                //   killAsyncAgent → abort() 经本实例直达 worker（对齐 CC AgentTool.tsx:735 + runAgent.ts:524-525）
-                final AbortController taskAbort = runnerRef.taskAbortController(task.id());
                 // 异步执行 (后置启动, 不阻塞当前 turn)
                 // [2026-08-26 父TUC 修复] parentCtx（doExecute ctx 透传）非 null，替代 mainLoop（恒 null）
                 final ToolUseContext parentTUC = parentCtx != null
@@ -3592,8 +3631,8 @@ public class SubagentTool implements Tool {
                 final String effectiveModel = model != null ? model : defaultModel;
                 final AgentDefinition sel = selectedAgent;
                 final String ag = agentId;
-                // [Phase A 任务 6] 构造 AsyncAgentFinalizer (注入 runner, 集中收敛终态化逻辑)
-                AsyncAgentFinalizer finalizer = new AsyncAgentFinalizer(runnerRef);
+                // [Fix-Recovery-Finalizer] 构造绑定 (parentSessionId, taskAbort) 代际所有权的 AsyncAgentFinalizer
+                AsyncAgentFinalizer finalizer = AsyncAgentFinalizer.owned(runnerRef, parentSessionId, taskAbort);
                 // [批 4b-1] 原 [IMP-D F4/M-05]「调度线程捕获父会话 projectRoot → asyncWorker 注入 →
                 //   finally restore」回放块已删：AutoMemPaths.CURRENT_PROJECT_ROOT ThreadLocal 载体
                 //   删除，无可回放对象（用户铁律：会话态一律显式传参，回放不算合规）。
@@ -3602,10 +3641,11 @@ public class SubagentTool implements Tool {
                 //   %X{sessionId}/%X{reqId} 前缀（本批已移除）与 (b) TaskSystemConfig.isTodoV2Enabled()
                 //   读 MDC reqId（本批已改为**进程级**判定）。会话标识改由各调用点**显式传参**。
                 Thread asyncWorker = new Thread(() -> {
-                    // [批 4b-1] 原「capture 线程原值 -> set 父值 -> finally restore」回放块已删：
-                    //   AutoMemPaths.CURRENT_PROJECT_ROOT ThreadLocal 载体删除，无可回放对象
-                    //   （用户铁律：会话态一律显式传参，回放不算合规）。
+                    boolean ownedFinalized = false;
                     try {
+                        if (!runnerRef.isAsyncAgentOwnedBy(ag, parentSessionId, taskAbort)) {
+                            return;
+                        }
                         ToolRegistry subagentToolRegistry = createSubagentToolRegistry(sel, true);
                         String effectiveSystemPrompt = getEffectiveSystemPrompt(sel, parentTUC);
                         SubagentExecutor exec = new SubagentExecutor(
@@ -3675,12 +3715,12 @@ public class SubagentTool implements Tool {
                         //   unpackAgentId(taskId)，根治"执行记录找不到"（此前 create() 内部重新 createAgentId()
                         //   导致 transcript 键 ≠ unpack(taskId)）。
                         exec.setAgentIdOverride(agentId);
+                        if (!runnerRef.isAsyncAgentOwnedBy(ag, parentSessionId, taskAbort)) {
+                            return;
+                        }
                         SubagentExecutor.SubagentResult res = exec.execute(
                             prompt, sel.agentType(), effectiveModel, forkParams);
-                        // [S4 P1 差异项 6] runAsyncAgentLifecycle 三态路由 (CC agentToolUtils.ts:624/659/673):
-                        //   status='aborted' (SubagentExecutor abort 早停 / state.cancel) → killed 路径,
-                        //   partialResult = res.summaryText() (对齐 CC extractPartialResult :658);
-                        //   否则 → completed (usage/totalTokens 随 AsyncAgentResult 透传).
+                        // [Fix-Recovery-Finalizer] 三态终态化一律走 owned 代际门；旧绑定已逐出则零副作用跳过
                         if ("aborted".equals(res.status())) {
                             log.info("Async subagent {} 被 kill: agentId={} partialLen={}",
                                 sel.agentType(), ag,
@@ -3688,48 +3728,35 @@ public class SubagentTool implements Tool {
                             AsyncAgentResult killed = AsyncAgentResult.killed(
                                 res.summaryText(), res.usage(), res.totalTokens(),
                                 res.totalDurationMs(), ag.toString());
-                            finalizer.finalizeKilled(ag.toString(), killed);
+                            ownedFinalized = finalizer.finalizeKilledOwned(ag.toString(), killed);
                         } else if ("failed".equals(res.status())) {
-                            // [fix-toolcall-fault B] 错误退出（结论=错误文本）→ 走真 FAILED 通道
-                            //   （对齐 CC failAsyncAgent agentToolUtils.ts:671-681：task 落 failed
-                            //   + 通知 status:'failed' + error:msg）。旧实现无此分支 → 失败的
-                            //   async agent 被写成 COMPLETED（父 Agent 看到"完成"的空话）。
                             log.warn("Async subagent {} 失败: agentId={} err={}",
                                 sel.agentType(), ag, res.summaryText());
-                            finalizer.finalizeFailed(ag.toString(), res.summaryText());
+                            ownedFinalized = finalizer.finalizeFailedOwned(ag.toString(), res.summaryText());
                         } else {
                             log.info("Async subagent {} 完成: agentId={}", sel.agentType(), ag);
-                            // [Phase A 任务 6] 成功路径: 走 AsyncAgentFinalizer 写入 COMPLETED
-                            // (替代原 Phase 3 的 enqueueAgentNotification 路径 — 现在由 completeAsyncAgent
-                            //  内部 enqueue 通知 + 写 outputFile, 统一收敛终态)
                             AsyncAgentResult success = AsyncAgentResult.success(
                                 res.summaryText(), res.totalToolUseCount(),
                                 res.totalDurationMs(), ag.toString(),
                                 res.totalTokens(), res.usage());
-                            finalizer.finalize(ag.toString(), success);
+                            ownedFinalized = finalizer.finalizeOwned(ag.toString(), success);
                         }
                     } catch (Exception e) {
                         log.error("Async subagent {} 失败: {}", sel.agentType(), e.getMessage());
-                        // [Phase A 任务 6] 失败路径: 同样走 AsyncAgentFinalizer (失败结果)
-                        // summary 字段作为错误描述写入 outputFile
-                        // [fix-toolcall-fault B] 改走 finalizeFailed：旧路径 finalize(非 null result)
-                        //   内部是 completeAsyncAgent → 写 COMPLETED（失败被掩成完成）。CC 同场景
-                        //   catch → failAsyncAgent + status:'failed'（agentToolUtils.ts:670-681）。
-                        finalizer.finalizeFailed(ag.toString(),
+                        ownedFinalized = finalizer.finalizeFailedOwned(ag.toString(),
                             "Subagent " + sel.agentType() + " failed: " + e.getMessage());
                     } finally {
-                        // 对齐 CC stop-pending：worker 真正退出后才清标记（killAsyncAgent 发起 stop 时加入）。
-                        //   spawn 与 resume 两条 worker 都必须清 —— 否则标记永久残留，该 agent 后续 resume
-                        //   会被误判为「still stopping」。
-                        runnerRef.clearStopPending(ag.toString());
-                        // P0-2 修复: 异步线程结束时清理 tracker key, 阻止 sessionCwd map 无界增长.
-                        //   [acc8 复核 · 理由已更正] 原注释写「避免 activeSessionCount 单调递增」——
-                        //   该读点实测 0 调用方（:2173-2179 已登记）、且该访问器已随 misc1 删除，故理由
-                        //   空转；真实理由是防 map 泄漏。
+                        // [Fix-Recovery-Finalizer] 仅按 (parentSessionId, taskAbort) 清理本代际 stop-pending，
+                        // 绝不误清同 id 新代际的 stop-pending，也不因已解绑留下旧 flag
+                        boolean clearedOwnStopPending =
+                            runnerRef.clearStopPendingOwned(ag.toString(), parentSessionId, taskAbort);
+                        // P0-2 修复: 按本次调用唯一 toolUseId 清理 tracker key（与 agentId 无关），防 map 泄漏
                         WorktreeCwdTracker.clearCwd("tool-" + toolUseId);
-                        // [IMP-G4 C7] 终态注销 name→agentId（避免映射残留指向已终止 agentId ·
-                        //   CC React 状态随会话结束 GC，Java 显式注销等价位）
-                        if (registeredName != null && agentNameRegistry != null) {
+                        // [Fix-Recovery-Finalizer] 仅当本代际胜出终态化，或本代际自身 stopPending 刚刚清理且
+                        // 无活跃新代际占位时才注销名册；旧绑定已被逐出/换代则跳过 unregister
+                        if (registeredName != null && agentNameRegistry != null
+                                && (ownedFinalized
+                                    || (clearedOwnStopPending && !runnerRef.hasActiveAsyncAgent(ag.toString())))) {
                             agentNameRegistry.unregister(parentSessionId, registeredName, ag.toString());
                             if (log.isDebugEnabled()) {
                                 log.debug("[SubagentTool] [IMP-G4 C7] 终态注销 name→agentId: name='{}' "
@@ -3737,10 +3764,20 @@ public class SubagentTool implements Tool {
                                     registeredName, ag);
                             }
                         }
-                        }
+                    }
                 }, "async-subagent-" + ag);
                 asyncWorker.setDaemon(true);
-                asyncWorker.start();
+                try {
+                    asyncWorker.start();
+                } catch (Throwable t) {
+                    runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                    runnerRef.clearStopPendingOwned(task.id(), parentSessionId, taskAbort);
+                    if (registeredName != null && agentNameRegistry != null
+                            && !runnerRef.hasActiveAsyncAgent(ag)) {
+                        agentNameRegistry.unregister(parentSessionId, registeredName, ag);
+                    }
+                    throw t;
+                }
 
                 log.info("Async subagent started: taskId={} agentId={} type={}",
                     taskId, agentId, selectedAgent.agentType());
@@ -4106,157 +4143,263 @@ public class SubagentTool implements Tool {
             throw new IllegalStateException(
                 "BackgroundTaskRunner not injected into SubagentTool; cannot run resume async agent");
         }
-        BackgroundTaskRunner runnerRef = backgroundTaskRunner;
+        final BackgroundTaskRunner runnerRef = backgroundTaskRunner;
         // Phase 4 (cron-notify): 创建会话 sessionId 由调用方透传（tool-exec 池线程无 MDC）——
         // resume 续跑任务完成通知须注入创建会话回合。
         ToolUseContext parentTUCForSession = createSessionId != null
             ? ToolUseContext.of(null, createSessionId) : null;
-        String parentSessionId = parentTUCForSession != null && parentTUCForSession.sessionId() != null
+        final String parentSessionId = parentTUCForSession != null && parentTUCForSession.sessionId() != null
             ? parentTUCForSession.sessionId() : null;
-        BackgroundTask task = runnerRef.registerAsyncAgent(
-            agentId, description, prompt, selectedAgent.agentType(), null, parentSessionId);
-        // OPD-TP-21: 取 task-scoped AbortController → 注入 worker（kill 直达；对齐 CC runAgent.ts:524-525）
-        final AbortController taskAbort = runnerRef.taskAbortController(task.id());
-        if (log.isDebugEnabled()) {
-            log.debug("[SubagentTool] executeResumeAsync: taskId={} type={} resumed.size={} fork={} worktree={} crsSeen={} crsRepl={}",
-                task.id(), selectedAgent.agentType(),
-                resumedMessages == null ? 0 : resumedMessages.size(),
-                forkParentSystemPrompt != null && !forkParentSystemPrompt.isBlank(),
-                resumedWorktreePath,
-                contentReplacementState != null ? contentReplacementState.seenIds().size() : 0,
-                contentReplacementState != null ? contentReplacementState.replacements().size() : 0);
-        }
-        final ToolUseContext parentTUC = mainLoop != null ? mainLoop.getCurrentToolUseContext() : null;
-        final AgentDefinition sel = selectedAgent;
-        final String ag = agentId;
-        final String fp = forkParentSystemPrompt;
-        final String rw = resumedWorktreePath;
-        final List<AgentMessage> rm = resumedMessages;
-        final ContentReplacementState crs = contentReplacementState;
-        // [D12/#25] resume 模型现算 · 对齐 CC resumeAgent.ts:151-156 + :179：
-        //   resolvedAgentModel = getAgentModel(selectedAgent.model, mainLoopModel, undefined, permissionMode)，
-        //   runAgent model:undefined 内部解析 → Java effectiveModel = resolve(agent.model, mainLoopModel, null, null)。
-        //   原实现 sel.model().orElse(defaultModel) 直接用 agent 定义模型串，绕过继承/别名解析链；
-        //   parentModel = resolveParentModel()（mainLoop.getModelForCall() ?? defaultModel，CC options.mainLoopModel 语义）。
-        //   [G-7] 透传父当前 permissionMode（CC resumeAgent.ts:179 4 参 getAgentModel）——'inherit' + plan
-        //   模式的 opusplan→Opus / haiku→Sonnet 升级由 AgentModelResolver 判定。
-        final PermissionMode resumePermissionMode = currentPermissionMode(parentTUC);
-        final String effectiveModel = com.nexusai.application.agent.subagent.AgentModelResolver.resolve(
-            sel.model().orElse(null), resolveParentModel(), null,
-            resumePermissionMode == null ? null : resumePermissionMode.name(),
-            settingsSubagentModelId());
-        // [D12 数据流日志] resume 模型现算结果（CC resumeAgent.ts:151-156 resolvedAgentModel）——
-        //   暴露 agentModel/parentModel/permissionMode/effectiveModel 供线上排查 + 聚焦测试可观测 seam。
-        if (log.isDebugEnabled()) {
-            log.debug("[SubagentTool] executeResumeAsync D12 模型解析: agentModel={}, parentModel={}, "
-                    + "permissionMode={}, effectiveModel={} (CC resumeAgent.ts:151-156)",
-                sel.model().orElse(null), resolveParentModel(), resumePermissionMode, effectiveModel);
-        }
-        AsyncAgentFinalizer finalizer = new AsyncAgentFinalizer(runnerRef);
-        // [IMP-D F4/M-05] resume 调度线程（调用线程）捕获父会话 projectRoot → 注入
-        // [批 4b-1] 原「resume 调度线程捕获父会话 projectRoot -> asyncWorker 新线程注入 ->
-        //   finally restore」回放块已删（CURRENT_PROJECT_ROOT ThreadLocal 载体删除，无可回放对象）。
-        // [批 3c] 原 [reqId MDC 传播] 回放块已删（同 executeAsync 的 WHY：logback 前缀已移除 +
-        //   isTodoV2Enabled 判定已进程级；会话标识一律显式传参）。
-        // [批 4b-1] 原「⚠ 下方 AutoMemPaths projectRoot 回放仍承重」注记作废：该回放已删。
-        Thread asyncWorker = new Thread(() -> {
-            try {
-                // [FORK-05] fork-resume 判定 = forkParentSystemPrompt 非空（CC isResumedFork；
-                //   resumeAgent.ts:161-164 workerTools 分支 + :190 useExactTools）——fork-resume 走父精确
-                //   工具池（绕过 4-SET 过滤），非 fork resume 走常规过滤（行为不变）
-                boolean isResumedFork = fp != null && !fp.isBlank();
-                ToolRegistry subagentToolRegistry = createSubagentToolRegistry(sel, true, isResumedFork);
-                String effectiveSystemPrompt = getEffectiveSystemPrompt(sel, parentTUC);
-                SubagentExecutor exec = new SubagentExecutor(
-                    subagentToolRegistry, hookRegistry, mainLoop,
-                    llmProviderFactory, effectiveProviderConfig(effectiveModel),
-                    effectiveModel,
-                    effectiveSystemPrompt,
-                    parentTUC
-                );
-                // [IMP-SP2-08] PROMPT_CACHE_BREAK_DETECTION 门注入（resume 续跑路径同样命中
-                //   finally cleanupAgentTracking；null-safe 默认关）
-                exec.setFeatureFlags(featureFlags);
-                // [ACP 权限] new 实例不共享 Spring 注入，必须显式带 gate。
-                exec.setPermissionGate(permissionGate);
-                // [usage-gateway] 子代理用量并入父会话账目（子节点归属 + 账本绑定）· null 安全
-                //   （resume 续跑复用原 agentId → 归属解析优先复用账本已有节点，层级不漂移）
-                exec.setUsageLedgerRegistry(usageLedgerRegistry);
-                // [agent-summary-providerType] 摘要旁路协议解析来源（resume 路径 · new 实例必须显式注入）
-                exec.setModelConfigResolver(modelConfigResolver);
-                // OPD-TP-21: 注入 task-scoped AbortController（resume 续跑同样可被 kill 中断）
-                exec.setTaskAbortController(taskAbort);
-                // [MCP-I-9 返工 R1+R2] MCP 装配：McpTransportFactory + supplier + name resolver（resume 路径）
-                applyMcpWiring(exec);
-                // [R31-03 返工] 周期摘要装配（resume 路径 · resumeAgent.ts:250-253 三 flag 或）
-                applySummaryWiring(exec, SubagentExecutor.SummarySpawnPath.RESUME);
-                // [RF-2 ①] AgentProgress 通道上下文（resume 无父 tool_use block → toolUseId=null）
-                exec.setSummaryToolUseId(null);
-                exec.setSummaryDescription(description);
-                // 注意: resume 不设 effectiveIsolation (worktree) — Step 18 按 resumedWorktreePath
-                //   复用原 worktree, 不应触发新建隔离 worktree (CC resumeAgent.ts:82-97/192).
-                exec.setSkillPreloader(skillPreloader);
-                if (telemetry != null) exec.setTelemetry(telemetry);
-                // [A5-2] 子 Agent 预算求和分派 mapper 注入（null 安全 → 回落 anthropic 语义）
-                exec.setModelMapper(modelMapper);
-                exec.setProviderMapper(providerMapper);
-                exec.setTranscriptClassifierEnabled(transcriptClassifierEnabled);
-                // [IMP-SUB-25 返工 R2 接线归零] handoff 安全分类器注入（4 构造点对称）
-                exec.setYoloClassifier(yoloClassifier);
-                exec.setDeferContextModifier(true);
-                exec.setContextFactory(contextFactory);
-                // [IMP-G4 组11-1] Subagent hard_metrics + 按名路由注册表注入（resume is_async=true；
-                //   resume 不 re-register name→agentId，CC resumeAgent.ts:198-205 skip name-registry）
-                if (analyticsTracker != null) exec.setAnalyticsTracker(analyticsTracker);
-                if (agentNameRegistry != null) exec.setAgentNameRegistry(agentNameRegistry);
-                exec.setAsyncExecution(true);
-                // fork resume: forkParentSystemPrompt 透传; 非 fork: 传 null → SubagentExecutor 自算系统提示
-                // [RES-R2] agentIdOverride=ag 透传原键 · 对齐 CC resumeAgent.ts:240 override.agentId:
-                //   SubagentExecutor Step 5 优先用原 agentId 续写 transcript/metadata (二次 resume 读到
-                //   pre-resume transcript, 而非新键空 transcript).
-                // [RES-R6] crs 透传 · 对齐 CC resumeAgent.ts:194 contentReplacementState:
-                //   SubagentExecutor Step 20 注入 query loop session state（null = feature off 默认 create）。
-                // [RES-SP31-1 返工] append 不在此透传（fork-only，CC 真源修正）：fork resume 的
-                //   forkParentSystemPrompt（fp）已含 append（ResumeService rendered/重建路径），
-                //   非 fork resume 系统提示不含 append（runAgent.ts:508-518）→ 无 append 通道。
-                SubagentExecutor.ForkPathParams resumeForkParams = new SubagentExecutor.ForkPathParams(
-                    null, null, fp, null, rm, rw, ag, crs);
-                SubagentExecutor.SubagentResult res = exec.execute(
-                    prompt, sel.agentType(), effectiveModel, resumeForkParams);
-                if ("aborted".equals(res.status())) {
-                    log.info("[SubagentTool] Resume async agent {} 被 kill: agentId={} partialLen={}",
-                        sel.agentType(), ag, res.summaryText() != null ? res.summaryText().length() : 0);
-                    AsyncAgentResult killed = AsyncAgentResult.killed(
-                        res.summaryText(), res.usage(), res.totalTokens(),
-                        res.totalDurationMs(), ag.toString());
-                    finalizer.finalizeKilled(ag.toString(), killed);
-                } else if ("failed".equals(res.status())) {
-                    // [fix-toolcall-fault B] resume 路径同三态：错误退出 → 真 FAILED 通道（CC :671）
-                    log.warn("[SubagentTool] Resume async agent {} 失败: agentId={} err={}",
-                        sel.agentType(), ag, res.summaryText());
-                    finalizer.finalizeFailed(ag.toString(), res.summaryText());
-                } else {
-                    log.info("[SubagentTool] Resume async agent {} 完成: agentId={}", sel.agentType(), ag);
-                    AsyncAgentResult success = AsyncAgentResult.success(
-                        res.summaryText(), res.totalToolUseCount(),
-                        res.totalDurationMs(), ag.toString(),
-                        res.totalTokens(), res.usage());
-                    finalizer.finalize(ag.toString(), success);
+        final com.nexusai.application.agent.tasks.NotificationQueue nq = resolveNotificationQueue(runnerRef);
+        final boolean hasOwnerFence = nq != null && parentSessionId != null && !parentSessionId.isBlank();
+
+        // [Fix-Recovery-Close BLOCKER-2] 普通 subagent resume 绑定同一 ownerSessionId 的关闭 lease 与
+        // startupLock 线性化握手：
+        // - 关闭先赢：拒绝 registerAsyncAgent 与起线程，0 RUNNING / 0 Framework / 0 Provider；
+        // - 启动先赢：凭本次注册新建的 taskAbort 引用精确 cancelOwnedAsyncAgent，绝不误杀同 id 新注册；
+        // - startupLock 内严禁反向调用 NotificationQueue，所有取消动作在释放 NQ 与 startupLock 后执行。
+        final Object startupLock = new Object();
+        final java.util.concurrent.atomic.AtomicBoolean cancelledBySessionClose =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<String> registeredTaskIdRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<AbortController> registeredAbortRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicBoolean workerStartedRef =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<AutoCloseable> leaseHolder =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+        if (hasOwnerFence) {
+            AutoCloseable lease = nq.registerActiveTaskNotificationDispatch(parentSessionId, () -> {
+                String tid;
+                AbortController ac;
+                synchronized (startupLock) {
+                    cancelledBySessionClose.set(true);
+                    tid = registeredTaskIdRef.get();
+                    ac = registeredAbortRef.get();
                 }
-            } catch (Exception e) {
-                log.error("[SubagentTool] Resume async agent {} 失败: {}", sel.agentType(), e.getMessage(), e);
-                // [fix-toolcall-fault B] 同主路径：异常 → finalizeFailed（旧 finalize 会写 COMPLETED）
-                finalizer.finalizeFailed(ag.toString(),
-                    "Subagent " + sel.agentType() + " resume failed: " + e.getMessage());
-            } finally {
-                // 对齐 CC stop-pending：resume worker 真正退出后才清标记（killAsyncAgent 发起时加入）。
-                runnerRef.clearStopPending(ag.toString());
+                if (tid != null && ac != null) {
+                    runnerRef.cancelOwnedAsyncAgent(tid, parentSessionId, ac, true);
+                } else if (ac != null) {
+                    ac.abort();
+                }
+            });
+            if (lease == null) {
+                log.warn("[SubagentTool] executeResumeAsync 拒绝启动（owner 会话已关闭）: agentId={} session={}",
+                    agentId, parentSessionId);
+                throw new IllegalStateException(
+                    "Cannot resume async agent: owner session is closed (" + parentSessionId + ")");
             }
-        }, "resume-subagent-" + ag);
-        asyncWorker.setDaemon(true);
-        asyncWorker.start();
-        log.info("[SubagentTool] Resume async agent started: taskId={} agentId={} type={}",
-            task.id(), agentId, selectedAgent.agentType());
+            leaseHolder.set(lease);
+        }
+
+        try {
+            if (cancelledBySessionClose.get()
+                    || (hasOwnerFence && nq.isSessionClosedForTaskNotifications(parentSessionId))) {
+                throw new IllegalStateException(
+                    "Cannot resume async agent: owner session was closed before registration (" + parentSessionId + ")");
+            }
+
+            final BackgroundTask task;
+            final AbortController taskAbort;
+            final boolean registrationRejected;
+            synchronized (startupLock) {
+                if (cancelledBySessionClose.get()) {
+                    task = null;
+                    taskAbort = null;
+                    registrationRejected = false;
+                } else {
+                    BackgroundTaskRunner.AsyncAgentRegistration reg = runnerRef.registerAsyncAgentOwned(
+                        agentId, description, prompt, selectedAgent.agentType(), null, parentSessionId);
+                    if (reg == null || reg.task() == null || reg.abortController() == null) {
+                        task = null;
+                        taskAbort = null;
+                        registrationRejected = true;
+                    } else {
+                        task = reg.task();
+                        taskAbort = reg.abortController();
+                        registrationRejected = false;
+                        registeredTaskIdRef.set(task.id());
+                        registeredAbortRef.set(taskAbort);
+                    }
+                }
+            }
+            if (registrationRejected) {
+                throw new IllegalStateException(
+                    "Cannot resume async agent: owned registration unavailable (" + agentId + ")");
+            }
+            if (task == null) {
+                throw new IllegalStateException(
+                    "Cannot resume async agent: owner session was closed before registration (" + parentSessionId + ")");
+            }
+            if (cancelledBySessionClose.get()
+                    || (taskAbort != null && taskAbort.isCancelled())
+                    || (hasOwnerFence && nq.isSessionClosedForTaskNotifications(parentSessionId))) {
+                runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                runnerRef.clearStopPendingOwned(task.id(), parentSessionId, taskAbort);
+                throw new IllegalStateException(
+                    "Cannot resume async agent: owner session was closed during registration (" + parentSessionId + ")");
+            }
+            if (log.isDebugEnabled()) {
+                log.debug("[SubagentTool] executeResumeAsync: taskId={} type={} resumed.size={} fork={} worktree={} crsSeen={} crsRepl={}",
+                    task.id(), selectedAgent.agentType(),
+                    resumedMessages == null ? 0 : resumedMessages.size(),
+                    forkParentSystemPrompt != null && !forkParentSystemPrompt.isBlank(),
+                    resumedWorktreePath,
+                    contentReplacementState != null ? contentReplacementState.seenIds().size() : 0,
+                    contentReplacementState != null ? contentReplacementState.replacements().size() : 0);
+            }
+            final ToolUseContext parentTUC = mainLoop != null ? mainLoop.getCurrentToolUseContext() : null;
+            final AgentDefinition sel = selectedAgent;
+            final String ag = agentId;
+            final String fp = forkParentSystemPrompt;
+            final String rw = resumedWorktreePath;
+            final List<AgentMessage> rm = resumedMessages;
+            final ContentReplacementState crs = contentReplacementState;
+            final PermissionMode resumePermissionMode = currentPermissionMode(parentTUC);
+            final String effectiveModel = com.nexusai.application.agent.subagent.AgentModelResolver.resolve(
+                sel.model().orElse(null), resolveParentModel(), null,
+                resumePermissionMode == null ? null : resumePermissionMode.name(),
+                settingsSubagentModelId());
+            if (log.isDebugEnabled()) {
+                log.debug("[SubagentTool] executeResumeAsync D12 模型解析: agentModel={}, parentModel={}, "
+                        + "permissionMode={}, effectiveModel={} (CC resumeAgent.ts:151-156)",
+                    sel.model().orElse(null), resolveParentModel(), resumePermissionMode, effectiveModel);
+            }
+            // [Fix-Recovery-Finalizer] 绑定本次 (parentSessionId, taskAbort) 代际所有权
+            AsyncAgentFinalizer finalizer = AsyncAgentFinalizer.owned(runnerRef, parentSessionId, taskAbort);
+            Thread asyncWorker = new Thread(() -> {
+                try {
+                    if (cancelledBySessionClose.get()
+                            || (taskAbort != null && taskAbort.isCancelled())
+                            || (hasOwnerFence && nq.isSessionClosedForTaskNotifications(parentSessionId))
+                            || !runnerRef.isAsyncAgentOwnedBy(task.id(), parentSessionId, taskAbort)) {
+                        runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                        return;
+                    }
+                    // [FORK-05] fork-resume 判定 = forkParentSystemPrompt 非空（CC isResumedFork；
+                    //   resumeAgent.ts:161-164 workerTools 分支 + :190 useExactTools）——fork-resume 走父精确
+                    //   工具池（绕过 4-SET 过滤），非 fork resume 走常规过滤（行为不变）
+                    boolean isResumedFork = fp != null && !fp.isBlank();
+                    ToolRegistry subagentToolRegistry = createSubagentToolRegistry(sel, true, isResumedFork);
+                    String effectiveSystemPrompt = getEffectiveSystemPrompt(sel, parentTUC);
+                    SubagentExecutor exec = new SubagentExecutor(
+                        subagentToolRegistry, hookRegistry, mainLoop,
+                        llmProviderFactory, effectiveProviderConfig(effectiveModel),
+                        effectiveModel,
+                        effectiveSystemPrompt,
+                        parentTUC
+                    );
+                    exec.setFeatureFlags(featureFlags);
+                    exec.setPermissionGate(permissionGate);
+                    exec.setUsageLedgerRegistry(usageLedgerRegistry);
+                    exec.setModelConfigResolver(modelConfigResolver);
+                    // OPD-TP-21: 注入 task-scoped AbortController（resume 续跑同样可被 kill/session-close 中断）
+                    exec.setTaskAbortController(taskAbort);
+                    applyMcpWiring(exec);
+                    applySummaryWiring(exec, SubagentExecutor.SummarySpawnPath.RESUME);
+                    exec.setSummaryToolUseId(null);
+                    exec.setSummaryDescription(description);
+                    exec.setSkillPreloader(skillPreloader);
+                    if (telemetry != null) exec.setTelemetry(telemetry);
+                    exec.setModelMapper(modelMapper);
+                    exec.setProviderMapper(providerMapper);
+                    exec.setTranscriptClassifierEnabled(transcriptClassifierEnabled);
+                    exec.setYoloClassifier(yoloClassifier);
+                    exec.setDeferContextModifier(true);
+                    exec.setContextFactory(contextFactory);
+                    if (analyticsTracker != null) exec.setAnalyticsTracker(analyticsTracker);
+                    if (agentNameRegistry != null) exec.setAgentNameRegistry(agentNameRegistry);
+                    exec.setAsyncExecution(true);
+                    if (cancelledBySessionClose.get()
+                            || (taskAbort != null && taskAbort.isCancelled())
+                            || (hasOwnerFence && nq.isSessionClosedForTaskNotifications(parentSessionId))
+                            || !runnerRef.isAsyncAgentOwnedBy(task.id(), parentSessionId, taskAbort)) {
+                        runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                        return;
+                    }
+                    SubagentExecutor.ForkPathParams resumeForkParams = new SubagentExecutor.ForkPathParams(
+                        null, null, fp, null, rm, rw, ag, crs);
+                    SubagentExecutor.SubagentResult res = exec.execute(
+                        prompt, sel.agentType(), effectiveModel, resumeForkParams);
+                    // [Fix-Recovery-Finalizer] 全分支均走 owned 代际门；旧绑定已逐出则零副作用跳过
+                    if (cancelledBySessionClose.get()) {
+                        log.info("[SubagentTool] Resume async agent {} 因 owner 会话关闭退出: agentId={}",
+                            sel.agentType(), ag);
+                        runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                    } else if ((taskAbort != null && taskAbort.isCancelled()) || "aborted".equals(res.status())) {
+                        log.info("[SubagentTool] Resume async agent {} 被 kill: agentId={} partialLen={}",
+                            sel.agentType(), ag, res.summaryText() != null ? res.summaryText().length() : 0);
+                        AsyncAgentResult killed = AsyncAgentResult.killed(
+                            res.summaryText(), res.usage(), res.totalTokens(),
+                            res.totalDurationMs(), ag.toString());
+                        finalizer.finalizeKilledOwned(ag.toString(), killed);
+                    } else if ("failed".equals(res.status())) {
+                        log.warn("[SubagentTool] Resume async agent {} 失败: agentId={} err={}",
+                            sel.agentType(), ag, res.summaryText());
+                        finalizer.finalizeFailedOwned(ag.toString(), res.summaryText());
+                    } else {
+                        log.info("[SubagentTool] Resume async agent {} 完成: agentId={}", sel.agentType(), ag);
+                        AsyncAgentResult success = AsyncAgentResult.success(
+                            res.summaryText(), res.totalToolUseCount(),
+                            res.totalDurationMs(), ag.toString(),
+                            res.totalTokens(), res.usage());
+                        finalizer.finalizeOwned(ag.toString(), success);
+                    }
+                } catch (Exception e) {
+                    if (cancelledBySessionClose.get()) {
+                        log.info("[SubagentTool] Resume async agent {} 已因会话关闭退出: {}",
+                            sel.agentType(), ag);
+                        runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                    } else if (taskAbort != null && taskAbort.isCancelled()) {
+                        log.info("[SubagentTool] Resume async agent {} 已因 abort 退出: {}",
+                            sel.agentType(), ag);
+                        finalizer.finalizeKilledOwned(ag.toString(),
+                            AsyncAgentResult.killed(null, null, 0L, 0L, ag.toString()));
+                    } else {
+                        log.error("[SubagentTool] Resume async agent {} 失败: {}", sel.agentType(), e.getMessage(), e);
+                        finalizer.finalizeFailedOwned(ag.toString(),
+                            "Subagent " + sel.agentType() + " resume failed: " + e.getMessage());
+                    }
+                } finally {
+                    closeSessionLeaseQuietly(leaseHolder.getAndSet(null));
+                    // [Fix-Recovery-Finalizer] 仅按 (parentSessionId, taskAbort) 清理本代际 stop-pending
+                    runnerRef.clearStopPendingOwned(ag.toString(), parentSessionId, taskAbort);
+                }
+            }, "resume-subagent-" + ag);
+            asyncWorker.setDaemon(true);
+            boolean cancelledBeforeStart;
+            synchronized (startupLock) {
+                cancelledBeforeStart = cancelledBySessionClose.get()
+                    || (taskAbort != null && taskAbort.isCancelled());
+                if (!cancelledBeforeStart) {
+                    workerStartedRef.set(true);
+                }
+            }
+            if (cancelledBeforeStart
+                    || (hasOwnerFence && nq.isSessionClosedForTaskNotifications(parentSessionId))) {
+                workerStartedRef.set(false);
+                runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                runnerRef.clearStopPendingOwned(task.id(), parentSessionId, taskAbort);
+                throw new IllegalStateException(
+                    "Cannot resume async agent: owner session was closed before worker start (" + parentSessionId + ")");
+            }
+            try {
+                asyncWorker.start();
+            } catch (Throwable t) {
+                workerStartedRef.set(false);
+                runnerRef.cancelOwnedAsyncAgent(task.id(), parentSessionId, taskAbort, true);
+                runnerRef.clearStopPendingOwned(task.id(), parentSessionId, taskAbort);
+                throw t;
+            }
+            log.info("[SubagentTool] Resume async agent started: taskId={} agentId={} type={}",
+                task.id(), agentId, selectedAgent.agentType());
+        } finally {
+            if (!workerStartedRef.get()) {
+                closeSessionLeaseQuietly(leaseHolder.getAndSet(null));
+            }
+        }
     }
 
     /**

@@ -367,21 +367,40 @@ public class SwarmPermissionPoller {
             String resolvedLeader = SwarmPermissionSync.getLeaderName(teamName);
             String expectedLeader = (resolvedLeader != null && !resolvedLeader.isBlank())
                     ? resolvedLeader : SwarmPermissionSync.TEAM_LEAD;
-            List<TeammateMailbox.TeammateMessage> all = TeammateMailbox.readMailbox(agentName, teamName);
-            for (int i = 0; i < all.size(); i++) {
-                TeammateMailbox.TeammateMessage msg = all.get(i);
-                if (msg == null || msg.read()) {
+            List<TeammateMailbox.TeammateMessage> unread = TeammateMailbox.readUnreadMessages(agentName, teamName);
+            if (unread.isEmpty()) {
+                return;
+            }
+            String ownerSessionId = TeammateMailbox.resolveTeamLeadSessionId(teamName);
+            Map<TeammateMailbox.TeammateMessage, TeammateMailbox.Provenance> provenanceMap =
+                    TeammateMailbox.classifyProvenance(unread, agentName, teamName, ownerSessionId, null);
+            for (TeammateMailbox.TeammateMessage msg : unread) {
+                if (msg == null) {
                     continue;
                 }
+                TeammateMailbox.Provenance provenance =
+                        provenanceMap.getOrDefault(msg, TeammateMailbox.Provenance.UNVERIFIABLE);
                 TeammateMailbox.PermissionResponseMessage resp =
                         TeammateMailbox.isPermissionResponse(msg.text());
                 if (resp != null && hasPermissionCallback(resp.requestId())) {
-                    // 对齐 CC inProcessRunner.ts:403 先标读（消费）再校验信封来源
-                    TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    // 对齐 CC 2.1.334 dVe.#k (exe=384,506,500) & inProcessRunner (exe=392,307,820):
+                    // FORGED 帧绝不进入权限处理器（留给主循环按 verified="false" 展示）；
+                    // 未知/历史 UNVERIFIABLE 不增设发明拒绝门，按已证 from + callback 校验闭环。
+                    if (provenance == TeammateMailbox.Provenance.FORGED) {
+                        log.warn("[SwarmPermissionPoller] 拒绝伪造(FORGED)的 permission_response: "
+                                + "requestId={} from={}", resp.requestId(), msg.from());
+                        continue;
+                    }
                     if (!expectedLeader.equals(msg.from())) {
                         log.warn("[SwarmPermissionPoller] 忽略非 leader 来源的 permission_response: "
                                 + "requestId={} from={} expected={}",
                                 resp.requestId(), msg.from(), expectedLeader);
+                        TeammateMailbox.deleteDeliveredMessage(agentName, teamName, msg, ownerSessionId);
+                        continue;
+                    }
+                    if (!TeammateMailbox.deleteDeliveredMessage(agentName, teamName, msg, ownerSessionId)) {
+                        log.warn("[SwarmPermissionPoller] 删除 permission_response 失败，留待下轮重试: requestId={}",
+                                resp.requestId());
                         continue;
                     }
                     boolean processed = processMailboxPermissionResponse(resp.requestId(),
@@ -398,11 +417,21 @@ public class SwarmPermissionPoller {
                 TeammateMailbox.SandboxPermissionResponseMessage sandboxResp =
                         TeammateMailbox.isSandboxPermissionResponse(msg.text());
                 if (sandboxResp != null && hasSandboxPermissionCallback(sandboxResp.requestId())) {
-                    TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    if (provenance == TeammateMailbox.Provenance.FORGED) {
+                        log.warn("[SwarmPermissionPoller] 拒绝伪造(FORGED)的 sandbox_permission_response: "
+                                + "requestId={} from={}", sandboxResp.requestId(), msg.from());
+                        continue;
+                    }
                     if (!expectedLeader.equals(msg.from())) {
                         log.warn("[SwarmPermissionPoller] 忽略非 leader 来源的 sandbox_permission_response: "
                                 + "requestId={} from={} expected={}",
                                 sandboxResp.requestId(), msg.from(), expectedLeader);
+                        TeammateMailbox.deleteDeliveredMessage(agentName, teamName, msg, ownerSessionId);
+                        continue;
+                    }
+                    if (!TeammateMailbox.deleteDeliveredMessage(agentName, teamName, msg, ownerSessionId)) {
+                        log.warn("[SwarmPermissionPoller] 删除 sandbox_permission_response 失败，留待下轮重试: requestId={}",
+                                sandboxResp.requestId());
                         continue;
                     }
                     processSandboxPermissionResponse(sandboxResp.requestId(), sandboxResp.host(), sandboxResp.allow());
@@ -415,7 +444,12 @@ public class SwarmPermissionPoller {
                 TeammateMailbox.ModeSetRequestMessage modeReq =
                         TeammateMailbox.isModeSetRequest(msg.text());
                 if (modeReq != null) {
-                    TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    if (provenance == TeammateMailbox.Provenance.FORGED) {
+                        log.warn("[SwarmPermissionPoller] 保留伪造(FORGED) mode_set_request 交主循环展示 verified=\"false\": "
+                                + "from={} mode={}", msg.from(), modeReq.mode());
+                        continue;
+                    }
+                    TeammateMailbox.deleteDeliveredMessage(agentName, teamName, msg, ownerSessionId);
                     log.warn("[SwarmPermissionPoller] 显式丢弃 mode_set_request（CC 两侧拒绝，本仓显式丢弃）: "
                             + "from={} envelopeFrom={} mode={}",
                             modeReq.from(), msg.from(), modeReq.mode());
@@ -424,7 +458,12 @@ public class SwarmPermissionPoller {
                 TeammateMailbox.TeamPermissionUpdateMessage teamPermUpdate =
                         TeammateMailbox.isTeamPermissionUpdate(msg.text());
                 if (teamPermUpdate != null) {
-                    TeammateMailbox.markMessageAsReadByIndex(agentName, teamName, i);
+                    if (provenance == TeammateMailbox.Provenance.FORGED) {
+                        log.warn("[SwarmPermissionPoller] 保留伪造(FORGED) team_permission_update 交主循环展示 verified=\"false\": "
+                                + "from={} toolName={}", msg.from(), teamPermUpdate.toolName());
+                        continue;
+                    }
+                    TeammateMailbox.deleteDeliveredMessage(agentName, teamName, msg, ownerSessionId);
                     log.warn("[SwarmPermissionPoller] 显式丢弃 team_permission_update（CC 两侧拒绝，本仓显式丢弃）: "
                             + "from={} toolName={} directoryPath={}",
                             msg.from(), teamPermUpdate.toolName(), teamPermUpdate.directoryPath());

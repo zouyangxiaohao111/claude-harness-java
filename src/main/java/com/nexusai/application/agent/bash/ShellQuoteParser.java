@@ -91,7 +91,9 @@ public final class ShellQuoteParser {
         boolean needProtect = arg.contains("\"") || arg.contains("'") || containsWhitespace(arg)
             || containsShellMeta(arg);
         if (needProtect && !arg.contains("'")) {
-            return "'" + arg.replace("\\", "\\\\").replace("'", "\\'") + "'";
+            // bash 单引号内反斜杠/美元/反引号/感叹号均为字面量；此分支已保证无 '。
+            // CC singleQuoteForEval/quote 也不翻倍反斜杠（2.1.334 xr；bashPipeCommand.ts）。
+            return "'" + arg + "'";
         }
         if (needProtect) {
             return "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"")

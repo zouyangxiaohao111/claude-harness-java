@@ -298,8 +298,9 @@ public final class PartialCompactConversation {
             ctx.getOnCompactProgress().accept(new HooksStart(HookType.PRE_COMPACT));
             ctx.getSdkStatusSetter().accept(SDKStatus.COMPACTING);
 
-            // ── 5. PreCompact hooks（compact.ts:818-824，trigger='manual'，customInstructions=null）──
+            // ── 5. PreCompact hooks + 阻断守卫（compact.ts:818-824 / CC 2.1.334 partialCompact S3n）──
             CompactHooks.PreCompactHookResult hookResult = CompactHooks.executePreCompactHooks(ctx, "manual", null);
+            CompactConversation.throwIfPreCompactBlocked(hookResult, ctx, false);
 
             // ── 6. 指令合并（compact.ts:827-834）：hook 指令在前 + User context ──
             String customInstructions = mergeHookWithUserContext(hookResult.newCustomInstructions(), userFeedback);

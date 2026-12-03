@@ -19,6 +19,7 @@ import { readFile, stat } from '@tauri-apps/plugin-fs'
 import { COMMAND_ITEMS, isDisabledCommand } from './CommandPalette'
 import { GoalHead } from './GoalHead'
 import { GoalSetPanel } from './GoalSetPanel'
+import { BtwPanel } from './BtwPanel'
 import { commandApi, type CommandDto } from '@/api/command'
 import { projectApi } from '@/api/projects'
 import { compactNumber, formatFileSize } from '@/utils/format'
@@ -930,10 +931,33 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
   const [plusModeOpen, setPlusModeOpen] = useState(false)
   // 设定目标面板（+ 菜单「目标」→ 输入框顶部就地变面板；提交/取消后关闭）
   const [goalSetOpen, setGoalSetOpen] = useState(false)
+  // 旁问面板（+ 菜单「旁问」或主输入框 `/btw` 前缀打开；与输入框同宽悬浮正上方；关闭即中止并清空）
+  const [btwOpen, setBtwOpen] = useState(false)
+  const [btwInitialQuestion, setBtwInitialQuestion] = useState('')
+  const openBtwPanel = useCallback((initialQuestion = '') => {
+    setBtwInitialQuestion(initialQuestion)
+    setBtwOpen(true)
+  }, [])
+  const closeBtwPanel = useCallback(() => {
+    setBtwOpen(false)
+    setBtwInitialQuestion('')
+  }, [])
   // 切会话 ⇒ 收起面板：Composer 是单实例，不重置的话 A 会话打开的面板会跟到 B（多会话隔离铁律）
   useEffect(() => {
     setGoalSetOpen(false)
+    setBtwOpen(false)
+    setBtwInitialQuestion('')
   }, [sessionId])
+  // 主输入框输入 `/btw`（或粘贴 `/btw 问题`）即刻打开旁问面板并清空主输入框，不改变主输入框样式/发送逻辑
+  useEffect(() => {
+    if (agentModes || btwOpen) return
+    const m = /^\/btw(?:\s+([\s\S]*))?$/i.exec(composerText)
+    if (!m) return
+    const rest = (m[1] ?? '').trim()
+    setBtwInitialQuestion(rest)
+    setBtwOpen(true)
+    setComposerText('')
+  }, [composerText, btwOpen, agentModes, setComposerText])
   const plusRef = useRef<HTMLDivElement>(null)
   /** 关闭 + 菜单：子菜单展开态一并复位，避免下次打开仍留展开态。 */
   const closePlusMenu = () => { setPlusOpen(false); setPlusModeOpen(false) }
@@ -1391,6 +1415,15 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
   }
   /** 发送：组装附件 req → sendMessage（Enter 与发送按钮共用 · 修复 Enter 丢 attachments bug） */
   const doSend = () => {
+    // `/btw` 前缀兜底：绝不把旁问发进主对话
+    if (!agentModes) {
+      const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(composerText.trim())
+      if (btwMatch) {
+        openBtwPanel((btwMatch[1] ?? '').trim())
+        setComposerText('')
+        return
+      }
+    }
     // [composer-block] 兜底：任何路径（按钮/Enter/快捷）都不得越过封锁
     if (composerBlocked) return
     if (attachments.some((a) => a.contentId === '__uploading__')) {
@@ -1632,7 +1665,16 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
         ) : (
           <GoalHead sessionId={sessionId ?? null} />
         )}
-        <div className="input-box">
+        <div className="composer-input-wrap">
+          {!agentModes && (
+            <BtwPanel
+              open={btwOpen}
+              sessionId={sessionId}
+              initialQuestion={btwInitialQuestion}
+              onClose={closeBtwPanel}
+            />
+          )}
+          <div className="input-box">
           {/* [chip 行] topChips（知识库已选库）与应用 chip **同容器同行**：
               同高 28px、同 gap 6px，容器自身不加内边距 —— ⛔ 不再让应用 chip 单独起一行，
               否则输入框几何被整体抬高一截（用户 2026-11-23 报）。 */}
@@ -1786,6 +1828,12 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
                   if (e.key === 'Tab' || e.key === 'Enter') {
                     e.preventDefault()
                     const cmd = cmdMatches[cmdIndex % cmdMatches.length]
+                    if (!agentModes && cmd.name === 'btw' && !cmd.pluginName) {
+                      openBtwPanel('')
+                      setComposerText('')
+                      setCmdIndex(0)
+                      return
+                    }
                     // /plugin:skill 补全保持插件前缀（用户输入含 ':' 且命令有插件名 → CC 格式）
                     const keepPlugin = composerText.slice(1).includes(':') && !!cmd.pluginName
                     setComposerText(`/${keepPlugin ? `${cmd.pluginName}:` : ''}${cmd.name} `)
@@ -1863,6 +1911,12 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
                     className={`slash-item ${i === cmdIndex % cmdMatches.length ? 'active' : ''}`}
                     onMouseEnter={() => setCmdIndex(i)}
                     onClick={() => {
+                      if (!agentModes && c.name === 'btw' && !c.pluginName) {
+                        openBtwPanel('')
+                        setComposerText('')
+                        setCmdIndex(0)
+                        return
+                      }
                       const keepPlugin = composerText.slice(1).includes(':') && !!c.pluginName
                       setComposerText(`/${keepPlugin ? `${c.pluginName}:` : ''}${c.name} `)
                       setCmdIndex(0)
@@ -2048,6 +2102,23 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
                       <span>添加文件</span><span className="plus-chev">›</span>
                     </button>
                     <div className="plus-sep" />
+                    {/* 旁问（/btw）：单次隔离问答，不打断主任务，不写入主会话历史 */}
+                    {!agentModes && (
+                      <button
+                        type="button"
+                        className="plus-item btw"
+                        role="menuitem"
+                        data-testid="plus-btw-item"
+                        onClick={() => { closePlusMenu(); openBtwPanel('') }}
+                      >
+                        <svg className="plus-ic" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                          <path d="M2 3.2h7.2a1 1 0 0 1 1 1v4.2a1 1 0 0 1-1 1H6.2L4 11.6V9.4H2a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1Z" />
+                          <path d="M11.2 1.2h.8a1 1 0 0 1 1 1v3.2" strokeLinecap="round" />
+                        </svg>
+                        <span>旁问（单次，不打断主任务）</span>
+                        <span className="plus-badge btw">/btw</span>
+                      </button>
+                    )}
                     {/* 目标：会话行为设定（与「模式」同级），不是内容附件 ⇒ 单独成组、排在添加文件之后。
                         右侧徽章随状态：无目标=「设定」，有目标=「追踪中」。点开 → 输入框顶部就地变面板。 */}
                     {!agentModes && onSetGoal && (
@@ -2583,6 +2654,7 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
                 </button>
               )}
             </div>
+          </div>
           </div>
         </div>
         <div className="hint">

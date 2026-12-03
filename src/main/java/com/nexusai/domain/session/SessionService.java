@@ -123,6 +123,39 @@ public class SessionService {
     private SubagentTool subagentTool;
 
     /**
+     * [Fix-Lifecycle 附录 D] 注入 NotificationQueue —— delete 时先原子关闭本会话 task-notification
+     * （建关闭栅栏 + 移除排队项 + 触发在飞消费取消回调），结尾再二次清扫，防已删会话误唤醒 headless。
+     */
+    @Autowired(required = false)
+    private com.nexusai.application.agent.tasks.NotificationQueue notificationQueue;
+
+    /**
+     * [Fix-Lifecycle] 注入 SendMessageTool —— delete 结尾清理本会话 teammateHopGuard 状态。
+     * @Lazy 破环：SendMessageTool @Autowired SessionService → 避免 Spring Boot 循环依赖失败。
+     */
+    @Autowired(required = false)
+    @Lazy
+    private com.nexusai.application.agent.tool.impl.SendMessageTool sendMessageTool;
+
+    /** [Fix-Recovery] 会话删除时清理孤儿恢复幂等态（单向依赖无环）。 */
+    @Autowired(required = false)
+    private com.nexusai.application.agent.subagent.OrphanTeammateRecoveryService orphanTeammateRecoveryService;
+
+    /** [Fix-Recovery] 会话删除时最早取消该会话的 stranded 重试与在途任务（单向依赖无环）。 */
+    @Autowired(required = false)
+    private com.nexusai.application.agent.subagent.StrandedAgentRetryManager strandedAgentRetryManager;
+
+    public void setOrphanTeammateRecoveryService(
+            com.nexusai.application.agent.subagent.OrphanTeammateRecoveryService orphanTeammateRecoveryService) {
+        this.orphanTeammateRecoveryService = orphanTeammateRecoveryService;
+    }
+
+    public void setStrandedAgentRetryManager(
+            com.nexusai.application.agent.subagent.StrandedAgentRetryManager strandedAgentRetryManager) {
+        this.strandedAgentRetryManager = strandedAgentRetryManager;
+    }
+
+    /**
      * [cache-savings] 模型/provider mapper · 会话读取路径派生 {@code SessionDto.cacheHitRate} 的
      * 协议分派原料（anthropic 分母含 cache 两项；deepseek/openai 的 input 已含 cache hit）。
      * best-effort，required=false：非 Spring 单测（直构 service）未注入 → 非 anthropic 语义回落，不抛。
@@ -614,6 +647,28 @@ public class SessionService {
     public void delete(String id) {
         SessionRecord s = sessionMapper.selectOneById(id);
         if (s == null) throw new NotFoundException("Session " + id + " not found");
+        // [Fix-Lifecycle 附录 D] 以真实 DB SessionRecord.id 为运行期 ownerSessionId（short 形态与
+        //   TeammateIdentity.parentSessionId / QueueItem.sessionId / TeammateHopGuard 同源）。
+        String ownerSessionId = (s.getId() != null && !s.getId().isBlank()) ? s.getId() : id;
+        // [Fix-Lifecycle 附录 D] 最早建关闭栅栏：在 cancel/终态清理/删库之前原子关闭本会话的
+        //   task-notification 通道（封堵晚到入队 + 清理现存排队项 + 触发在飞 CronIdleExecutor 取消钩子）。
+        if (notificationQueue != null) {
+            try {
+                notificationQueue.closeSessionForTaskNotifications(ownerSessionId);
+            } catch (Exception e) {
+                log.warn("[SessionService] delete: closeSessionForTaskNotifications 失败 session={}: {}",
+                    ownerSessionId, e.toString());
+            }
+        }
+        // [Fix-Recovery] 紧随关闭栅栏之后、先于 cleanupSession / 删库删文件阻断该会话在途重试与竞态新排程
+        if (strandedAgentRetryManager != null) {
+            try {
+                strandedAgentRetryManager.cancelSession(ownerSessionId);
+            } catch (Exception e) {
+                log.warn("[SessionService] delete: strandedAgentRetryManager.cancelSession 失败 session={}: {}",
+                    ownerSessionId, e.toString());
+            }
+        }
         // [sendmessage-cross-session · B] 跨会话 endpoint 注销必须**最早**发生，且顺序与
         //   {@link ChatService#closeSession} 同一实现（beginClosing 拒新件 → 清未消费 peer 项 →
         //   取消 idle 订阅 → unregister(expectedEpoch)）。先关闭再 cancel：beginClosing 是
@@ -860,6 +915,51 @@ public class SessionService {
                 terminalService.closeSession(id);
             } catch (Exception e) {
                 log.warn("[SessionService] delete: closeSession(terminal) 失败 session={}: {}", id, e.toString());
+            }
+        }
+        // [Fix-Lifecycle 附录 C/D] 会话删除收尾：在 teammate 全部停止、目录清理与删库之后，
+        // 按 ownerSessionId 清理本会话 Mailbox ledger / hop50 状态并做最终 NotificationQueue 清扫
+        // （关闭栅栏保留在 NotificationQueue 进程生命周期内，防止晚到回调唤醒 headless）。
+        try {
+            com.nexusai.application.agent.team.TeammateMailbox.forgetSessionLedger(ownerSessionId);
+        } catch (Exception e) {
+            log.warn("[SessionService] delete: TeammateMailbox.forgetSessionLedger 失败 session={}: {}",
+                ownerSessionId, e.toString());
+        }
+        if (sendMessageTool != null) {
+            try {
+                sendMessageTool.clearHopStateForSession(ownerSessionId);
+            } catch (Exception e) {
+                log.warn("[SessionService] delete: sendMessageTool.clearHopStateForSession 失败 session={}: {}",
+                    ownerSessionId, e.toString());
+            }
+        }
+        if (notificationQueue != null) {
+            try {
+                notificationQueue.removeByFilter(c -> c != null
+                    && com.nexusai.application.agent.tasks.NotificationQueue.MODE_TASK_NOTIFICATION.equals(c.mode())
+                    && com.nexusai.application.agent.tasks.NotificationQueue.matchesOwnerSession(
+                        c.sessionId(), ownerSessionId));
+            } catch (Exception e) {
+                log.warn("[SessionService] delete: notificationQueue.removeByFilter 失败 session={}: {}",
+                    ownerSessionId, e.toString());
+            }
+        }
+        // [Fix-Recovery] 会话删除尾部清理孤儿恢复幂等态并二次幂等取消 stranded 重试
+        if (orphanTeammateRecoveryService != null) {
+            try {
+                orphanTeammateRecoveryService.clearSession(ownerSessionId);
+            } catch (Exception e) {
+                log.warn("[SessionService] delete: orphanTeammateRecoveryService.clearSession 失败 session={}: {}",
+                    ownerSessionId, e.toString());
+            }
+        }
+        if (strandedAgentRetryManager != null) {
+            try {
+                strandedAgentRetryManager.cancelSession(ownerSessionId);
+            } catch (Exception e) {
+                log.warn("[SessionService] delete: strandedAgentRetryManager.cancelSession(tail) 失败 session={}: {}",
+                    ownerSessionId, e.toString());
             }
         }
     }

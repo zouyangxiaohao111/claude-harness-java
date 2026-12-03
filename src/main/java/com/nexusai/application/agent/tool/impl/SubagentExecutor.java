@@ -14,6 +14,7 @@ import com.nexusai.application.agent.permission.classifier.YoloClassifier;
 import com.nexusai.application.agent.permission.classifier.YoloClassifierResult;
 import com.nexusai.application.agent.permission.classifier.YoloPromptBuilder;
 import com.nexusai.application.agent.permission.hook.GenericHook;
+import com.nexusai.application.agent.permission.hook.HookBlockingError;
 import com.nexusai.application.agent.permission.hook.HookEvent;
 import com.nexusai.application.agent.permission.hook.HookEventType;
 import com.nexusai.application.agent.permission.hook.HookMatcher;
@@ -208,26 +209,56 @@ public class SubagentExecutor {
             String agentId,
             String status,
             long totalTokens,
-            AgentUsage usage
+            AgentUsage usage,
+            List<ChatMessageDto> finalMessages
     ) {
+        public SubagentResult {
+            usage = Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）");
+            finalMessages = (finalMessages == null || finalMessages.isEmpty())
+                ? List.of()
+                : List.copyOf(finalMessages);
+        }
+
+        /** 外部 CLI / ACP 子进程等无进程内 modelView 的调用方使用的 7 参构造（finalMessages 恒空）。 */
+        public SubagentResult(String summaryText, int totalToolUseCount, long totalDurationMs,
+                              String agentId, String status, long totalTokens, AgentUsage usage) {
+            this(summaryText, totalToolUseCount, totalDurationMs, agentId, status, totalTokens, usage, List.of());
+        }
+
         public static SubagentResult completed(String summary, int toolUseCount, long durationMs, String agentId) {
-            return completed(summary, toolUseCount, durationMs, agentId, 0L, AgentUsage.EMPTY);
+            return completed(summary, toolUseCount, durationMs, agentId, 0L, AgentUsage.EMPTY, List.of());
         }
 
         public static SubagentResult completed(String summary, int toolUseCount, long durationMs,
                                                String agentId, long totalTokens, AgentUsage usage) {
+            return completed(summary, toolUseCount, durationMs, agentId, totalTokens, usage, List.of());
+        }
+
+        public static SubagentResult completed(String summary, int toolUseCount, long durationMs,
+                                               String agentId, long totalTokens, AgentUsage usage,
+                                               List<ChatMessageDto> finalMessages) {
             return new SubagentResult(summary, toolUseCount, durationMs, agentId,
-                "completed", totalTokens, Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）"));
+                "completed", totalTokens,
+                Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）"),
+                finalMessages);
         }
 
         public static SubagentResult aborted(String summary, int toolUseCount, long durationMs, String agentId) {
-            return aborted(summary, toolUseCount, durationMs, agentId, 0L, AgentUsage.EMPTY);
+            return aborted(summary, toolUseCount, durationMs, agentId, 0L, AgentUsage.EMPTY, List.of());
         }
 
         public static SubagentResult aborted(String summary, int toolUseCount, long durationMs,
                                              String agentId, long totalTokens, AgentUsage usage) {
+            return aborted(summary, toolUseCount, durationMs, agentId, totalTokens, usage, List.of());
+        }
+
+        public static SubagentResult aborted(String summary, int toolUseCount, long durationMs,
+                                             String agentId, long totalTokens, AgentUsage usage,
+                                             List<ChatMessageDto> finalMessages) {
             return new SubagentResult(summary, toolUseCount, durationMs, agentId,
-                "aborted", totalTokens, Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）"));
+                "aborted", totalTokens,
+                Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）"),
+                finalMessages);
         }
 
         /**
@@ -238,13 +269,21 @@ public class SubagentExecutor {
          * 走 {@code AsyncAgentFinalizer.finalizeFailed} 落 FAILED（而非被掩成 COMPLETED）。
          */
         public static SubagentResult failed(String summary, int toolUseCount, long durationMs, String agentId) {
-            return failed(summary, toolUseCount, durationMs, agentId, 0L, AgentUsage.EMPTY);
+            return failed(summary, toolUseCount, durationMs, agentId, 0L, AgentUsage.EMPTY, List.of());
         }
 
         public static SubagentResult failed(String summary, int toolUseCount, long durationMs,
                                             String agentId, long totalTokens, AgentUsage usage) {
+            return failed(summary, toolUseCount, durationMs, agentId, totalTokens, usage, List.of());
+        }
+
+        public static SubagentResult failed(String summary, int toolUseCount, long durationMs,
+                                            String agentId, long totalTokens, AgentUsage usage,
+                                            List<ChatMessageDto> finalMessages) {
             return new SubagentResult(summary, toolUseCount, durationMs, agentId,
-                "failed", totalTokens, Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）"));
+                "failed", totalTokens,
+                Objects.requireNonNull(usage, "SubagentResult.usage 必填（对齐 CC usage 非空）"),
+                finalMessages);
         }
     }
 
@@ -1769,7 +1808,7 @@ public class SubagentExecutor {
         // [P0-1][P1-18] 内部 9 参重载: effortOverride=null + parentTucOverride=null + forkAllowedTools=null
         //   + abortControllerOverride=null + querySourceOverride=null + worktreePathOverride=null (标准路径行为不变)
         return executeStreaming(prompt, subagentType, modelOverride, forkParams, messageSink,
-            null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null);
     }
 
     /**
@@ -1784,7 +1823,7 @@ public class SubagentExecutor {
                                            ForkPathParams forkParams, Consumer<SubagentMessage> messageSink,
                                            AbortController abortControllerOverride) {
         return executeStreaming(prompt, subagentType, modelOverride, forkParams, messageSink,
-            null, null, null, abortControllerOverride, null, null, null);
+            null, null, null, abortControllerOverride, null, null, null, null);
     }
 
     /**
@@ -1803,7 +1842,7 @@ public class SubagentExecutor {
                                            ForkPathParams forkParams, Consumer<SubagentMessage> messageSink,
                                            AbortController abortControllerOverride, String querySourceOverride) {
         return executeStreaming(prompt, subagentType, modelOverride, forkParams, messageSink,
-            null, null, null, abortControllerOverride, querySourceOverride, null, null);
+            null, null, null, abortControllerOverride, querySourceOverride, null, null, null);
     }
 
     /**
@@ -1828,7 +1867,7 @@ public class SubagentExecutor {
                                            AbortController abortControllerOverride, String querySourceOverride,
                                            String worktreePathOverride) {
         return executeStreaming(prompt, subagentType, modelOverride, forkParams, messageSink,
-            null, null, null, abortControllerOverride, querySourceOverride, worktreePathOverride, null);
+            null, null, null, abortControllerOverride, querySourceOverride, worktreePathOverride, null, null);
     }
 
     /**
@@ -1868,9 +1907,12 @@ public class SubagentExecutor {
                                               ForkPathParams forkParams, Consumer<SubagentMessage> messageSink,
                                               AbortController abortControllerOverride,
                                               ToolUseContext parentTucOverride,
-                                              com.nexusai.application.agent.team.TeammateIdentity teammateIdentityOverride) {
+                                              com.nexusai.application.agent.team.TeammateIdentity teammateIdentityOverride,
+                                              String effortOverride,
+                                              PermissionMode permissionModeOverride) {
         return executeStreaming(prompt, subagentType, modelOverride, forkParams, messageSink,
-            null, parentTucOverride, null, abortControllerOverride, null, null, teammateIdentityOverride);
+            effortOverride, parentTucOverride, null, abortControllerOverride, null, null,
+            teammateIdentityOverride, permissionModeOverride);
     }
 
     /**
@@ -1896,7 +1938,8 @@ public class SubagentExecutor {
                                             String effortOverride, ToolUseContext parentTucOverride,
                                             List<String> forkAllowedTools, AbortController abortControllerOverride,
                                             String querySourceOverride, String worktreePathOverride,
-                                            com.nexusai.application.agent.team.TeammateIdentity teammateIdentityOverride) {
+                                            com.nexusai.application.agent.team.TeammateIdentity teammateIdentityOverride,
+                                            PermissionMode permissionModeOverride) {
         // s06 P1-2 修补: 真实 metrics — durationMs 通过本地变量注入 SubagentResult
         long startMs = System.currentTimeMillis();
 
@@ -2076,7 +2119,9 @@ public class SubagentExecutor {
 
         // ── Step 2: toolPermissionContext ──
         boolean isAsync = agentDefinition.background().orElse(false);
-        PermissionMode permissionMode = resolvePermissionMode(agentDefinition);
+        PermissionMode permissionMode = permissionModeOverride != null
+                ? permissionModeOverride
+                : resolvePermissionMode(agentDefinition);
 
         // ── [P0-D2] effective model ──
         //   旧实现 = modelOverride ?? agentDefinition.model() ?? fallbackModelName，其 fallbackModelName
@@ -2105,11 +2150,14 @@ public class SubagentExecutor {
         boolean isForkPath = isForkAgentType(effectiveType) && forkParams != null;
         boolean useExactTools = isForkPath;
         // 零工具拒启豁免（对齐 CC 2.1.334 ft 的 !qe / Gt!==undefined）：
-        //   fork 路径 = useExactTools（CC Gt 为 undefined）；resume 续跑 = agentIdOverride /
-        //   resumedMessages 非 null（CC qe=true, 有 recordedUuids）。复用既有 forkParams 信号，不新增字段。
+        //   fork 路径 = useExactTools（CC Gt 为 undefined）；
+        //   teammate 每轮携带稳定 agentIdOverride（CC override.agentId），首次 spawn（resumedMessages 空）
+        //   不是 resume（CC qe=recordedUuids.size>0），不得因 agentIdOverride 非空被误判为 resume 豁免。
         boolean zeroToolRefusalExempt = isForkPath
                 || (forkParams != null
-                    && (forkParams.agentIdOverride() != null || forkParams.resumedMessages() != null));
+                    && (teammateIdentityOverride == null
+                        ? (forkParams.agentIdOverride() != null || forkParams.resumedMessages() != null)
+                        : (forkParams.resumedMessages() != null && !forkParams.resumedMessages().isEmpty())));
 
         // ── Step 4: resolveAgentTools ──
         // 条件性零工具拒启（对齐 CC 2.1.334 abs=363,553,002）：wildcard / 省略 tools / tools: [] /
@@ -2368,16 +2416,13 @@ public class SubagentExecutor {
         }
 
 
-        // ── Step 11: executeSubagentStartHooks → 收集 additionalContexts ──
-        List<String> additionalContexts = executeSubagentStartHooks(
-                agentIdHex, sessionId.toString(), agentDefinition.agentType());
-
-        // ── Step 12: 推 additionalContexts 到 initialMessages ──
-        if (!additionalContexts.isEmpty()) {
-            Map<String, Object> contextMessage = createHookContextMessage(additionalContexts);
-            initialMessages.add(contextMessage);
-            log.info("[SubagentExecutor] Step 11-12: 已推入 {} 个 additionalContext 片段", additionalContexts.size());
-        }
+        // ── Step 11-12: executeSubagentStartHooks → 收集 blockingMessages + additionalContexts 并推入 initialMessages ──
+        // 对齐 CC 2.1.334 exe=363550409: blockingError 包装为 isMeta user 消息注入（先于 additionalContext），
+        // 正常启动不拒启；preventContinuation 不作 SubagentStart 拒启门；经 effectiveParentTuc 透传父 abort。
+        SubagentStartHookOutput startHookOutput = executeSubagentStartHooks(
+                hookRegistry, agentIdHex, sessionId.toString(), agentDefinition.agentType(),
+                effectiveParentTuc);
+        applySubagentStartHookOutput(initialMessages, startHookOutput);
 
         // ── Step 13: registerFrontmatterHooks ──
         int registeredHookCount = 0;
@@ -2811,7 +2856,8 @@ public class SubagentExecutor {
                 // [D-6] progressTracker 逐 assistant message 累积接入（CC updateProgressFromMessage）
                 progressTracker,
                 // [P2-23] 子代理 resume 判据 → skill_listing 续跑语义（见 runSubagentQueryLoop 尾参 javadoc）
-                subagentResume);
+                subagentResume,
+                permissionModeOverride != null);
         } finally {
             // ── Step 21: finally cleanup (9 项) ──
             // 对齐 CC runAgent.ts:816-859: mcpCleanup → clearSessionHooks → clearAgentTranscriptSubdir →
@@ -3109,20 +3155,21 @@ public class SubagentExecutor {
                 eviction);
         }
 
-        // [restart-rebuild] 终态落盘：写 meta 的 finished:true（合并保留其它键）。
-        //   WHY：重建退役表时若只靠 transcript 末行推断，末条是 tool/user 行会被误判 incomplete；
-        //   这里在子代理真正结束（completed/failed/aborted 三态都算「这一轮结束」）时留下显式终态，
-        //   重建侧优先读它，读不到才回落推断。复活（resume）时由 ResumeService 清 finished + 写 revivedAt。
-        if (sessionDir != null && agentIdHex != null && sessionId != null) {
+        // [restart-rebuild + fix-resume] 终态落盘：写 meta 的 finished:true（合并保留其它键）。
+        //   严格区分每轮 idle vs 整个成员终态：teammate 单轮结束只是进 idle 仍运行中，禁止标 finished:true；
+        //   teammate 真正终态的 markFinished 由后续 Fix-Lifecycle 在 AutonomousAgentLoop.transitionToTerminal 落盘。
+        if (teammateIdentityOverride == null && sessionDir != null && agentIdHex != null && sessionId != null) {
             AgentTranscript.markFinished(sessionDir, sessionId.toString(), agentIdHex);
         }
         // [R-3] 原子代理边界 terminal API 事件已删除（对齐 CC：logging.ts 仅 3 个 per-LLM-call 事件
         //   query/error/success，:196/:304/:463，无子代理边界事件）；此处仅保留 Step 22 结果组装。
+        // [Fix-Compact] 每调用显式透传不可变 modelView 快照，杜绝全局/隐式 lastMessages 串台
+        List<ChatMessageDto> exportedMessages = loopResult != null ? loopResult.finalMessages() : List.of();
         return wasAborted
-                ? SubagentResult.aborted(conclusion, toolUseCount, durationMs, agentIdStr, totalTokens, usage)
+                ? SubagentResult.aborted(conclusion, toolUseCount, durationMs, agentIdStr, totalTokens, usage, exportedMessages)
                 : wasFailed
-                    ? SubagentResult.failed(conclusion, toolUseCount, durationMs, agentIdStr, totalTokens, usage)
-                    : SubagentResult.completed(conclusion, toolUseCount, durationMs, agentIdStr, totalTokens, usage);
+                    ? SubagentResult.failed(conclusion, toolUseCount, durationMs, agentIdStr, totalTokens, usage, exportedMessages)
+                    : SubagentResult.completed(conclusion, toolUseCount, durationMs, agentIdStr, totalTokens, usage, exportedMessages);
     }
 
     /**
@@ -3323,7 +3370,7 @@ public class SubagentExecutor {
         // 对齐 CC SkillTool.ts:208-212: skill.effort 非空 → 经 executeStreaming 内部重载合并进 agentDefinition.
         //   forkParams=null → 非 fork path (SkillTool 走普通 subagent, 不触发 fork 缓存共享前缀)
         return executeStreaming(prompt, subagentType, modelOverride, null, messageSink,
-                skill.getEffort(), parentTuc, forkAllowedTools, null, null, null, null);
+                skill.getEffort(), parentTuc, forkAllowedTools, null, null, null, null, null);
     }
 
     /**
@@ -3824,10 +3871,32 @@ public class SubagentExecutor {
                 continue;
             }
             Map<String, Object> map = new LinkedHashMap<>();
+            if (m.uuid() != null && !m.uuid().isBlank()) {
+                map.put("uuid", m.uuid());
+            }
             String role = m.role() != null ? m.role() : "user";
             map.put("role", role);
             String content = m.content() != null ? m.content() : "";
             map.put("content", content);
+            if (m.reasoning() != null && !m.reasoning().isBlank()) {
+                map.put("reasoning", m.reasoning());
+            }
+            if (m.isMeta()) {
+                map.put("isMeta", true);
+            }
+            if (m.author() != null && !m.author().isBlank()) {
+                map.put("author", m.author());
+            }
+            if (m.subtype() != null && !m.subtype().isBlank()) {
+                map.put("subtype", m.subtype());
+                if (com.nexusai.application.agent.compact.CompactBoundaryMessage.SUBTYPE_COMPACT_BOUNDARY.equals(m.subtype())) {
+                    // 压缩边界显式 parentUuid=null，切断 --continue 回溯链以保留审计历史同时避免重启回填旧全量
+                    map.put("parentUuid", null);
+                }
+                if (com.nexusai.application.agent.compact.CompactConversation.SUMMARY_SUBTYPE.equals(m.subtype())) {
+                    map.put("isCompactSummary", true);
+                }
+            }
             // [transcript-timestamp] 保留原行的时间戳（resume 透传的是**历史**事件）——
             //   丢了就只能由写入漏斗按「现在」补，会把旧消息排到本次新消息之后，破坏同批单调。
             if (m.timestamp() != null && !m.timestamp().isBlank()) {
@@ -4565,34 +4634,50 @@ public class SubagentExecutor {
     }
 
     /**
-     * 执行 SubagentStart hooks 并收集 additionalContexts
+     * [fix-hooks] SubagentStart hooks 收集结果值对象（每次调用独立生成，无 static 状态）。
      *
-     * <p>对齐 CC runAgent.ts:531-555: 遍历注册的 SubagentStart hooks，
-     * 收集 hook 返回的 additionalContext 文本。
+     * @param blockingMessages   blockingError 转换出的 isMeta user 初始消息（CC yTn("SubagentStart", ...)）
+     * @param additionalContexts 逐条收集的 additionalContext 原文列表
      */
-    private List<String> executeSubagentStartHooks(String agentId, String sessionId, String agentType) {
+    record SubagentStartHookOutput(
+            List<Map<String, Object>> blockingMessages,
+            List<String> additionalContexts) {
+    }
+
+    /**
+     * 执行 SubagentStart hooks 并收集 blockingMessages 与 additionalContexts。
+     *
+     * <p>对齐 CC 2.1.334 exe=363550409（runAgent.ts:531-555）：
+     * <ul>
+     *   <li>经 2 参 {@code executeEventAll(startEvent, parentTuc)} 透传父 abort；</li>
+     *   <li>{@code blockingError != null} → 构造 {@code role=user, isMeta=true} 消息注入，不拒启；</li>
+     *   <li>{@code additionalContexts} 逐条收集，保持既有逻辑；</li>
+     *   <li>{@code preventContinuation} 不作为 SubagentStart 拒启门（CC 不消费）。</li>
+     * </ul>
+     */
+    static SubagentStartHookOutput executeSubagentStartHooks(
+            HookRegistry hookRegistry, String agentId, String sessionId, String agentType,
+            ToolUseContext parentTuc) {
+        List<Map<String, Object>> blockingMessages = new ArrayList<>();
         List<String> contexts = new ArrayList<>();
-        if (hookRegistry == null) return contexts;
+        if (hookRegistry == null) {
+            return new SubagentStartHookOutput(blockingMessages, contexts);
+        }
 
         try {
             HookEvent startEvent = HookEvent.subagentStart(agentId, agentType, sessionId);
-            // [H-WF4-03 · 5-W4-6] SubagentStart additionalContexts 逐结果收集 · CC runAgent.ts:531-543
-            //   for-await 逐 hookResult 取 additionalContexts 数组（hooks.ts:2783-2789 每条 yield
-            //   {additionalContexts:[result.additionalContext]}）。executeEventAll 返回全部非 null 结果
-            //   （多 hook 各贡献 1 条全收；旧 executeEvent 折叠单结果丢 2+ 条）。
-            List<GenericHook.HookResult> results = hookRegistry.executeEventAll(startEvent);
+            // [fix-hooks] 2 参重载经 parentTuc.abortController() 透传父 abort（HookRegistry:3670-3676）
+            List<GenericHook.HookResult> results = hookRegistry.executeEventAll(startEvent, parentTuc);
             for (GenericHook.HookResult result : results) {
                 if (result == null) {
                     continue;
                 }
-                // 从 hook 结果中提取 additionalContexts
-                // CC runAgent.ts:531-543: for await (hookResult of executeSubagentStartHooks) 取
-                //   hookResult.additionalContexts 数组 (hooks.ts:2783-2789 yield {additionalContexts:[result.additionalContext]}).
-                // Pattern #9 修正: 旧代码 :1103-1104 误读 stopReason 单字段当 additionalContext 并包装
-                //   "[Hook: ...]" — CC 读的是 raw additionalContext (hooks.ts:347) 且直接 push 原文. 语义双重错位.
                 if (result.preventContinuation()) {
-                    log.warn("[SubagentExecutor] SubagentStart hook 阻断 continuation agent={}({})",
+                    log.warn("[SubagentExecutor] SubagentStart hook 阻断 continuation agent={}({}) (CC 不拒启)",
                             agentId, agentType);
+                }
+                if (result.blockingError() != null) {
+                    blockingMessages.add(createHookBlockingErrorMessage(result.blockingError()));
                 }
                 // [H-WF5a-02 折叠链项2] HookResult.additionalContexts 已是 List<String> →
                 //   直接遍历全保留 (CC 逐结果 yield additionalContexts 数组). collectAdditionalContext
@@ -4607,20 +4692,59 @@ public class SubagentExecutor {
             }
 
             if (log.isDebugEnabled()) {
-                log.debug("[SubagentExecutor] SubagentStart hooks 已执行 agent={} ({}): 收集 {} 个 context",
-                        agentId, agentType, contexts.size());
+                log.debug("[SubagentExecutor] SubagentStart hooks 已执行 agent={} ({}): 收集 {} 个 blockingError, {} 个 context",
+                        agentId, agentType, blockingMessages.size(), contexts.size());
             }
         } catch (Exception e) {
             log.warn("[SubagentExecutor] SubagentStart hook 失败: {}", e.getMessage());
         }
-        return contexts;
+        return new SubagentStartHookOutput(blockingMessages, contexts);
+    }
+
+    /**
+     * [fix-hooks] Step 12 初始消息装配：按 CC exe=363550409 顺序，先推 blockingMessages，再推 additionalContexts。
+     */
+    static void applySubagentStartHookOutput(
+            List<Map<String, Object>> initialMessages,
+            SubagentStartHookOutput hookOutput) {
+        if (hookOutput == null) {
+            return;
+        }
+        if (hookOutput.blockingMessages() != null && !hookOutput.blockingMessages().isEmpty()) {
+            initialMessages.addAll(hookOutput.blockingMessages());
+            log.info("[SubagentExecutor] Step 11-12: 已推入 {} 个 SubagentStart blockingError 消息",
+                    hookOutput.blockingMessages().size());
+        }
+        if (hookOutput.additionalContexts() != null && !hookOutput.additionalContexts().isEmpty()) {
+            Map<String, Object> contextMessage = createHookContextMessage(hookOutput.additionalContexts());
+            initialMessages.add(contextMessage);
+            log.info("[SubagentExecutor] Step 11-12: 已推入 {} 个 additionalContext 片段",
+                    hookOutput.additionalContexts().size());
+        }
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // Step 11 helper: createHookContextMessage
+    // Step 11 helpers: createHookBlockingErrorMessage / createHookContextMessage
     // ════════════════════════════════════════════════════════════════════════
 
-    private Map<String, Object> createHookContextMessage(List<String> additionalContexts) {
+    private static Map<String, Object> createHookBlockingErrorMessage(HookBlockingError blockingError) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("role", "user");
+        message.put("isMeta", true);
+        List<Map<String, Object>> content = new ArrayList<>();
+        String errText = blockingError.blockingError() != null ? blockingError.blockingError() : "";
+        String text = "<system-reminder>\nSubagentStart hook blocking error: "
+                + errText
+                + "\n</system-reminder>";
+        Map<String, Object> textBlock = new LinkedHashMap<>();
+        textBlock.put("type", "text");
+        textBlock.put("text", text);
+        content.add(textBlock);
+        message.put("content", content);
+        return message;
+    }
+
+    private static Map<String, Object> createHookContextMessage(List<String> additionalContexts) {
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("role", "user");
         message.put("isMeta", true);
@@ -5228,7 +5352,8 @@ public class SubagentExecutor {
             Consumer<SubagentMessage> messageSink,
             ContentReplacementState contentReplacementState,
             AgentProgressTracker progressTracker,
-            boolean skillListingResume) {
+            boolean skillListingResume,
+            boolean explicitPermissionModeOverride) {
 
         // [agentid-cc-align] 已是 CC 单一 String 形态（a+16hex）。
         String agentId = subagentCtx.agentId();
@@ -5564,7 +5689,7 @@ public class SubagentExecutor {
                 // [S4] usage/totalTokens 兜底 (无 LLM 调用 → 0/EMPTY, 对齐 CC 无 assistant message 路径)
                 return SubagentResult.aborted(
                         extractConclusionFromMessages(state.rawMessages()), 0, 0L, agentIdHex,
-                        0L, AgentUsage.EMPTY);
+                        0L, AgentUsage.EMPTY, List.copyOf(state.modelView()));
             }
     
             // [H7-arch Phase 2] abort 关联 · abortControllerRef.onCancel -> state.cancel()
@@ -5620,7 +5745,9 @@ public class SubagentExecutor {
                 //   fork 的 ForkSubagentAgentDefinition permissionMode="bubble" → BUBBLE → toolExecContext
                 //   据此派生 awaitAutomatedChecksBeforeDialog=true → gate coordinator 分支生产可达.
                 PermissionMode parentMode = subagentCtx.permissionMode();
-                effectiveForkMode = resolveEffectiveForkMode(agentDefinition, permissionMode, parentMode);
+                effectiveForkMode = explicitPermissionModeOverride
+                    ? permissionMode
+                    : resolveEffectiveForkMode(agentDefinition, permissionMode, parentMode);
                 // [B-2] shouldAvoidPermissionPrompts 落地 · 对齐 CC runAgent.ts:440-451:
                 //   CC 经 agentGetAppState wrapper 每次读 state 时把 shouldAvoidPrompts 写入
                 //   toolPermissionContext; Java 无函数式 getAppState wrapper → 等价位 = 在子
@@ -5632,12 +5759,14 @@ public class SubagentExecutor {
                 com.nexusai.application.agent.permission.ToolPermissionContext basePermCtx = baseTuc.permissionContext();
                 boolean baseAvoidFlag = basePermCtx != null
                     && basePermCtx.shouldAvoidPermissionPrompts();
-                if (effectiveForkMode != parentMode || baseAvoidFlag != shouldAvoidPermissionPrompts) {
+                if (explicitPermissionModeOverride || effectiveForkMode != parentMode
+                        || baseAvoidFlag != shouldAvoidPermissionPrompts) {
                     com.nexusai.application.agent.permission.ToolPermissionContext targetPermCtx;
                     if (basePermCtx != null) {
-                        // 父继承的 permCtx 原样保留, 仅替换 shouldAvoidPermissionPrompts (CC spread 语义)
+                        // 父继承的 permCtx 原样保留, 仅替换 shouldAvoidPermissionPrompts（显式 override 时同步 mode）
                         targetPermCtx = new com.nexusai.application.agent.permission.ToolPermissionContext(
-                            basePermCtx.mode(), basePermCtx.alwaysAllowRules(), basePermCtx.alwaysDenyRules(),
+                            explicitPermissionModeOverride ? effectiveForkMode : basePermCtx.mode(),
+                            basePermCtx.alwaysAllowRules(), basePermCtx.alwaysDenyRules(),
                             basePermCtx.alwaysAskRules(), basePermCtx.additionalWorkingDirectories(),
                             basePermCtx.isBypassPermissionsModeAvailable(), basePermCtx.isAutoModeAvailable(),
                             basePermCtx.strippedDangerousRules(), shouldAvoidPermissionPrompts,
@@ -5818,7 +5947,8 @@ public class SubagentExecutor {
                 }
                 return classifyThrownAfterPartial(fallbackText, errText, fallbackToolUseCount,
                     agentIdHex, fallbackTokens, fallbackUsage,
-                    subagentCtx.abortController().isCancelled(), zeroOutput, isAsync);
+                    subagentCtx.abortController().isCancelled(), zeroOutput, isAsync,
+                    List.copyOf(state.modelView()));
             }
     
             // [S4-1 流式化] 后置批量 transcript 录制 + 逐消息 emit 循环已删除 —
@@ -5899,12 +6029,15 @@ public class SubagentExecutor {
                 }
             }
 
+            // [Fix-Compact] 每轮导出不可变 modelView 快照（含本轮新增消息及轮内触发的压缩产物），防旧 worker 后续改写
+            List<ChatMessageDto> exportedModelView = List.copyOf(
+                finalState != null ? finalState.modelView() : state.modelView());
             // [fix-toolcall-fault B] 三态路由：aborted → killed 通道 / failed → FAILED 通道
             //   （SubagentTool 按 status 分派 AsyncAgentFinalizer）/ 其余 → completed。
             return switch (conclusion.status()) {
-                case "aborted" -> SubagentResult.aborted(summary, totalToolUseCount, 0L, agentIdHex, totalTokens, usage);
-                case "failed" -> SubagentResult.failed(summary, totalToolUseCount, 0L, agentIdHex, totalTokens, usage);
-                default -> SubagentResult.completed(summary, totalToolUseCount, 0L, agentIdHex, totalTokens, usage);
+                case "aborted" -> SubagentResult.aborted(summary, totalToolUseCount, 0L, agentIdHex, totalTokens, usage, exportedModelView);
+                case "failed" -> SubagentResult.failed(summary, totalToolUseCount, 0L, agentIdHex, totalTokens, usage, exportedModelView);
+                default -> SubagentResult.completed(summary, totalToolUseCount, 0L, agentIdHex, totalTokens, usage, exportedModelView);
             };
         } finally {
             // [S4-1 流式化] finally 解除 appendListener (防泄漏: 本 state 为子 agent 隔离实例,
@@ -6169,13 +6302,21 @@ public class SubagentExecutor {
     static SubagentResult classifyThrownAfterPartial(String fallbackText, String errText,
             int toolUseCount, String agentIdHex, long tokens, AgentUsage usage,
             boolean cancelled, boolean zeroOutput, boolean isAsync) {
+        return classifyThrownAfterPartial(fallbackText, errText, toolUseCount, agentIdHex,
+            tokens, usage, cancelled, zeroOutput, isAsync, List.of());
+    }
+
+    static SubagentResult classifyThrownAfterPartial(String fallbackText, String errText,
+            int toolUseCount, String agentIdHex, long tokens, AgentUsage usage,
+            boolean cancelled, boolean zeroOutput, boolean isAsync,
+            List<ChatMessageDto> finalMessages) {
         if (cancelled) {
-            return SubagentResult.aborted(fallbackText, toolUseCount, 0L, agentIdHex, tokens, usage);
+            return SubagentResult.aborted(fallbackText, toolUseCount, 0L, agentIdHex, tokens, usage, finalMessages);
         }
         if (zeroOutput || isAsync) {
-            return SubagentResult.failed(errText, toolUseCount, 0L, agentIdHex, tokens, usage);
+            return SubagentResult.failed(errText, toolUseCount, 0L, agentIdHex, tokens, usage, finalMessages);
         }
-        return SubagentResult.completed(fallbackText, toolUseCount, 0L, agentIdHex, tokens, usage);
+        return SubagentResult.completed(fallbackText, toolUseCount, 0L, agentIdHex, tokens, usage, finalMessages);
     }
 
     static FinalConclusion resolveFinalConclusion(boolean aborted,
@@ -7420,6 +7561,17 @@ public class SubagentExecutor {
             content = sb.toString().trim();
         }
 
+        String msgId = raw.get("uuid") != null && !Objects.toString(raw.get("uuid"), "").isBlank()
+            ? Objects.toString(raw.get("uuid"), "")
+            : UUID.randomUUID().toString();
+        OffsetDateTime createdAt = parseOffsetDateTimeOrNow(raw.get("timestamp"));
+        String author = raw.get("author") != null ? Objects.toString(raw.get("author"), null) : null;
+        String reasoning = raw.get("reasoning") != null ? Objects.toString(raw.get("reasoning"), null) : null;
+        boolean isMeta = raw.get("isMeta") instanceof Boolean b && b;
+        String subtype = raw.get("subtype") != null ? Objects.toString(raw.get("subtype"), null) : null;
+        boolean isCompactSummary = (raw.get("isCompactSummary") instanceof Boolean b && b)
+            || com.nexusai.application.agent.compact.CompactConversation.SUMMARY_SUBTYPE.equals(subtype);
+
         // [S3] fork 前缀 tool 消息: toolCallId 透传 (对齐 CC tool_result.tool_use_id) → AnthropicSdkProvider
         //   序列化为 {type:'tool_result', tool_use_id}. role=tool 但无 toolCallId → 无法配对, 丢弃
         //   (fail loud, 避免残缺 tool_result 进 provider).
@@ -7433,9 +7585,9 @@ public class SubagentExecutor {
             }
             boolean isError = raw.get("isError") instanceof Boolean b && b;
             return new ChatMessageDto(
-                    UUID.randomUUID().toString(), sessionId, Role.tool, null,
-                    content, null, null, null, null, null, null, OffsetDateTime.now(),
-                    toolCallId, null, null, List.of(), List.of(), null, false, isError);
+                    msgId, sessionId, Role.tool, author,
+                    content, null, null, null, null, null, null, createdAt,
+                    toolCallId, null, null, List.of(), List.of(), null, isMeta, isError);
         }
 
         // [S3] fork 前缀 assistant 消息: toolCalls 透传 (对齐 CC assistant tool_use 块) →
@@ -7457,13 +7609,66 @@ public class SubagentExecutor {
         }
         if (role == Role.assistant && toolCalls != null && !toolCalls.isEmpty()) {
             return new ChatMessageDto(
-                    UUID.randomUUID().toString(), sessionId.toString(), Role.assistant, null,
-                    content, null, toolCalls, FinishReason.tool_calls,
-                    null, null, null, OffsetDateTime.now(), null, null,
-                    null, List.of(), List.of(), null, false, false);
+                    msgId, sessionId.toString(), Role.assistant, author,
+                    content, reasoning, toolCalls, FinishReason.tool_calls,
+                    null, null, null, createdAt, null, null,
+                    null, List.of(), List.of(), null, isMeta, false);
+        }
+
+        if (subtype != null || isMeta || isCompactSummary || author != null || reasoning != null || raw.get("uuid") != null) {
+            return new ChatMessageDto(
+                    msgId,
+                    sessionId.toString(),
+                    role,
+                    author,
+                    content,
+                    reasoning,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    createdAt,
+                    null,
+                    null,
+                    null,
+                    java.util.List.of(),
+                    java.util.List.of(),
+                    null,
+                    isMeta,
+                    false,
+                    null,
+                    subtype,
+                    false,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    isCompactSummary,
+                    isCompactSummary);
         }
 
         return buildChatMessage(sessionId.toString(), role, content, null);
+    }
+
+    private static OffsetDateTime parseOffsetDateTimeOrNow(Object rawTs) {
+        if (rawTs != null) {
+            String s = Objects.toString(rawTs, "").trim();
+            if (!s.isEmpty() && !"null".equals(s)) {
+                try {
+                    return OffsetDateTime.parse(s);
+                } catch (Exception ignore) {
+                    try {
+                        return java.time.Instant.parse(s).atOffset(java.time.ZoneOffset.UTC);
+                    } catch (Exception ignored2) {
+                        // fall back to now
+                    }
+                }
+            }
+        }
+        return OffsetDateTime.now();
     }
 
     private ChatMessageDto buildChatMessage(String sessionId, Role role, String content, String reasoning) {

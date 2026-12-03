@@ -41,6 +41,12 @@ public class SettingsService {
 
     @Autowired private SettingsMapper settingsMapper;
 
+    /** [V340] 档位写校验用（no-op 于 POJO 单测：未装配时跳过校验，仅 debug 日志）。 */
+    @Autowired(required = false) private com.nexusai.repository.provider.mapper.ModelMapper tierModelMapper;
+
+    /** [V340] 档位写校验用（同 {@link #tierModelMapper}）。 */
+    @Autowired(required = false) private com.nexusai.repository.provider.mapper.ProviderMapper tierProviderMapper;
+
     // [IMPL-10] DEL-CCE-03: hookRegistry（ConfigChange 发射）字段已删除（发射随删除）。
     /**
      * [IMPL-08 D8-1] 多来源 hooks 配置加载链（applySettingsChange 等价调用点）。
@@ -189,6 +195,15 @@ public class SettingsService {
         if (req.multimodalModelName() != null) s.setMultimodalModelName(req.multimodalModelName());
         if (req.ttsModelName() != null) s.setTtsModelName(req.ttsModelName());
         if (req.asrModelName() != null) s.setAsrModelName(req.asrModelName());
+        // [V340 模型档位 · 向量/重排] merge + 类型校验（null = 不覆盖）：
+        //   绑定的模型必须存在且 models.type 匹配（embedding/rerank），否则 400 ——
+        //   「一键配置」批量写与本端点直写都经此兜底，⛔ 把对话模型灌进这两档。
+        if (req.embeddingModelName() != null) {
+            s.setEmbeddingModelName(validateTierModelForWrite("embedding", req.embeddingModelName()));
+        }
+        if (req.rerankModelName() != null) {
+            s.setRerankModelName(validateTierModelForWrite("rerank", req.rerankModelName()));
+        }
         // [W3-1] 压缩窗口上限 merge（null = 不覆盖；CC autoCompact.ts:40-46）
         if (req.autoCompactWindow() != null) s.setAutoCompactWindow(req.autoCompactWindow());
         // [V292] 后台向量化并发全局默认（PATCH 语义：null 不改）
@@ -518,6 +533,10 @@ public class SettingsService {
      * <p>逐档位判定「原本有值才置 NULL」→ 只写真正变了的列，且返回值精确反映清空结果。
      * 全部本就未配置时<b>不写库</b>（幂等）。
      *
+     * <p>[V340] 语义沿用「清除全部档位」：{@code embedding} / {@code rerank} 两档
+     * <b>也会被清空</b>（遍历 {@link ModelTierRole#values()}）。清空后检索模型解析退回
+     * kb_config → autoPick，不会断检索。
+     *
      * @return 清空后的 settings DTO
      */
     public SettingsDto clearAllModelTiers() {
@@ -562,6 +581,9 @@ public class SettingsService {
             case MULTIMODAL: return s.getMultimodalModelName();
             case TTS: return s.getTtsModelName();
             case ASR: return s.getAsrModelName();
+            // [V340] 向量/重排档位（读取链：档位 → kb_config → autoPick）
+            case EMBEDDING: return s.getEmbeddingModelName();
+            case RERANK: return s.getRerankModelName();
             case CLASSIFIER: return s.getClassifierModel();
             default: return null;
         }
@@ -580,9 +602,48 @@ public class SettingsService {
             case MULTIMODAL: s.setMultimodalModelName(value); break;
             case TTS: s.setTtsModelName(value); break;
             case ASR: s.setAsrModelName(value); break;
+            // [V340] 向量/重排档位
+            case EMBEDDING: s.setEmbeddingModelName(value); break;
+            case RERANK: s.setRerankModelName(value); break;
             case CLASSIFIER: s.setClassifierModel(value); break;
             default: throw new ValidationException("档位非法（未知 role: " + role + "）");
         }
+    }
+
+    /**
+     * [V340 模型档位 · 向量/重排] 写入校验：值必须解析到存在且类型匹配的模型行。
+     *
+     * <p>类型门：{@code models.type} 必须等于 {@code expectedType}（embedding / rerank）——
+     * 「一键配置」批量写或前端误绑对话模型时 fail loud（400），⛔ 静默存坏值
+     * （否则检索侧会带着错误类型的模型直接报错）。
+     *
+     * <p>Mapper 未装配（POJO 单测）⇒ 跳过校验直接返回原值（与既有 POJO 测试 seam 一致）。
+     *
+     * @param expectedType {@code embedding} / {@code rerank}
+     * @param fullName     档位值（全名 providerName/modelName 或裸名）
+     * @return 原值（校验通过）；非法 → {@link ValidationException}
+     */
+    private String validateTierModelForWrite(String expectedType, String fullName) {
+        if (fullName.isBlank()) {
+            return fullName;
+        }
+        if (tierModelMapper == null || tierProviderMapper == null) {
+            if (log.isDebugEnabled()) {
+                log.debug("[SettingsService] [V340] 档位写校验跳过（mapper 未装配）: {}={}", expectedType, fullName);
+            }
+            return fullName;
+        }
+        com.nexusai.repository.provider.entity.ModelRecord row =
+            com.nexusai.infra.llm.ModelNameResolver.resolve(tierModelMapper, tierProviderMapper, fullName.trim());
+        if (row == null) {
+            throw new ValidationException("档位模型不存在：" + fullName + "（未启用/未匹配到 models 行）");
+        }
+        String actual = row.getType() == null ? "" : row.getType().trim();
+        if (!expectedType.equalsIgnoreCase(actual)) {
+            throw new ValidationException("档位模型类型不符：" + fullName + " 的 type=" + actual
+                + "，该档位只接受 type=" + expectedType + " 的模型");
+        }
+        return fullName;
     }
 
     /** [agent-swarms-global] 实时读 settings 单例行 agentSwarmsEnabled（全局配置，每次调用读 DB）。行缺失/异常 → null（不覆盖 CC 原链）。 */
@@ -1022,7 +1083,11 @@ public class SettingsService {
             //   真正生效时长由 AskUserQuestionAfkTimeoutResolver 在生成本次权限请求时解析）
             s.getAskUserAfkTimeout(),
             // [V334] 权限中继总闸原样透出（null = 未配置；读侧按「默认开」解释）
-            s.getChannelsPermissionRelayEnabled()
+            s.getChannelsPermissionRelayEnabled(),
+            // [V340 模型档位 · 向量/重排] 档位原样透出（null = 未配置 →
+            //   KB 检索模型解析退回 kb_config 显式值 → autoPick）
+            s.getEmbeddingModelName(),
+            s.getRerankModelName()
         );
     }
 

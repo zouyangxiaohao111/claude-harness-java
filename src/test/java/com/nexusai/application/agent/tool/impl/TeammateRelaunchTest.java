@@ -92,10 +92,11 @@ class TeammateRelaunchTest {
         tool.setSpawnInProcess(new SpawnInProcess((com.nexusai.application.agent.tasks.TaskFrameworkService) null));
         tool.setBackgroundTaskRunner(runner);
         tool.setSessionDirResolver(id -> tempDir);
-        tool.setTeammateRelauncher((name, team, session, agentType, prompt, resumeMessages) -> {
-            captured.set(resumeMessages);
-            int n = resumeMessages == null ? 0 : resumeMessages.size();
-            return TeammateRelauncher.TeammateRelaunchResult.resumed(name + "@" + team, n);
+        tool.setTeammateRelauncher(req -> {
+            captured.set(req.resumeMessages());
+            int n = req.resumeMessages() == null ? 0 : req.resumeMessages().size();
+            return TeammateRelauncher.TeammateRelaunchResult.resumed(
+                req.agentName() + "@" + req.teamName(), n);
         });
     }
 
@@ -140,8 +141,8 @@ class TeammateRelaunchTest {
     }
 
     @Test
-    @DisplayName("f-2 · meta 不可读（坏 JSON）：不崩，同样按 (no prior transcript) 重拉")
-    void metaUnreadable_relaunchNoPriorTranscript() throws Exception {
+    @DisplayName("f-2 · meta 不可读（坏 JSON）：Gate 2 硬拒绝 meta_unreadable，不重拉且不覆写原文件")
+    void metaUnreadable_refusesResumeWithoutOverwrite() throws Exception {
         Path meta = tempDir.resolve(SELF).resolve("subagents")
             .resolve("agent-" + AGENT_ID + ".meta.json");
         Files.writeString(meta, "{not-json");
@@ -149,8 +150,11 @@ class TeammateRelaunchTest {
         AgentToolResult<?> result = tool.execute(block("mate", "hello"), teamCtx());
 
         JsonNode out = json.readTree(String.valueOf(result.data()));
-        assertThat(out.get("success").asBoolean()).as("meta 坏 JSON 不得打崩恢复").isTrue();
-        assertThat(out.get("message").asText()).contains("(no prior transcript)");
+        assertThat(out.get("success").asBoolean()).as("meta 坏 JSON 必须硬拒绝，不得静默忽略").isFalse();
+        assertThat(out.get("degradedClass").asText()).isEqualTo("meta_unreadable");
+        assertThat(out.get("message").asText()).isEqualTo(ResumeErrorCode.metaUnreadableText(AGENT_ID));
+        assertThat(captured.get()).as("meta 损坏时不得调用 relauncher").isNull();
+        assertThat(Files.readString(meta)).as("损坏 meta 文件不得被覆写").isEqualTo("{not-json");
     }
 
     @Test

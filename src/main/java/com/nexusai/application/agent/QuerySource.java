@@ -109,7 +109,16 @@ public enum QuerySource {
      *       sdk → 后台来源，不重试 / 非主线程</li>
      * </ul>
      */
-    WORKFLOW;
+    WORKFLOW,
+    /**
+     * 旁问（/btw）的 querySource 标记 · 对齐 CC
+     * {@code querySource: 'side_question'} (Open-ClaudeCode/src/utils/sideQuestion.ts:91)。
+     *
+     * <p>基于发起时的当前会话历史做一次隔离单轮问答：禁全部工具（canUseTool 恒 deny）、
+     * maxTurns=1、skipCacheWrite=true、不写主会话 messages/transcript、不推主会话事件流、
+     * 不计入会话累计 usage。归入 {@link #isBackgroundForkSource} 屏蔽主会话专属副作用。
+     */
+    SIDE_QUESTION;
 
     /** 数据流日志 · [IMP2-05 值域复活] effectiveValue 解析数据流（slf4j + logback，中文）。 */
     private static final Logger log = LoggerFactory.getLogger(QuerySource.class);
@@ -157,6 +166,7 @@ public enum QuerySource {
             case FORK -> "agent:builtin:fork";
             case MARBLE_ORIGAMI -> "marble_origami";
             case WORKFLOW -> "workflow";
+            case SIDE_QUESTION -> "side_question";
         };
     }
 
@@ -294,7 +304,8 @@ public enum QuerySource {
      */
     public static boolean isBackgroundForkSource(QuerySource source) {
         return source == COMPACT || source == SESSION_MEMORY
-            || source == EXTRACT_MEMORIES || source == AUTO_DREAM;
+            || source == EXTRACT_MEMORIES || source == AUTO_DREAM
+            || source == SIDE_QUESTION;
     }
 
     /**

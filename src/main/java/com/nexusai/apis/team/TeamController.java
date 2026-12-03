@@ -82,6 +82,10 @@ public class TeamController {
     @Autowired(required = false) private TeamDeleteTool teamDeleteTool;
     // [perm-timeout #136] in-process teammate 注册表访问入口（registry() 惰性创建）· 无 bean（测试直构）→ kill 端点 404
     @Autowired(required = false) private SpawnInProcess spawnInProcess;
+    /** [Fix-Lifecycle] 任务释放服务（removeMember 时一次性解绑未完成任务）。 */
+    @Autowired(required = false) private com.nexusai.application.agent.tasks.TaskService taskService;
+    /** [Fix-Lifecycle] 受信 teammate_terminated 通知队列（复用现有 NotificationQueue）。 */
+    @Autowired(required = false) private com.nexusai.application.agent.tasks.NotificationQueue notificationQueue;
 
     /**
      * [批 3a] 会话标识解析 · REST 入口**必填**（(a) 类 fail loud）：缺 / 空白 ⇒ 400。
@@ -393,10 +397,53 @@ public class TeamController {
             throw new NotFoundException("Member " + agentId + " not in team " + teamName);
         }
         teamStatusPublisher.publish(teamName, "member_left");
+        teamHelpers.syncTeamContextTeammates(teamName);
+        // [Fix-Lifecycle] 一次性清理闸：并发下若已被 shutdown/kill 抢占则不双解绑不双发 teammate_terminated
+        AutonomousAgentLoop liveLoop = spawnInProcess != null
+            ? spawnInProcess.registry().findByAgentId(agentId).orElse(null) : null;
+        if (liveLoop == null || liveLoop.claimTerminalCleanup()) {
+            String memberName = extractMemberName(agentId);
+            String termMsg = memberName + " was terminated.";
+            if (taskService != null) {
+                try {
+                    com.nexusai.application.agent.tasks.UnassignTasksResult unassignResult =
+                        taskService.unassignTeammateTasks(teamName, agentId, memberName, "terminated");
+                    if (unassignResult != null && unassignResult.notificationMessage() != null
+                            && !unassignResult.notificationMessage().isBlank()) {
+                        termMsg = unassignResult.notificationMessage();
+                    }
+                } catch (Exception e) {
+                    log.warn("[TeamController] removeMember 解绑任务失败 team={} agent={}: {}",
+                        teamName, agentId, e.getMessage());
+                }
+            }
+            String ownerSessionId = leadSessionIdFromConfig(teamName);
+            if (ownerSessionId == null || ownerSessionId.isBlank()
+                    || com.nexusai.common.SessionKeys.isNoSession(ownerSessionId)) {
+                log.warn("[TeamController] removeMember 拒绝入队 teammate_terminated：ownerSessionId 非法({}) team={} agent={}",
+                    ownerSessionId, teamName, agentId);
+            } else if (notificationQueue != null) {
+                com.nexusai.application.agent.tasks.NotificationQueue.QueueItem item =
+                    com.nexusai.application.agent.tasks.NotificationQueue.createTrustedTeammateTerminatedItem(
+                        ownerSessionId, teamName, agentId, memberName, termMsg);
+                if (item == null || !notificationQueue.tryEnqueuePendingNotification(item)) {
+                    log.warn("[TeamController] removeMember 受信 teammate_terminated 入队被拒（会话已关闭/无效）team={} agent={} session={}",
+                        teamName, agentId, ownerSessionId);
+                }
+            }
+        }
         if (log.isInfoEnabled()) {
             log.info("[TeamController] DELETE /api/v1/teams/{}/members/{} → 成员退出", teamName, agentId);
         }
         return teamStatusPublisher.toDto(teamName);
+    }
+
+    private static String extractMemberName(String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            return "teammate";
+        }
+        int at = agentId.indexOf('@');
+        return at > 0 ? agentId.substring(0, at) : agentId;
     }
 
     /**

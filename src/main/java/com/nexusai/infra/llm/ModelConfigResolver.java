@@ -509,6 +509,44 @@ public class ModelConfigResolver {
         return name;
     }
 
+    /**
+     * 解析 <b>向量模型档位</b> · settings.embeddingModelName → DB models 全名（provider/model）。
+     *
+     * <p>读取 settings.embeddingModelName（V340 列 embedding_model_name，可空；模型档位页「向量模型」）→
+     * 经 {@link #settingsTierModelName} 全名/裸名反查唯一路径 → 返回全名。
+     * 未配置 / 未命中 enabled model / 异常 → null（调用方回落各自默认）。
+     *
+     * <p>⛔ 一键配置批量写不覆盖该档（前端 APPLY_ALL 清单 + SettingsService 类型门双兜底）。
+     *
+     * @return 档位绑定的模型全名；未配置 / 未命中 / 异常 → null
+     */
+    public String resolveEmbeddingModelName() {
+        String name = settingsTierModelName(SettingsRecord::getEmbeddingModelName);
+        if (log.isDebugEnabled()) {
+            log.debug("[ModelConfigResolver] 向量模型档位 embeddingModelName → name={}（[V340] 模型档位接线）", name);
+        }
+        return name;
+    }
+
+    /**
+     * 解析 <b>重排模型档位</b> · settings.rerankModelName → DB models 全名（provider/model）。
+     *
+     * <p>读取 settings.rerankModelName（V340 列 rerank_model_name，可空；模型档位页「重排模型」）→
+     * 经 {@link #settingsTierModelName} 全名/裸名反查唯一路径 → 返回全名。
+     * 未配置 / 未命中 enabled model / 异常 → null（调用方回落各自默认）。
+     *
+     * <p>⛔ 一键配置批量写不覆盖该档（前端 APPLY_ALL 清单 + SettingsService 类型门双兜底）。
+     *
+     * @return 档位绑定的模型全名；未配置 / 未命中 / 异常 → null
+     */
+    public String resolveRerankModelName() {
+        String name = settingsTierModelName(SettingsRecord::getRerankModelName);
+        if (log.isDebugEnabled()) {
+            log.debug("[ModelConfigResolver] 重排模型档位 rerankModelName → name={}（[V340] 模型档位接线）", name);
+        }
+        return name;
+    }
+
     /** models.name 精确匹配 enabled model · W1-2 统一走全名解析器（providerName/modelName 联合查, 无 / 回退按 name 查第一条）。 */
     private ModelRecord findEnabledModelByName(String modelName) {
         return ModelNameResolver.resolve(modelMapper, providerMapper, modelName);

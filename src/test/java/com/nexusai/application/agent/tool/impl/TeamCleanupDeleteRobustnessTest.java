@@ -244,4 +244,57 @@ class TeamCleanupDeleteRobustnessTest {
             unsubscribe.run();
         }
     }
+
+    @Test
+    @DisplayName("Fix-Lifecycle CC dKr: .deleted-<uuid> 改名隔离 + 首删失败次删成功（重试至多 3 次并验 ENOENT）")
+    void deleteTeam_renamesDeletedUuidAndRetriesOnFirstFailure() throws Exception {
+        Path teamDir = tempDir.resolve("teams").resolve(TeamHelpers.sanitizeName("retry-team"));
+        Files.createDirectories(teamDir);
+        Files.writeString(teamDir.resolve("config.json"), "{\"name\":\"retry-team\",\"leadSessionId\":\"" + LEAD_SESSION + "\"}");
+
+        java.util.List<String> observedPaths = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        TeamHelpers helpers = new TeamHelpers();
+        helpers.setDeleteRetryBackoffMs(0L);
+        helpers.setEntryDeleterForTest(path -> {
+            observedPaths.add(path.toString());
+            if (path.getFileName().toString().equals("config.json") && attempts.incrementAndGet() == 1) {
+                throw new java.io.IOException("simulated transient lock on attempt 1");
+            }
+            return Files.deleteIfExists(path);
+        });
+
+        helpers.deleteTeam("retry-team");
+
+        assertThat(observedPaths)
+            .as("必须先原子改名为 .deleted-<uuid> 隔离目录再逐项删除")
+            .anyMatch(p -> p.contains("retry-team.deleted-"));
+        assertThat(attempts.get()).as("首删失败后必须重试并于第 2 次删净").isEqualTo(2);
+        assertThat(Files.exists(teamDir)).isFalse();
+        try (var stream = Files.list(tempDir.resolve("teams"))) {
+            assertThat(stream.toList()).as("隔离改名后的 .deleted-* 目录也必须被删净").isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("Fix-Lifecycle 磁盘 leadSessionId 兜底：重启后内存桶为空仍能按磁盘 config.json 清本会话团队")
+    void cleanupSessionTeams_diskLeadSessionFallbackCleansOrphanTeamsAfterRestart() throws Exception {
+        String orphanSess = "sess-orphan-disk-1";
+        String otherSess = "sess-other-disk-2";
+        Path dirA = tempDir.resolve("teams").resolve("disk-team-a");
+        Path dirB = tempDir.resolve("teams").resolve("disk-team-b");
+        Files.createDirectories(dirA);
+        Files.createDirectories(dirB);
+        Files.writeString(dirA.resolve("config.json"),
+            "{\"name\":\"disk-team-a\",\"leadSessionId\":\"" + orphanSess + "\",\"members\":[]}");
+        Files.writeString(dirB.resolve("config.json"),
+            "{\"name\":\"disk-team-b\",\"leadSessionId\":\"" + otherSess + "\",\"members\":[]}");
+
+        TeamHelpers helpers = new TeamHelpers();
+        helpers.setDeleteRetryBackoffMs(0L);
+        helpers.cleanupSessionTeams(orphanSess);
+
+        assertThat(Files.exists(dirA)).as("磁盘 leadSessionId 匹配的团队必须清掉").isFalse();
+        assertThat(Files.exists(dirB)).as("其他会话团队绝不得被误删").isTrue();
+    }
 }

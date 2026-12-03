@@ -184,6 +184,13 @@ public class ChatService {
     // [mid-turn-align] 用户消息落库 · mid-turn 注入的排队 user 消息轮结束补落库
     //   （createQueuedUserMessage，指定 id = 队列 uuid，DB 顺序 = user → assistant... → queued-user）。
     @Autowired(required = false) private com.nexusai.domain.session.MessageService messageService;
+    /** [Fix-Recovery] 会话首轮恢复/执行孤儿 teammate 聚合通报协调器（组合进 postHistoryPersistEnabler，不覆盖旧回调）。 */
+    @Autowired(required = false) private com.nexusai.application.agent.subagent.OrphanTeammateRecoveryService orphanTeammateRecoveryService;
+
+    public void setOrphanTeammateRecoveryService(
+            com.nexusai.application.agent.subagent.OrphanTeammateRecoveryService orphanTeammateRecoveryService) {
+        this.orphanTeammateRecoveryService = orphanTeammateRecoveryService;
+    }
     // [attachments-v2 Step2] 媒体（image/video/audio/file）附件路径存储 · 多类型上传落盘
     //   （POST /api/v1/attachments/upload 放宽后非 PDF 走 media-cache）后按路径通道解析。
     @Autowired private MediaAttachmentStore mediaAttachmentStore;
@@ -1230,24 +1237,56 @@ public class ChatService {
             //   prePersistedMessageIds 已登记后回调 → armRealTimePersist setAppendListener，其后每条
             //   新 append（=消息完整产出）即实时落 DB（对齐 CC recordTranscript）。传该轮 userMessageId
             //   作 DB user_message_id 归属根（对齐原 replayAndPersist lastUserMessageId 初值语义）。
-            if (messageService != null) {
-                loop.setPostHistoryPersistEnabler(state2 ->
-                    armRealTimePersist(state2, sessionId, streamTopic, wsTemplate, userMessageId));
+            final java.util.function.Consumer<AgentState> persistEnabler = (messageService != null)
+                ? (state2 -> armRealTimePersist(state2, sessionId, streamTopic, wsTemplate, userMessageId))
+                : null;
+            final boolean canReconcileOrphan = orphanTeammateRecoveryService != null
+                && NotificationQueue.canonicalOwnerSessionKey(sessionId) != null;
+            final boolean hasSessionCloseGuard = notificationQueue != null
+                && NotificationQueue.canonicalOwnerSessionKey(sessionId) != null;
+            if (persistEnabler != null || canReconcileOrphan || hasSessionCloseGuard) {
+                loop.setPostHistoryPersistEnabler(state2 -> {
+                    if (state2.cancelled()) {
+                        return;
+                    }
+                    if (notificationQueue != null
+                            && notificationQueue.isSessionClosedForTaskNotifications(sessionId)) {
+                        log.warn("[ChatService] 会话在首轮历史装载后已关闭，立即中止主循环并阻断 Provider 调用: session={}",
+                            sessionId);
+                        state2.abortStream("session-deleted");
+                        return;
+                    }
+                    if (persistEnabler != null) {
+                        persistEnabler.accept(state2);
+                    }
+                    if (!state2.cancelled() && canReconcileOrphan) {
+                        orphanTeammateRecoveryService.reconcileSessionOnce(sessionId);
+                    }
+                });
             }
-            state = loop.run(RunRequest.session(
-                userPrompt, sessionId, null, config, modelName, null,
-                req != null ? req.appendSystemPrompt() : null,   // [RES-SP31] 接线：HTTP 请求体追加指令
-                fallbackModel,                                     // [DEC-RV-02 · FIX-16] per-call 降级模型（请求体 → settings.fallbackModelName → RunRequest.fallbackModel → QueryParams → RetryOptions）
-                effectivePermissionMode,                           // [V44] 有效初始权限模式（per-call ?? 会话 override → RunRequest.permissionModeCli → InitialPermissionModeResolver.Input CLI 槽）
-                req != null && Boolean.TRUE.equals(req.dangerouslySkipPermissions()), // [RV-11 · REV-FIX-2] dangerouslySkip（HTTP 请求体 → RunRequest.dangerouslySkipPermissions）
-                taskBudgetOf(),                                  // [IMP2-10 · MISS-2] taskBudget 生产注入（OD-13: 配置→默认值）
-                req != null ? req.jsonSchema() : null,           // [IMP-HR-08 · OPD-WF6-01-06-?-3] 主循环 structured output jsonSchema 透传（HTTP 请求体 → RunRequest.jsonSchema → LlmAgentLoop 注册 enforcement）
-                attachments)                                     // [A1 · attachment-multimodal] 附件列表透传（image content block / 多模态工具路由）
-                // [request-extras 批 1] 请求级通用透传（HTTP 请求体 → RunRequest.requestExtras → base TUC → per-turn TUC → 工具）。
-                //   [app-selection] 本轮 selectedApps 并入同一 map（工具层 allowlist + 尾部通知同源读取）。
-                .withRequestExtras(withSelectedApps(
-                    req != null ? req.requestExtras() : null,
-                    req != null ? req.selectedApps() : null)));
+            try {
+                state = loop.run(RunRequest.session(
+                    userPrompt, sessionId, null, config, modelName, null,
+                    req != null ? req.appendSystemPrompt() : null,   // [RES-SP31] 接线：HTTP 请求体追加指令
+                    fallbackModel,                                     // [DEC-RV-02 · FIX-16] per-call 降级模型（请求体 → settings.fallbackModelName → RunRequest.fallbackModel → QueryParams → RetryOptions）
+                    effectivePermissionMode,                           // [V44] 有效初始权限模式（per-call ?? 会话 override → RunRequest.permissionModeCli → InitialPermissionModeResolver.Input CLI 槽）
+                    req != null && Boolean.TRUE.equals(req.dangerouslySkipPermissions()), // [RV-11 · REV-FIX-2] dangerouslySkip（HTTP 请求体 → RunRequest.dangerouslySkipPermissions）
+                    taskBudgetOf(),                                  // [IMP2-10 · MISS-2] taskBudget 生产注入（OD-13: 配置→默认值）
+                    req != null ? req.jsonSchema() : null,           // [IMP-HR-08 · OPD-WF6-01-06-?-3] 主循环 structured output jsonSchema 透传（HTTP 请求体 → RunRequest.jsonSchema → LlmAgentLoop 注册 enforcement）
+                    attachments)                                     // [A1 · attachment-multimodal] 附件列表透传（image content block / 多模态工具路由）
+                    // [request-extras 批 1] 请求级通用透传（HTTP 请求体 → RunRequest.requestExtras → base TUC → per-turn TUC → 工具）。
+                    //   [app-selection] 本轮 selectedApps 并入同一 map（工具层 allowlist + 尾部通知同源读取）。
+                    .withRequestExtras(withSelectedApps(
+                        req != null ? req.requestExtras() : null,
+                        req != null ? req.selectedApps() : null)));
+            } finally {
+                // 会话若已关闭并经 postHistoryPersistEnabler 中止主循环，顺带清扫 doRun 在 top-of-loop 中止前入队的残留 turn-0 prompt
+                if (notificationQueue != null
+                        && notificationQueue.isSessionClosedForTaskNotifications(sessionId)) {
+                    notificationQueue.dequeueAllMatching(cmd ->
+                        NotificationQueue.matchesOwnerSession(cmd.sessionId(), sessionId));
+                }
+            }
         } catch (Throwable e) {
             // [catch-throwable] 原 catch (Exception)：任务体抛 Error（OOM/StackOverflow/NoClassDefFound…）
             //   会整条漏出去 —— 既不推 message.error 也不推 status=idle ⇒ 前端停止键永驻、

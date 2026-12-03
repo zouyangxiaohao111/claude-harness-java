@@ -6,29 +6,42 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.nexusai.application.agent.loop.AgentLoopContextFactory;
 import com.nexusai.application.agent.subagent.AgentDefinition;
+import com.nexusai.application.agent.subagent.AgentNameRegistry;
 import com.nexusai.application.agent.tasks.BackgroundTask;
 import com.nexusai.application.agent.tasks.BackgroundTaskRunner;
 import com.nexusai.application.agent.tasks.BackgroundTaskStatus;
+import com.nexusai.application.agent.tasks.NotificationQueue;
 import com.nexusai.application.agent.tasks.TaskType;
 import com.nexusai.application.agent.tool.AbortController;
+import com.nexusai.application.agent.tool.ToolResult;
 import com.nexusai.application.agent.tool.ToolUseBlock;
 import com.nexusai.application.agent.tool.ToolUseContext;
+import com.nexusai.infra.llm.AssistantMessage;
+import com.nexusai.infra.llm.LlmProvider;
+import com.nexusai.infra.llm.LlmProviderFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -249,11 +262,11 @@ class SubagentToolD12ModelWiringTest {
         // GIVEN: 父模型 sonnet + resume agent 定义 model='sonnet'（裸家族别名）
         SubagentTool tool = toolWithParent("claude-sonnet-4-5");
         BackgroundTaskRunner runner = mock(BackgroundTaskRunner.class);
-        when(runner.registerAsyncAgent(any(), any(), any(), any(), any(), any()))
-            .thenReturn(new BackgroundTask("resume-1", TaskType.LOCAL_AGENT,
-                BackgroundTaskStatus.RUNNING, "resume", null,
-                System.currentTimeMillis(), null, null, "/tmp/resume-1.out", 0L, false));
-        when(runner.taskAbortController("resume-1")).thenReturn(new AbortController());
+        BackgroundTask resumeTask = new BackgroundTask("resume-1", TaskType.LOCAL_AGENT,
+            BackgroundTaskStatus.RUNNING, "resume", null,
+            System.currentTimeMillis(), null, null, "/tmp/resume-1.out", 0L, false);
+        when(runner.registerAsyncAgentOwned(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new BackgroundTaskRunner.AsyncAgentRegistration(resumeTask, new AbortController()));
         tool.setBackgroundTaskRunner(runner);
         AgentDefinition sel = AgentDefinition.CustomAgentDefinition.builder(
             "resume-agent", "resume desc", "userSettings", "resume prompt body")
@@ -290,11 +303,11 @@ class SubagentToolD12ModelWiringTest {
         // GIVEN: 父模型 sonnet + resume agent 定义 model='opus'（父档位不匹配 → 走 parse）
         SubagentTool tool = toolWithParent("claude-sonnet-4-5");
         BackgroundTaskRunner runner = mock(BackgroundTaskRunner.class);
-        when(runner.registerAsyncAgent(any(), any(), any(), any(), any(), any()))
-            .thenReturn(new BackgroundTask("resume-2", TaskType.LOCAL_AGENT,
-                BackgroundTaskStatus.RUNNING, "resume", null,
-                System.currentTimeMillis(), null, null, "/tmp/resume-2.out", 0L, false));
-        when(runner.taskAbortController("resume-2")).thenReturn(new AbortController());
+        BackgroundTask resumeTask = new BackgroundTask("resume-2", TaskType.LOCAL_AGENT,
+            BackgroundTaskStatus.RUNNING, "resume", null,
+            System.currentTimeMillis(), null, null, "/tmp/resume-2.out", 0L, false);
+        when(runner.registerAsyncAgentOwned(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new BackgroundTaskRunner.AsyncAgentRegistration(resumeTask, new AbortController()));
         tool.setBackgroundTaskRunner(runner);
         AgentDefinition sel = AgentDefinition.CustomAgentDefinition.builder(
             "resume-agent", "resume desc", "userSettings", "resume prompt body")
@@ -321,5 +334,114 @@ class SubagentToolD12ModelWiringTest {
                 .anySatisfy(e -> assertThat(e.getFormattedMessage())
                     .contains("effectiveModel=claude-opus-4-6"));
         }
+    }
+
+    // ─────────────────────────── Fix-Recovery-TestBoundary 负例 ───────────────────────────
+
+    @Test
+    @DisplayName("async: registerAsyncAgentOwned 返回 null → 显式错误、不回落旧 API、不降级同步、不启 worker/Provider、不登记 name")
+    void executeAsync_ownedRegistrationReturnsNull_explicitErrorNoLegacyFallbackNoProvider() throws Exception {
+        LlmProvider provider = mock(LlmProvider.class, inv -> {
+            if ("type".equals(inv.getMethod().getName())) return "mock";
+            if ("stream".equals(inv.getMethod().getName())) {
+                Object[] args = inv.getArguments();
+                @SuppressWarnings("unchecked")
+                Consumer<AssistantMessage> onAsst = (Consumer<AssistantMessage>) args[10];
+                Runnable onComplete = (Runnable) args[16];
+                if (onAsst != null) onAsst.accept(new AssistantMessage("should-never-run-sync", "stop", List.of()));
+                if (onComplete != null) onComplete.run();
+            }
+            return null;
+        });
+        LlmProviderFactory factory = mock(LlmProviderFactory.class);
+        when(factory.getProvider(any(), any())).thenReturn(provider);
+
+        BackgroundTaskRunner runner = mock(BackgroundTaskRunner.class);
+        when(runner.registerAsyncAgentOwned(any(), any(), any(), any(), any(), any())).thenReturn(null);
+        // 旧 API 与同步前台 API 均有合法返回值，保证变异恢复 fallback 或吞异常降级同步时均为纯断言击杀 0 NPE
+        when(runner.registerAsyncAgent(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new BackgroundTask("legacy-async-1", TaskType.LOCAL_AGENT,
+                BackgroundTaskStatus.RUNNING, "legacy", null,
+                System.currentTimeMillis(), null, null, "/tmp/legacy-async-1.out", 0L, false));
+        when(runner.registerAgentForeground(any(), any(), any(), any(), any()))
+            .thenReturn(new BackgroundTask("sync-fg-1", TaskType.LOCAL_AGENT,
+                BackgroundTaskStatus.RUNNING, "sync-fg", null,
+                System.currentTimeMillis(), null, null, "/tmp/sync-fg-1.out", 0L, false));
+
+        AgentNameRegistry nameReg = new AgentNameRegistry();
+        SubagentTool tool = new SubagentTool(
+            List.of(), null, factory, null, "claude-sonnet-4-5", "", null,
+            Files.createTempDirectory("d12-null-async"), List.of());
+        tool.setBackgroundTaskRunner(runner);
+        tool.setAgentNameRegistry(nameReg);
+        AgentLoopContextFactory ctxFactory = new AgentLoopContextFactory();
+        Field pf = AgentLoopContextFactory.class.getDeclaredField("llmProviderFactory");
+        pf.setAccessible(true);
+        pf.set(ctxFactory, factory);
+        tool.setContextFactory(ctxFactory);
+
+        ObjectNode input = JSON.createObjectNode();
+        input.put("description", "null-owned async");
+        input.put("prompt", "must not launch");
+        input.put("subagent_type", "general-purpose");
+        input.put("run_in_background", true);
+        input.put("name", "null-owned-worker");
+
+        ToolResult<?> res = tool.execute(
+            new ToolUseBlock("tu-null-async", "Agent", input),
+            ToolUseContext.of(null, "sess-null-async"), null, null, null);
+
+        assertThat(ToolResult.isErrorData(res.data()))
+            .as("owned 注册返回 null 必须显式返回错误 ToolResult，不得假 async_launched 或静默转同步")
+            .isTrue();
+        assertThat(String.valueOf(res.data())).contains("owned registration unavailable");
+        verify(runner, never()).registerAsyncAgent(any(), any(), any(), any(), any(), any());
+        verify(runner, never()).registerAgentForeground(any(), any(), any(), any(), any());
+        verify(runner, never()).taskAbortController(any());
+        verify(runner, never()).cancelOwnedAsyncAgent(any(), any(), any(), anyBoolean());
+        verify(runner, never()).clearStopPendingOwned(any(), any(), any());
+        verify(factory, never()).getProvider(any(), any());
+        assertThat(nameReg.resolve("sess-null-async", "null-owned-worker"))
+            .as("owned 注册失败不得登记假 name→agentId")
+            .isNull();
+    }
+
+    @Test
+    @DisplayName("resume: registerAsyncAgentOwned 返回 null → 显式抛 IllegalStateException、不回落旧 API、不启 worker/Provider 且释放 lease")
+    void executeResumeAsync_ownedRegistrationReturnsNull_throwsExplicitlyAndReleasesLease() throws Exception {
+        LlmProviderFactory factory = mock(LlmProviderFactory.class);
+        BackgroundTaskRunner runner = mock(BackgroundTaskRunner.class);
+        when(runner.registerAsyncAgentOwned(any(), any(), any(), any(), any(), any())).thenReturn(null);
+        // 旧 API 有桩返回值以保证变异恢复 fallback 时为纯断言击杀 0 NPE
+        when(runner.registerAsyncAgent(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new BackgroundTask("legacy-resume-1", TaskType.LOCAL_AGENT,
+                BackgroundTaskStatus.RUNNING, "legacy", null,
+                System.currentTimeMillis(), null, null, "/tmp/legacy-resume-1.out", 0L, false));
+
+        NotificationQueue queue = new NotificationQueue();
+        SubagentTool tool = new SubagentTool(
+            List.of(), null, factory, null, "claude-sonnet-4-5", "", null,
+            Files.createTempDirectory("d12-null-resume"), List.of());
+        tool.setBackgroundTaskRunner(runner);
+        tool.setNotificationQueue(queue);
+        AgentDefinition sel = AgentDefinition.CustomAgentDefinition.builder(
+            "resume-agent", "resume desc", "userSettings", "resume prompt body")
+            .model("sonnet").build();
+
+        String agentId = com.nexusai.application.agent.subagent.AgentContext.createAgentId();
+        assertThatThrownBy(() -> tool.executeResumeAsync(
+            agentId, "continue", sel, "resume", null, List.of(), null, null, "sess-null-resume"))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("owned registration unavailable");
+
+        verify(runner, never()).registerAsyncAgent(any(), any(), any(), any(), any(), any());
+        verify(runner, never()).registerAgentForeground(any(), any(), any(), any(), any());
+        verify(runner, never()).taskAbortController(any());
+        verify(runner, never()).cancelOwnedAsyncAgent(any(), any(), any(), anyBoolean());
+        verify(factory, never()).getProvider(any(), any());
+
+        // 验证 finally 已释放 SessionCloseLease（会话关闭立即生效且无残留活跃 lease）
+        queue.closeSessionForTaskNotifications("sess-null-resume");
+        assertThat(queue.isSessionClosedForTaskNotifications("sess-null-resume")).isTrue();
     }
 }

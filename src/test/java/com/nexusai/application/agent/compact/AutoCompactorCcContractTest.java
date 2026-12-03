@@ -1,6 +1,15 @@
 package com.nexusai.application.agent.compact;
 
 import com.nexusai.application.agent.memory.SessionMemoryService;
+import com.nexusai.application.agent.permission.source.PermissionRuleValueParser;
+import com.nexusai.application.agent.permission.hook.CommandHook;
+import com.nexusai.application.agent.permission.hook.CommandHookExecutor;
+import com.nexusai.application.agent.permission.hook.GenericHook;
+import com.nexusai.application.agent.permission.hook.HookEventType;
+import com.nexusai.application.agent.permission.hook.HookMatcherEngine;
+import com.nexusai.application.agent.permission.hook.HookRegistry;
+import com.nexusai.application.agent.permission.hook.HooksConfigSnapshot;
+import com.nexusai.application.agent.permission.hook.HooksSettings;
 import com.nexusai.model.session.dto.ChatMessageDto;
 import com.nexusai.model.session.dto.FinishReason;
 import com.nexusai.model.session.dto.Role;
@@ -940,6 +949,154 @@ class AutoCompactorCcContractTest {
         assertThat(auto.autoCompactIfNeeded(msgs, 0, "user", new CompactConversationContext()).wasCompacted())
             .as("P2-7: model=null 的调用必须按默认窗判定，不得继承上一调用的 small-model（否则过早压缩）")
             .isFalse();
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // [Fix-PreCompact-Guard] AutoCompactor 真实执行链阻断不熔断 + 真失败对照 + 硬窗边界
+    // ════════════════════════════════════════════════════════════════════
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] 真实 CommandHookExecutor(exit 2)→HookRegistry→AutoCompactor 连续 4 轮阻断不熔断、不丢消息、Provider=0；随后真失败正常计入熔断")
+    void preCompactBlocked_realCommandHookExit2_4RoundsNoCircuitBreakerThenRealFailureCounts() {
+        // 真实 HookRegistry + 真实 HookMatcherEngine + 真实 CommandHookExecutor（实际拉起子进程返回 exit 2）
+        HookRegistry registry = new HookRegistry();
+        registry.setHookMatcherEngine(new HookMatcherEngine(
+            new HooksConfigSnapshot(new HooksSettings()), new PermissionRuleValueParser()));
+        registry.setCommandHookExecutor(new CommandHookExecutor());
+        boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+        CommandHook exit2Hook = windows
+            ? new CommandHook("[Console]::Error.WriteLine('hold context'); exit 2",
+                null, "powershell", 15, null, null, null, null)
+            : new CommandHook("echo 'hold context' >&2; exit 2",
+                null, "bash", 15, null, null, null, null);
+        registry.registerRegisteredHookMatcher(
+            HookEventType.PRE_COMPACT, "", null, null, null, null, List.of(exit2Hook));
+
+        AtomicInteger summaryCalls = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean failSummary = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AutoCompactor auto = new AutoCompactor(
+            msgs -> 200_000,
+            (prompt, msgs, ctx) -> {
+                summaryCalls.incrementAndGet();
+                if (failSummary.get()) {
+                    throw new RuntimeException("upstream summary failure");
+                }
+                return new CompactConversation.SummaryResult("<summary>real ok</summary>", null);
+            });
+
+        List<ChatMessageDto> originalMessages = largeMessages(20);
+        AutoCompactTrackingState tracking = new AutoCompactTrackingState();
+        List<CompactConversation.CompactionNotification> notifications = new ArrayList<>();
+
+        // 连续 4 轮（超过熔断阈值 3）全部被真实 PreCompact command hook exit 2 阻断
+        for (int round = 1; round <= 4; round++) {
+            CompactConversationContext ccCtx = new CompactConversationContext()
+                .setSessionId("s1")
+                .setQuerySource("user")
+                .setHookRegistry(registry)
+                .setNotification(notifications::add);
+            AutoCompactor.AutoCompactResult res = auto.autoCompactIfNeeded(
+                originalMessages, 0, "user", ccCtx, tracking);
+            // 模拟 LlmAgentLoop:7316 真实消费写回
+            if (res.consecutiveFailures() != null) {
+                tracking.setConsecutiveFailures(res.consecutiveFailures());
+            }
+
+            assertThat(res.wasCompacted())
+                .as("第 %d 轮阻断严禁返回假成功 wasCompacted=true", round)
+                .isFalse();
+            assertThat(res.hookBlocked())
+                .as("第 %d 轮必须标记 hookBlocked=true", round)
+                .isTrue();
+            assertThat(res.consecutiveFailures())
+                .as("第 %d 轮阻断 consecutiveFailures 必须为 null（不递增熔断计数）", round)
+                .isNull();
+            assertThat(tracking.getConsecutiveFailures())
+                .as("第 %d 轮写回后 tracking 熔断计数保持 0", round)
+                .isZero();
+            assertThat(res.messages())
+                .as("第 %d 轮必须原样保留全部历史消息（0 条丢失）", round)
+                .containsExactlyElementsOf(originalMessages);
+            assertThat(summaryCalls.get())
+                .as("第 %d 轮阻断不得调用压缩 Provider", round)
+                .isZero();
+        }
+        assertThat(notifications).as("auto 路径阻断抑制通知").isEmpty();
+
+        // 第 5 轮对照：解除阻断但摘要 Provider 抛真实异常 → hookBlocked=false 且 consecutiveFailures=1
+        failSummary.set(true);
+        CompactConversationContext unblockedCtx = new CompactConversationContext()
+            .setSessionId("s1")
+            .setQuerySource("user")
+            .setHookRegistry(new HookRegistry());
+        AutoCompactor.AutoCompactResult failRes = auto.autoCompactIfNeeded(
+            originalMessages, 0, "user", unblockedCtx, tracking);
+        if (failRes.consecutiveFailures() != null) {
+            tracking.setConsecutiveFailures(failRes.consecutiveFailures());
+        }
+        assertThat(failRes.wasCompacted()).isFalse();
+        assertThat(failRes.hookBlocked()).isFalse();
+        assertThat(failRes.consecutiveFailures()).isEqualTo(1);
+        assertThat(tracking.getConsecutiveFailures()).isEqualTo(1);
+        assertThat(summaryCalls.get()).isEqualTo(1);
+
+        // 第 6 轮对照：恢复正常摘要 → 成功压缩且复位熔断计数为 0
+        failSummary.set(false);
+        AutoCompactor.AutoCompactResult okRes = auto.autoCompactIfNeeded(
+            originalMessages, 0, "user", unblockedCtx, tracking);
+        if (okRes.consecutiveFailures() != null) {
+            tracking.setConsecutiveFailures(okRes.consecutiveFailures());
+        }
+        assertThat(okRes.wasCompacted()).isTrue();
+        assertThat(okRes.hookBlocked()).isFalse();
+        assertThat(okRes.consecutiveFailures()).isEqualTo(0);
+        assertThat(tracking.getConsecutiveFailures()).isZero();
+    }
+
+    @Test
+    @DisplayName("[Fix-PreCompact-Guard] 不同 owner hook 隔离不拦截目标会话；阻断后剩余硬窗 blocking-limit 仍独立生效")
+    void preCompactBlocked_differentOwnerIsolationAndHardBlockingWindowRemainsIndependent() {
+        CommandHook hook = new CommandHook("other-auto.sh", null, null, null, null, null, null, null);
+        GenericHook.HookResult exit2 = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult("", "only s-other", "only s-other", 2, false, false),
+            hook, "PreCompact");
+        HookRegistry registry = new HookRegistry();
+        registry.register("owner-isolated", ev ->
+            "s-other".equals(ev.sessionId()) ? exit2 : GenericHook.HookResult.proceed(),
+            HookEventType.PRE_COMPACT);
+
+        AutoCompactor auto = new AutoCompactor(
+            msgs -> 200_000,
+            (prompt, msgs, ctx) -> new CompactConversation.SummaryResult("<summary>ok</summary>", null));
+        List<ChatMessageDto> msgs = largeMessages(20);
+
+        // s-other 被阻断
+        AutoCompactTrackingState trackingOther = new AutoCompactTrackingState();
+        AutoCompactor.AutoCompactResult resOther = auto.autoCompactIfNeeded(
+            msgs, 0, "user",
+            new CompactConversationContext().setSessionId("s-other").setQuerySource("user").setHookRegistry(registry),
+            trackingOther);
+        assertThat(resOther.wasCompacted()).isFalse();
+        assertThat(resOther.hookBlocked()).isTrue();
+        assertThat(resOther.consecutiveFailures()).isNull();
+
+        // s1 不受 s-other 阻断影响，正常自动压缩成功
+        AutoCompactTrackingState trackingS1 = new AutoCompactTrackingState();
+        AutoCompactor.AutoCompactResult resS1 = auto.autoCompactIfNeeded(
+            msgs, 0, "user",
+            new CompactConversationContext().setSessionId("s1").setQuerySource("user").setHookRegistry(registry),
+            trackingS1);
+        assertThat(resS1.wasCompacted()).isTrue();
+        assertThat(resS1.hookBlocked()).isFalse();
+
+        // 硬窗保底边界：被 hook 阻断时 wasCompacted=false（LlmAgentLoop justCompacted=false），
+        // 独立 blocking-limit 阈值在超硬窗 token 时仍判定 isAtBlockingLimit=true，不因 hook 阻断被绕过。
+        int blockingLimit = auto.getThresholdSystem().getBlockingLimit(null);
+        CompactThresholdSystem.TokenWarningState warningState = auto.getThresholdSystem()
+            .calculateTokenWarningState(blockingLimit + 1, null, auto.isAutoCompactEnabled());
+        assertThat(warningState.isAtBlockingLimit())
+            .as("hook 阻断不放开独立硬窗 blocking-limit（LlmAgentLoop:7826）")
+            .isTrue();
     }
 
     // ════════════════════════════════════════════════════════════════════

@@ -4,6 +4,7 @@ import com.nexusai.application.agent.attachment.AttachmentMessageDto;
 import com.nexusai.application.agent.hook.CollapseHookSummaries;
 import com.nexusai.application.agent.permission.PermissionMode;
 import com.nexusai.application.agent.permission.hook.CommandHook;
+import com.nexusai.application.agent.permission.hook.CommandHookExecutor;
 import com.nexusai.application.agent.permission.hook.GenericHook;
 import com.nexusai.application.agent.permission.hook.HookEvent;
 import com.nexusai.application.agent.permission.hook.HookEventType;
@@ -49,24 +50,57 @@ class StopHookSummaryCollectTest {
     // ═══════════════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("blockingError → hookErrors 含文本 + hasOutput=true；Java exit=2 双置不污染 preventedContinuation")
+    @DisplayName("纯 blocking（exit=2 非 JSON，preventContinuation=false）→ hookErrors + hasOutput，不置 preventedContinuation")
     void blockingError_addsToHookErrorsAndHasOutput() {
         // WHY: CC stopHooks.ts:240-247 blockingError → hookErrors.push + hasOutput=true。
-        //   Java CommandHookExecutor exit=2 映射同时置 preventContinuation=true（既有契约），
-        //   CC 真源 exit=2 仅 yield blockingError —— 累计必须排除 blockingError 结果，
-        //   否则 exit=2 会错误显示为"阻止继续"而非"阻塞重入"。
-        HookRegistry registry = registryWithStop(event ->
-            GenericHook.HookResult.stop("blocked", "stop hook blocked: disk full"));
+        //   [fix-hooks] 本仓非 JSON exit=2 已由 CommandHookExecutor 置 preventContinuation=false
+        //   （只产 blockingError），因此纯 blocking 夹具必须走生产路径而不是 HookResult.stop()
+        //   （该旧工厂会同时置 preventContinuation=true，与本语义冲突）。
+        GenericHook.HookResult pureBlocking = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult(
+                "", "stop hook blocked: disk full", "stop hook blocked: disk full",
+                2, false, false),
+            "stop-hook", "Stop");
+        assertThat(pureBlocking.preventContinuation()).isFalse();
+        assertThat(pureBlocking.blockingError()).isNotNull();
+
+        HookRegistry registry = registryWithStop(event -> pureBlocking);
 
         HookRegistry.StopHookCollectResult collect =
             registry.executeStopHooksCollecting(HookEvent.stop("s-1", null, false, null), null);
 
         assertThat(collect.hookCount()).isEqualTo(1);
-        assertThat(collect.hookErrors()).containsExactly("stop hook blocked: disk full");
+        assertThat(collect.hookErrors()).containsExactly("[stop-hook]: stop hook blocked: disk full");
         assertThat(collect.hasOutput()).isTrue();
         assertThat(collect.preventedContinuation())
-            .as("exit=2 blocking 不得污染 preventedContinuation（CC 真源 exit=2 无 preventContinuation）")
+            .as("纯 blocking（preventContinuation=false）不得置 preventedContinuation")
             .isFalse();
+    }
+
+    @Test
+    @DisplayName("preventContinuation=true 且 blockingError!=null 共存 → preventedContinuation=true（CC 停轮优先）")
+    void preventContinuationWithBlockingError_keepsPreventedContinuation() {
+        // WHY: [fix-hooks] CC stopHooks.ts:252-256 对 preventContinuation 无条件累计；
+        //   双置来自生产路径（exit 0 JSON continue:false + decision:block）时停轮优先，
+        //   不得因 blockingError!=null 丢弃 preventedContinuation 标志。
+        GenericHook.HookResult combined = CommandHookExecutor.toHookResult(
+            new CommandHookExecutor.CommandHookResult(
+                "{\"continue\":false,\"decision\":\"block\",\"reason\":\"still blocked\",\"stopReason\":\"coexist\"}",
+                "", "", 0, false, false),
+            "coexist.sh", "coexist", "Stop", null, "Stop", 5L);
+        assertThat(combined.preventContinuation()).isTrue();
+        assertThat(combined.blockingError()).isNotNull();
+
+        HookRegistry registry = registryWithStop(event -> combined);
+
+        HookRegistry.StopHookCollectResult collect =
+            registry.executeStopHooksCollecting(HookEvent.stop("s-1", null, false, null), null);
+
+        assertThat(collect.hookCount()).isEqualTo(1);
+        assertThat(collect.preventedContinuation()).isTrue();
+        assertThat(collect.stopReason()).isEqualTo("coexist");
+        assertThat(collect.hookErrors()).containsExactly("still blocked");
+        assertThat(collect.hasOutput()).isTrue();
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -328,8 +362,16 @@ class StopHookSummaryCollectTest {
             (messages, signal) -> java.util.concurrent.CompletableFuture.completedFuture(false),
             "session fn guard", null, null);
 
-        HookRegistry.StopHookCollectResult collect =
-            registry.executeStopHooksCollecting(HookEvent.stop("sess-1", null, false, null), null);
+        // 生产契约：session hook 仅在会话活跃时参与（HookRegistry.isSessionHookEligible →
+        //   LlmAgentLoop.isSessionRunning）。补合法前置 markRunning，finally 清理，不改生产校验。
+        LlmAgentLoop.markRunning("sess-1");
+        HookRegistry.StopHookCollectResult collect;
+        try {
+            collect = registry.executeStopHooksCollecting(
+                HookEvent.stop("sess-1", null, false, null), null);
+        } finally {
+            LlmAgentLoop.markIdle("sess-1");
+        }
 
         assertThat(collect.hookCount())
             .as("session function hook 必须参与 Stop 收集（CC getHooksConfig 并入 sessionFunctionHooks）")
