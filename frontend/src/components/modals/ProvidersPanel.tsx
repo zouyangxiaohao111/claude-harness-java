@@ -676,6 +676,13 @@ export function ProvidersPanel({ providersApi, showToast, onSaveSettings }: Prov
     return null
   }
 
+  /** 这条 provider 归属的内置品牌分组（国际 / 国内 / 本地）；未识别 → null。 */
+  const providerBrandGroup = (p: Provider): string | null => {
+    const key = p.brandKey ?? brandKeyForProvider(p.id)
+    if (!key) return null
+    return builtinStatuses.find((b) => b.key === key)?.group ?? null
+  }
+
   /** 品牌选择弹窗的分组（旧后端无 group 时退回单组「内置」，不丢牌子）。 */
   const pickerGroups = (() => {
     const gs = ['国际', '国内', '本地']
@@ -1655,7 +1662,7 @@ export function ProvidersPanel({ providersApi, showToast, onSaveSettings }: Prov
             <h3>出站线路</h3>
           </div>
           <div className="pv-block-actions">
-            <span className="pv-block-hint">仅境外官方</span>
+            <span className="pv-block-hint">仅境外提供商</span>
           </div>
         </div>
         <div className="pv-field">
@@ -2132,7 +2139,7 @@ export function ProvidersPanel({ providersApi, showToast, onSaveSettings }: Prov
             )}
 
             {/* 出站线路：ChatGPT 官方与 Claude 各有一个入口，但读写的是同一份全局代理值 */}
-            {renderProxyBlock('official', '给境外官方（ChatGPT / Claude）的登录和对话用；国内模型不受影响，始终直连。留空 = 直连，SOCKS 端口不行。')}
+            {renderProxyBlock('official', '给境外提供商（OpenAI / Google / Claude 等）的登录、对话和「从提供商读取模型」用；国内模型不受影响，始终直连。留空 = 直连，SOCKS 端口不行。')}
 
             {regularProviders.length === 0 && !loading && !error && (
               <div className="pv-empty" style={{ marginTop: 32 }}>
@@ -2315,6 +2322,9 @@ export function ProvidersPanel({ providersApi, showToast, onSaveSettings }: Prov
                 )}
               </div>
             )}
+
+            {/* 出站线路：Google 订阅的登录/对话同样走境外链路（与其它境外卡片共用同一份代理） */}
+            {renderProxyBlock('google-sub', '给 Google 订阅（Gemini Code Assist）的登录与对话用；与其它境外卡片共用同一份代理，留空 = 直连，SOCKS 端口不行。')}
           </div>
 
           {regularProviders.map((p) => {
@@ -2498,10 +2508,11 @@ export function ProvidersPanel({ providersApi, showToast, onSaveSettings }: Prov
                 {/* Claude 订阅登录（仅内置 Claude 条目 / 已登录 claude_oauth 的 provider） */}
                 {renderClaudeOAuthBlock(p)}
 
-                {/* 出站线路：Anthropic 协议（含 Claude 订阅）也给入口 · 与 ChatGPT 共用同一份全局代理 */}
-                {isAnthropicProvider(p) && renderProxyBlock(
-                  `claude-${p.id}`,
-                  '与 ChatGPT 官方共用这一份出站代理（改任一处都生效）；国内模型不受影响，始终直连。留空 = 直连，SOCKS 端口不行。',
+                {/* 出站线路：Anthropic 协议（含 Claude 订阅）与「国际」组的 API Key 提供商都给入口 ·
+                    读写的是同一份全局代理；国内 / 本地品牌不渲染，避免误以为国内模型也走代理 */}
+                {(isAnthropicProvider(p) || providerBrandGroup(p) === '国际') && renderProxyBlock(
+                  `intl-${p.id}`,
+                  '给境外提供商（OpenAI / Google / Claude / OpenRouter 等）的对话与「从提供商读取模型」用；国内模型不受影响，始终直连。与其它境外卡片共用同一份代理，留空 = 直连，SOCKS 端口不行。',
                 )}
 
                 <div className="pv-danger">

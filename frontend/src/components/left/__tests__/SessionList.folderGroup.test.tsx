@@ -28,7 +28,7 @@ const iso = (daysAgo: number): string => {
   d.setDate(d.getDate() - daysAgo)
   return d.toISOString()
 }
-const mk = (id: string, daysAgo: number): SessionDto => ({
+const mk = (id: string, daysAgo: number, over: Partial<SessionDto> = {}): SessionDto => ({
   id,
   model: 'DS',
   modelName: 'ds/deepseek-v4-flash',
@@ -43,6 +43,7 @@ const mk = (id: string, daysAgo: number): SessionDto => ({
   messageCount: 1,
   createdAt: iso(daysAgo),
   updatedAt: iso(daysAgo),
+  ...over,
 })
 
 let container: HTMLDivElement
@@ -122,5 +123,78 @@ describe('SessionList · 文件夹分组「更早」归档子组', () => {
     expect(ic).not.toBeNull()
     expect(ic.style.color).toBe('rgb(245, 158, 11)')
     expect(ic.querySelector('svg')).not.toBeNull()
+  })
+})
+
+describe('SessionList · 置顶/派生块同样有「更早」', () => {
+  /** 按块标题类名取所在 .left-section（不用 :has，兼容 jsdom）。 */
+  const blockByLabel = (cls: string) => container.querySelector(`.${cls}`)?.parentElement as HTMLElement | null
+  const blockRowIds = (block: HTMLElement | null) => (block
+    ? [...block.querySelectorAll('.session-item .title')].map((el) => (el.textContent ?? '').replace('会话 ', ''))
+    : [])
+
+  it('置顶块：>3天置顶会话收进更早且默认收起，点击展开', () => {
+    render([
+      mk('today', 0),
+      mk('pinNew', 0, { pinned: true }),
+      mk('pinOld', 5, { pinned: true }),
+    ], 'today')
+    const block = blockByLabel('pinned-label')
+    expect(block).not.toBeNull()
+    expect(block!.querySelector('.older-badge')?.textContent).toBe('1')
+    expect(blockRowIds(block)).toEqual(['pinNew'])
+
+    act(() => { (block!.querySelector('.older-head') as HTMLElement).click() })
+    expect(blockRowIds(block)).toEqual(['pinNew', 'pinOld'])
+  })
+
+  it('派生块：源下 >3天子会话收进更早，点击展开（源本身不折叠）', () => {
+    render([
+      mk('today', 0),
+      mk('root', 0),
+      mk('cNew', 0, { derivedFromSessionId: 'root' }),
+      mk('cOld', 6, { derivedFromSessionId: 'root' }),
+    ], 'today')
+    const block = container.querySelector('.family-block') as HTMLElement
+    expect(block).not.toBeNull()
+    expect(block.querySelector('.older-badge')?.textContent).toBe('1')
+    expect(blockRowIds(block)).toEqual(['root', 'cNew'])
+
+    act(() => { (block.querySelector('.older-head') as HTMLElement).click() })
+    expect(blockRowIds(block)).toEqual(['root', 'cNew', 'cOld'])
+  })
+
+  it('当前会话落在置顶更早里 ⇒ 强制展开（保证可见）', () => {
+    render([mk('pinOld', 5, { pinned: true })], 'pinOld')
+    const block = blockByLabel('pinned-label')
+    expect(block!.querySelector('.older-head')?.getAttribute('aria-expanded')).toBe('true')
+    expect(blockRowIds(block)).toContain('pinOld')
+  })
+
+  it('派生块：旧源整组并入更早（源也归档），点击展开后仍按源组显示', () => {
+    render([
+      mk('today', 0),
+      mk('oldRoot', 5),
+      mk('oldChild', 6, { derivedFromSessionId: 'oldRoot' }),
+    ], 'today')
+    const block = container.querySelector('.family-block') as HTMLElement
+    expect(block).not.toBeNull()
+    expect(block.querySelector('.older-badge')?.textContent).toBe('2')
+    expect(blockRowIds(block)).toEqual([]) // 整组默认收起（源与子会话都不显示）
+
+    act(() => { (block.querySelector('.older-head') as HTMLElement).click() })
+    const ids = blockRowIds(block)
+    expect(ids).toContain('oldRoot')
+    expect(ids).toContain('oldChild')
+  })
+
+  it('派生块：当前会话是旧源 ⇒ 强制展开「更早」', () => {
+    render([
+      mk('oldRoot', 5),
+      mk('oldChild', 6, { derivedFromSessionId: 'oldRoot' }),
+    ], 'oldRoot')
+    const block = container.querySelector('.family-block') as HTMLElement
+    expect(block.querySelector('.older-head')?.getAttribute('aria-expanded')).toBe('true')
+    expect(blockRowIds(block)).toContain('oldRoot')
   })
 })

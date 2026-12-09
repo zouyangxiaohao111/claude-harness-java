@@ -1,4 +1,5 @@
 import './styles/globals.css'
+import './styles/right-panel-glass.css'
 // V2 markdown 渲染器的代码块样式（照搬源站 .chat-code-block 系列）。
 // ⚠️ 必须排在 globals.css 之后：V1 的 .md-code-block 规则还在 globals.css 里，
 //    两者选择器不同（不冲突），但同权重时先加载者被覆盖 —— 放后面确保源站样式生效。
@@ -21,7 +22,7 @@ import {
   getDiffFor,
   brandTagFromName,
 } from '@/data'
-import type { Project, Session, SettingsTab, ModelTag, DiffFile, RightTab } from '@/types'
+import type { Project, Session, SettingsTab, ModelTag, DiffFile, RightPanelTabKey } from '@/types'
 import type { AppSettings, AskUserAnnotations, AskUserAnswers, AttachmentRequest, ModelTierRole, PermissionUpdate, SessionDto, ChatMessageDto, UpdateSettingsRequest, PermissionMode, PivotCandidateDto, SessionModeDto } from '@/api/types'
 import { sessionApi } from '@/api/sessions'
 import { sessionFilesApi } from '@/api/sessionFiles'
@@ -48,7 +49,8 @@ import { debugLog } from '@/utils/debugLog'
 import { rememberAppName } from '@/utils/appNameCache'
 import { buildDrainedUserMessages, type DrainedQueueItem } from '@/utils/queuedUserBubble'
 import { computeTurnRunning } from '@/utils/turnRunning'
-import { dirnameOf } from '@/utils/localFileLink'
+import { dirnameOf, buildLocalPreviewPayload } from '@/utils/localFileLink'
+import { previewKindOfAttachment, previewTokenOf, trimItemForTransfer, type StandaloneAttachment, type StandalonePayload } from '@/utils/standalonePreview'
 import { FOLD_DEFAULT_TURNS, isUserTurnRow } from '@/stores/messageTurns'
 import { refreshServerRunning, useServerRunningRebuild, useServerRunningReconcile, useServerRunningSelfHeal } from '@/hooks/useServerRunning'
 import { useBackgroundRunningSessionIds, useRunningSubagentSessionIds, useSubagentRunningReconcile } from '@/hooks/useSubagentRunning'
@@ -75,6 +77,7 @@ import { TitleBar } from '@/components/layout/TitleBar'
 import { MenuBar } from '@/components/layout/MenuBar'
 import { SessionList } from '@/components/left/SessionList'
 import { MessageList } from '@/components/center/MessageList'
+import { PreviewBody } from '@/components/preview/PreviewBody'
 import { PermissionBubble } from '@/components/center/PermissionBubble'
 import { runQuickBind } from '@/components/center/imQuickBind'
 import { PendingPermissionHint } from '@/components/center/PendingPermissionHint'
@@ -106,6 +109,8 @@ import { KbNewChatPane } from '@/components/knowledge/KbNewChatPane'
 import { kbPermissionOwnership, onKbAnswered, onKbOwnershipChanged } from '@/utils/kbPermissionOwnership'
 import { TraceView } from '@/components/center/TraceView'
 import { useCommandQueue, type PoppedQueueInput } from '@/hooks/useCommandQueue'
+import { useRightPanelTabs } from '@/hooks/useRightPanelTabs'
+import { useArtifactDraftGuard } from '@/hooks/useArtifactDraftGuard'
 import { CommandPalette, isDisabledCommand, isKnownCommand } from '@/components/center/CommandPalette'
 import { AgentsPanel } from '@/components/center/AgentsPanel'
 import { ChromePanel } from '@/components/center/ChromePanel'
@@ -129,14 +134,9 @@ import { describeIncludeStatusProbeFailure, getIncludeStatus } from '@/api/claud
 import { Toast } from '@/components/common/Toast'
 import { UpdateCenter } from '@/components/updater/UpdateCenter'
 
-// DiffModal/FileViewModal 改静态 import：monaco 直接打进主包，启动解析一次；
-// 桌面 Tauri 本地加载快，换取「点开 diff 零拉取零等待」（放弃此前 L5 懒加载拆分）。
 import { DiffModal } from '@/components/modals/DiffModal'
 import { FileViewModal } from '@/components/modals/FileViewModal'
-import { ArtifactPreviewModal } from '@/components/modals/ArtifactPreviewModal'
-import { ArtifactViewModal } from '@/components/modals/ArtifactViewModal'
 import { artifactOpenActionOf, openArtifactRawInBrowser } from '@/utils/artifactOpen'
-import { openStandalone, previewKindOfPath, basenameOf } from '@/utils/standalonePreview'
 
 /** 会话主模型只允许对话类；embedding/rerank 等非对话模型不能被选为会话模型。
  *  空 type 按历史对话模型兼容（老数据没有 type 值）。 */
@@ -159,6 +159,39 @@ const EMPTY_SESSION_DTO: SessionDto = {
 
 /** 空项目（无绑定项目时右栏「项目」tab 兜底 → 显示「未绑定项目」而非演示名）。 */
 const EMPTY_PROJECT: Project = { id: '', name: '', branch: '', dirty: 0, agents: 0, path: '' }
+
+/**
+ * 统一右栏预览注册表（2026-12-08）。
+ *
+ * <p>键 = `` `${sessionId}\u0000${token}` ``：附件 url 含 sessionId，fork 到新会话后同一 contentId
+ * 也必须各自成标签；B 会话不能读到 A 的 payload。标签键仍是 `preview:${token}`（跨会话同名资源
+ * 在同一会话内去重，会话隔离由 useRightPanelTabs 的按会话标签集合负责）。
+ */
+interface PreviewRegistryEntry { payload: StandalonePayload; title: string }
+const PREVIEW_REGISTRY_CAP = 20
+const previewRegistryKey = (sessionId: string, token: string) => `${sessionId}\u0000${token}`
+
+/**
+ * 有界淘汰：只在**已关闭 / 无引用**的项里按插入顺序淘汰，绝不动仍打开标签的项
+ * （否则标签还在、payload 被清 ⇒ 白屏）。若同时打开的标签就超过上限，宁可暂时超额并告警，
+ * 也不静默破坏用户正在看的预览。
+ */
+function capPreviewEntries(
+  entries: Record<string, PreviewRegistryEntry>,
+  isOpen: (key: string) => boolean,
+): Record<string, PreviewRegistryEntry> {
+  const keys = Object.keys(entries)
+  if (keys.length <= PREVIEW_REGISTRY_CAP) return entries
+  const next = { ...entries }
+  for (const k of keys) {
+    if (Object.keys(next).length <= PREVIEW_REGISTRY_CAP) break
+    if (!isOpen(k)) delete next[k]
+  }
+  if (Object.keys(next).length > PREVIEW_REGISTRY_CAP) {
+    console.warn(`[preview] 同时打开的预览标签已超过 ${PREVIEW_REGISTRY_CAP} 个；为避免清空仍打开的标签，暂不淘汰`)
+  }
+  return next
+}
 
 /** 搜索面板「会话」区每页条数（后端上限 50；10 条 ≈ 一屏不滚动太多）。 */
 const SEARCH_SESSION_PAGE_SIZE = 10
@@ -498,12 +531,8 @@ function App() {
   }, [])
   // [附件双模式 local-read] 后端 nexusai.attachments.local-read（true=本地桌面：>5MB 拖拽附件传 path 由后端读盘）
   const [attachmentLocalRead, setAttachmentLocalRead] = useState(false)
-  // 项目文件树点击查看（真实文件内容）
-  const [openFile, setOpenFile] = useState<{ projectId: string; path: string } | null>(null)
+  // 项目文件树点击查看：所有类型都进入统一右栏 `file:` 标签（见 openProjectFile）
   // [产物预览] 浏览器通道：产物 = 归档副本（不在项目根内）⇒ 走 /artifacts/{id}/content 只读预览
-  const [previewArtifact, setPreviewArtifact] = useState<{ sessionId: string; artifact: SessionArtifactDto; initialEdit?: boolean } | null>(null)
-  // [产物预览 · html] Monaco 查看/编辑/保存 + 运行（与项目文件 FileViewModal 同一套交互 · 数据源不同）
-  const [viewArtifact, setViewArtifact] = useState<{ sessionId: string; artifact: SessionArtifactDto; initialEdit?: boolean } | null>(null)
   /**
    * [产物独立侧栏 2026-11-02 用户裁定] 只服务「产物自动打开」这一个场景的右侧面板。
    *
@@ -693,6 +722,16 @@ function App() {
 
   // ---- current session & its context ----
   const activeSessionId = sessionR.activeSession
+  // 统一右栏标签（2026-12-07）：按会话隔离，文件/产物/浏览器标签互不串会话。
+  const rightPanelTabs = useRightPanelTabs(activeSessionId)
+  // [preview-single-entry 2026-12-08] 预览资源注册表（附件 / 本地链接 → 右栏 preview:<token>）。
+  //   `previewOpenRef` 记录仍打开标签的注册表键，供有界淘汰判断「谁还在看」。
+  const [previewPayloads, setPreviewPayloads] = useState<Record<string, PreviewRegistryEntry>>({})
+  const previewOpenRef = useRef<Set<string>>(new Set())
+  /** 本地链接异步读盘请求序号：新的请求 / 切会话都会让晚到结果作废。 */
+  const localPreviewSeqRef = useRef(0)
+  // [产物草稿保护 2026-12-07] 右栏切/关/收起前的统一 dirty 拦截 + 会话切换缓存。
+  const draftGuard = useArtifactDraftGuard()
   // ---- [V329] 会话模式（无人值守 / Brief）：权威值 + 写入口 ----
   const [sessionMode, setSessionMode] = useState<SessionModeDto | null>(null)
   const [modePending, setModePending] = useState(false)
@@ -965,6 +1004,24 @@ function App() {
       return deliverables
     } catch { return null /* 静默：保持旧值 */ }
   }, [])
+  /**
+   * [2026-12-08 保存自我刷新] ArtifactDock 保存成功后用后端真实返回的 sizeBytes/updatedAt
+   * 回写本会话列表行（PUT 本身不推送）⇒ 版本号/大小立即可见，不用等 15 秒轮询。
+   */
+  const handleArtifactSaved = useCallback((artifactId: string, meta: { sizeBytes: number; updatedAt: string }) => {
+    setSessionArtifacts((prev) => {
+      const patch = (a: SessionArtifactDto) =>
+        a.id === artifactId ? { ...a, sizeBytes: meta.sizeBytes, updatedAt: meta.updatedAt } : a
+      return {
+        deliverables: prev.deliverables.map(patch),
+        sources: prev.sources.map(patch),
+      }
+    })
+    setDockArtifact((prev) =>
+      prev && prev.id === artifactId
+        ? { ...prev, sizeBytes: meta.sizeBytes, updatedAt: meta.updatedAt }
+        : prev)
+  }, [])
   // a) 切会话 → 重置并立刻拉一次
   useEffect(() => {
     setSessionArtifacts(EMPTY_ARTIFACTS)
@@ -1058,8 +1115,6 @@ function App() {
   //    ⚠️ 为什么不能靠「列表里出现了没见过的 id」来判断：切会话时列表整个换一遍，
   //      那条判据必然把该会话的历史产物全都当成「新出现的」⇒ 一进会话就弹出最新产物。
   //      故必须由**推送这条事件本身**触发。
-  /** 标记「当前这次 setDockArtifact 是推送触发的」，本轮结束后复位（供调试/后续扩展）。 */
-  const dockAutoOpenRef = useRef(false)
 
   // 切会话 → 关掉产物侧栏 + 复位「用户已收起」标记（每会话独立）
   useEffect(() => {
@@ -1318,7 +1373,7 @@ function App() {
     r.sessionId === activeSessionId && !isPermissionOwnedElsewhere(r.sessionId)).length
   const permissionQueueIndex = currentPermission ? 1 : 0
   // 稳定回调（useCallback）：否则每次渲染都换引用 ⇒ MessageList(memo) 失效 ⇒ 打字整表重渲
-  const planClearHandler = useCallback(async (plan: string) => {
+  const planClearHandler = useCallback(async (plan: string, mode: 'acceptEdits' | 'bypassPermissions' = 'acceptEdits') => {
     const req = currentPermission
     if (!req || appSettings?.showClearContextOnPlanAccept !== true) return
     const src = req.sessionId ?? activeSessionId
@@ -1331,13 +1386,13 @@ function App() {
       }
       useChatStore.getState().dequeuePermission(req.requestId)
       useChatStore.getState().clearPermissionByToolUse(src, req.toolUseId ?? req.requestId)
-      const r = await sessionApi.exitPlan(src, { plan, mode: 'acceptEdits', clearContext: true })
+      const r = await sessionApi.exitPlan(src, { plan, mode, clearContext: true })
       const list = await sessionApi.list()
       setSessions(list)
       sessionDispatch({ type: 'SWITCH', sessionId: r.sessionId })
       await chatApi.send(r.sessionId, {
         content: `Implement the following plan:\n\n${plan}`,
-        permissionMode: 'acceptEdits',
+        permissionMode: mode,
       })
     } catch (e) {
       showToast(e instanceof ApiError ? e.userMessage() : String(e), 'info')
@@ -2120,7 +2175,10 @@ function App() {
     //   → 连上就重查一次服务端运行态，避免「run 早已结束但停止键仍挂着」/「run 在跑却没停止键」。
     //   与载入/切会话共用同一条 GET+回写实现（hooks/useServerRunning.ts）——单点，防两处判据漂移。
     await refreshServerRunning(sid)
-  }, [reconcileTail])
+    // [2026-12-08 产物动态刷新] 断连窗口内可能漏掉 artifact 推送（topic 非持久）：
+    //   重连补拉一次列表，按 updatedAt 让已打开预览重取；⛔ 只刷新，不自动打开。
+    void reloadArtifacts(sid)
+  }, [reconcileTail, reloadArtifacts])
 
   // 多会话并行订阅（订阅所有 activeStreams；complete/cancel 明确回调移除）
   // [sm-boundary-reload] onCompactedReload 注册同一 handleReconnectReload（复用既有重拉实现，不新写一套）：
@@ -2182,6 +2240,10 @@ const knownSessionIds = useMemo(() => {
   const handleArtifactPush = useCallback((sid: string, payload: ArtifactPushPayload) => {
     void (async () => {
       const list = await reloadArtifacts(sid)
+      if (sid !== activeSessionId) return            // 别的会话的推送不该弹本会话的面板
+      // [2026-12-08 动态刷新] created=false = 同 id 更新（后端复用 artifactId，只变 updatedAt）。
+      //   列表已重拉 ⇒ 已打开预览按新版本自取；这里**永不**切标签/展开右栏。
+      if (!payload.created) return
       // [2026-11-02 用户二次裁定] **只在「执行过程中」自动打开**，轮次结束后不打开。
       //   原话：「为什么结束轮次默认打开产物 产物只是在编辑过程中才会实时推送打开
       //   结束后不打开 显示在正文下方 由用户自己点击」。
@@ -2191,7 +2253,6 @@ const knownSessionIds = useMemo(() => {
       if (!turnRunningRef.current) return
       // 用户主动收起过 → 不抢他的控制权（否则下一个产物又把面板弹回来，等于关不掉）
       if (dockUserClosedRef.current) return
-      if (sid !== activeSessionId) return            // 别的会话的推送不该弹本会话的面板
       // [2026-11-04 修「新轮次会默认打开之前的产物」] **只打开「本次推送的那一条」**。
       //   原实现取 `list[0]`（按 updated_at 倒序的第一条）⇒ 上一轮的旧产物被重新推送
       //   （轮末目录扫描 / 轮内监看会把目录里所有文件重新 upsert）时，它被顶到列表第一位
@@ -2208,26 +2269,23 @@ const knownSessionIds = useMemo(() => {
       //   判据取**推送载荷的 kind**（这次推的到底是什么）⇒ 不依赖 DB 行恰好在哪个桶里。
       if (payload.kind && payload.kind !== 'deliverable') return
       if (target.kind !== 'deliverable') return
-      // [2026-11-19/20 用户裁定] 自动打开统一进**右栏**（md/html 都是 · 右栏是 grid 列，
-      //   压缩中栏而不遮挡对话；全屏才走单独弹窗）。
-      //   「自动打开大一点」：旧默认 460px 太小 ⇒ 按视口比例拉起（html 62%、其它 50%）。
-      //   ⛔ 但必须给中栏留出可读宽度（用户 2026-11-20 实测「默认打开会盖住/挤没对话内容」）：
-      //     中栏内容列停靠时降到 320px 下限（见 CSS `.artifact-dock-open { --content-min }`）⇒
-      //     面板宽 = min(视口比例, 视口 - 左栏 - 中栏保留 440px)，绝不把对话压到溢出被裁。
-      const isHtmlOpen = artifactOpenActionOf(target).kind === 'view-html'
-      const leftW = leftCollapsedRef.current ? 0 : 280
-      const centerReserve = 440
-      const maxByCenter = Math.max(360, Math.min(1400, window.innerWidth - leftW - centerReserve))
-      const ratioWant = Math.round(window.innerWidth * (isHtmlOpen ? 0.62 : 0.5))
-      const want = Math.max(360, Math.min(ratioWant, maxByCenter))
-      // 只涨不跌，但**不得突破中栏保留位**：本地存过更宽的拖动值时，自动打开把它收回可读范围。
-      setDockWidth((w) => Math.min(Math.max(w, want), maxByCenter))
-      dockAutoOpenRef.current = true
+      // [草稿保护 2026-12-07 / 2026-12-08 顺序修正] dirty 判定必须在**任何**可见性副作用之前：
+      //   旧实现先 setDockArtifact / setDockInitialEdit / 宽度，再 dirty return ⇒ 留下
+      //   dockArtifact=B 但 active tab 仍 A 的半个切换。现在 dirty 就直接不动任何状态。
+      const activeKey = rightPanelTabs.active
+      const activeId = activeKey.startsWith('artifact:') ? activeKey.slice('artifact:'.length) : null
+      if (activeId && draftGuard.isDirty(activeId)) return
+      // [2026-12-08] 自动打开不再改 dockWidth：统一右栏的真实宽度由 RightPanel 内部
+      //   `--right-drawer-w`（用户拖动持久化）决定，App 的 dockWidth 在 embedded 下无效。
+      //   用户明确要求保留自己的宽度/全屏选择，⛔ 不因新推送重置。
       setDockInitialEdit(false)
       setDockArtifact(target)
+      // [2026-12-07] 统一右栏：自动打开 = 激活对应的 `artifact:<id>` 标签并展开右栏
+      rightPanelTabs.openTab(`artifact:${target.id}`)
+      setRightDrawerOpen(true)
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSessionId])
+  }, [activeSessionId, rightPanelTabs.openTab, rightPanelTabs.active, draftGuard.isDirty])
   const { clientRef } = useChatSocket(activeSessionId, activeStreams, showToast, handleSessionDone, handleQueueDrained, handleQueueChanged, handleReconnectReload, handleReconnectReload, knownSessionIds, handleArtifactPush, fetchActiveToday)
 
   // ---- away-summary：blur 5min 触发，REST 摘要回插为系统消息 ----
@@ -3025,12 +3083,80 @@ const knownSessionIds = useMemo(() => {
     }
   }, [setSessions, showToast])
 
-  // 右栏 memo 化配套：这两个回调若内联，每次渲染都是新引用 ⇒ memo 恒失效。
+  // 当前激活的 `artifact:<id>` 标签 → 产物对象（优先本会话列表；dockArtifact 兜底推送时序）
+  const activeRightArtifact = useMemo(() => {
+    const key = rightPanelTabs.active
+    if (!key.startsWith('artifact:')) return null
+    const id = key.slice('artifact:'.length)
+    return sessionArtifacts.deliverables.find((a) => a.id === id)
+      ?? sessionArtifacts.sources.find((a) => a.id === id)
+      ?? (dockArtifact?.id === id ? dockArtifact : null)
+  }, [rightPanelTabs.active, sessionArtifacts, dockArtifact])
+  // 当前激活的 `file:<projectId>:<path>` 标签（统一右栏内容槽用）
+  const activeFileTabInfo = useMemo(() => {
+    const key = rightPanelTabs.active
+    if (!key.startsWith('file:')) return null
+    const rest = key.slice('file:'.length)
+    const idx = rest.indexOf(':')
+    if (idx <= 0) return null
+    return { key, projectId: rest.slice(0, idx), path: rest.slice(idx + 1) }
+  }, [rightPanelTabs.active])
+  /** 当前激活的 `artifact:` 标签 id（草稿闸门的键；不是猜的 artifact 对象）。 */
+  const activeRightArtifactId = useMemo(() => {
+    const key = rightPanelTabs.active
+    return key.startsWith('artifact:') ? key.slice('artifact:'.length) : null
+  }, [rightPanelTabs.active])
+  const activeRightArtifactTitle = activeRightArtifact?.title ?? '当前产物'
+
+  // ---- 统一右栏预览（preview:<token>）：注册表按 `${sessionId}\0${token}` 隔离 ----
+  const activePreviewToken = useMemo(() => {
+    const key = rightPanelTabs.active
+    return key.startsWith('preview:') ? key.slice('preview:'.length) : null
+  }, [rightPanelTabs.active])
+  const activePreviewEntry = useMemo(() => {
+    if (!activePreviewToken || !activeSessionId) return null
+    return previewPayloads[previewRegistryKey(activeSessionId, activePreviewToken)] ?? null
+  }, [activePreviewToken, activeSessionId, previewPayloads])
+  // 标签标题：只给当前会话已打开的预览标签（其它会话标题在切回时由同一注册表恢复）。
+  const previewTabTitles = useMemo(() => {
+    const out: Partial<Record<RightPanelTabKey, string>> = {}
+    if (!activeSessionId) return out
+    for (const t of rightPanelTabs.tabs) {
+      if (!t.startsWith('preview:')) continue
+      const entry = previewPayloads[previewRegistryKey(activeSessionId, t.slice('preview:'.length))]
+      if (entry?.title) out[t] = entry.title
+    }
+    return out
+  }, [activeSessionId, rightPanelTabs.tabs, previewPayloads])
+  // key=当前标签：切到另一个预览资源必须重挂 PreviewBody（重新取源 / revoke objectURL）。
+  const previewTabNode = activePreviewEntry
+    ? <PreviewBody key={rightPanelTabs.active} payload={activePreviewEntry.payload} />
+    : null
+
+  /**
+   * 离开当前产物前的统一闸门（2026-12-07）：dirty ⇒ 应用内确认；
+   * 取消则 action 不执行（active tab / 编辑实例 / 内容都保持不变）。
+   */
+  const guardRightLeave = useCallback((action: () => void) => {
+    void draftGuard
+      .requestLeave(activeRightArtifactId, activeRightArtifactTitle)
+      .then((ok) => { if (ok) action() })
+  }, [draftGuard.requestLeave, activeRightArtifactId, activeRightArtifactTitle])
+
+  // 右栏标签点击 / + / guide 行都经 onOpenTab 进来 ⇒ 必须统一过闸门（⛔ 不能只拦标签 ×）。
   const setRightTabCb = useCallback(
-    (t: RightTab) => uiDispatch({ type: 'SET_RIGHT_TAB', tab: t }),
-    [uiDispatch],
+    (t: RightPanelTabKey) => {
+      // 点当前标签是 no-op：不能因为「正在编辑」就弹一次假确认。
+      if (t === rightPanelTabs.active) return
+      guardRightLeave(() => rightPanelTabs.openTab(t))
+    },
+    [guardRightLeave, rightPanelTabs.openTab, rightPanelTabs.active],
   )
-  const toggleRightCollapsed = useCallback(() => setRightCollapsed((v) => !v), [])
+  // 收起右栏（rail 折叠会卸载内容区）：只有「收起」需要确认；展开不需要。
+  const toggleRightCollapsed = useCallback(() => {
+    if (rightCollapsed) { setRightCollapsed(false); return }
+    guardRightLeave(() => setRightCollapsed(true))
+  }, [rightCollapsed, guardRightLeave])
 
   // ---- 主区头部的通用动作（WorkspaceHeader）----
   // [peer-inbox] 待收件：列表归属本会话；切会话时 store 会清空并按新会话重拉。
@@ -3257,22 +3383,70 @@ const knownSessionIds = useMemo(() => {
   useEffect(() => { setShowHistoryPanel(false); setHistoryJump(null) }, [activeSessionId])
 
   /**
-   * [任务结束入口] 助手消息底部链接（产物 / 变更 / 来源）→ 打开右栏抽屉并切到对应 tab。
+   * [任务结束入口] 助手消息底部链接（产物 / 变更 / 来源）→ 打开统一右栏并激活对应标签。
    *
-   * <p>⚠️ master 的 `RightTab` 只覆盖图标轨的 files/tasks/projects/terminal；抽屉新增的
-   * artifacts / sources 值由 RightPanel 内部按更宽的联合渲染 ⇒ 此处用窄类型出口收敛。
+   * <p>2026-12-07：右栏改为单一 grid 列 + 标签页，不再有「absolute 抽屉」与「产物 dock 占列」
+   * 两套并存；标签集合按会话隔离（useRightPanelTabs）。
    */
-  const openRightTab = useCallback((tab: 'artifacts' | 'files' | 'sources') => {
-    uiDispatch({ type: 'SET_RIGHT_TAB', tab: tab as RightTab })
-    setRightDrawerOpen(true)
-  }, [uiDispatch])
+  const openRightTab = useCallback((tab: RightPanelTabKey, beforeOpen?: () => void) => {
+    guardRightLeave(() => {
+      // 副作用（setDockArtifact / 宽度等）必须等确认后才执行：取消不能留下半个切换。
+      beforeOpen?.()
+      rightPanelTabs.openTab(tab)
+      setRightDrawerOpen(true)
+    })
+  }, [guardRightLeave, rightPanelTabs.openTab])
 
-  // [subagent-hint] 点「子代理运行中」胶囊 → 打开右栏「运行」tab（runSection 第一块 = 子代理列表）。
-  //   ⚠️ 'run' 不在 @/types 的 RightTab 联合里（RightPanel 内部 PanelTab 更宽）⇒ 与 openRightTab 同款断言。
+  // ---- 统一右栏预览：附件卡 / 本地链接 → preview:<token> 标签（唯一渲染 = PreviewBody）----
+  /** 注册 payload 并打开（或激活）当前会话的 preview 标签；beforeOpen 保证草稿取消时不注册。 */
+  const registerPreviewPayload = useCallback((sid: string, payload: StandalonePayload) => {
+    const token = previewTokenOf(payload)
+    const regKey = previewRegistryKey(sid, token)
+    openRightTab(`preview:${token}`, () => {
+      previewOpenRef.current.add(regKey)
+      setPreviewPayloads((prev) => capPreviewEntries(
+        { ...prev, [regKey]: { payload, title: payload.title || '预览' } },
+        (k) => previewOpenRef.current.has(k),
+      ))
+    })
+  }, [openRightTab])
+
+  /** 附件卡点击（MessageList 注入）：contentId → url 后端投影（与后端 resolveAttachmentUrls 同一规则）。 */
+  const openAttachmentPreview = useCallback((item: StandaloneAttachment) => {
+    const sid = activeSessionId
+    if (!sid) { showToast('未选中会话，无法预览附件', 'info'); return }
+    const cid = item.contentId ?? null
+    const url = item.url ?? (cid ? `/attachments/content/${sid}/${cid}` : null)
+    const payload: StandalonePayload = {
+      type: previewKindOfAttachment(item),
+      title: item.filename || '预览',
+      item: trimItemForTransfer({ ...item, url }),
+    }
+    registerPreviewPayload(sid, payload)
+  }, [activeSessionId, registerPreviewPayload, showToast])
+
+  /** 正文本地链接（左键 + 右键「在客户端内打开」）：读盘构造载荷后进右栏。 */
+  const openLocalPreview = useCallback(async (absPath: string) => {
+    const sid = activeSessionId
+    if (!sid) { showToast('未选中会话，无法预览文件', 'info'); return }
+    const seq = ++localPreviewSeqRef.current
+    const built = await buildLocalPreviewPayload(absPath)
+    // 切会话 / 被更新的请求取代 ⇒ 晚到的结果直接丢弃（不能开错会话，也不能伪成功）。
+    if (seq !== localPreviewSeqRef.current || activeSessionIdRef.current !== sid) return
+    if (!built.ok) {
+      const why = built.reason === 'too-large' ? '文件过大，请用右键「在浏览器中打开」'
+        : built.reason === 'unsupported' ? '该类型不支持在客户端内打开'
+          : '打开失败'
+      showToast(`${why}：${absPath}`, 'info')
+      return
+    }
+    registerPreviewPayload(sid, built.payload)
+  }, [activeSessionId, registerPreviewPayload, showToast])
+
+  // [subagent-hint] 点「子代理运行中」胶囊 → 打开统一右栏「运行」标签（runSection 第一块 = 子代理列表）。
   const openSubagentPanel = useCallback(() => {
-    uiDispatch({ type: 'SET_RIGHT_TAB', tab: 'run' as RightTab })
-    setRightDrawerOpen(true)
-  }, [uiDispatch])
+    openRightTab('run')
+  }, [openRightTab])
 
   /** 左下角用户行 → 基础设置。若完整设置正开着（理论不可达，防御）先收起。 */
   const openBasicSettings = useCallback(() => {
@@ -3359,16 +3533,13 @@ const knownSessionIds = useMemo(() => {
     }
   }, [activeSessionId, reloadChangedFiles, showToast])
 
-  // [preview-standalone] 项目文件统一打开：docx/xlsx/pdf/image/video/audio → 独立预览窗；
-  //   html 与文本代码 → FileViewModal（源码查看/编辑/保存；html 可在 modal 内「运行」独立窗）。
+  // [preview-single-entry 2026-12-08] 项目文件统一打开：**所有类型**都进统一右栏的
+  //   `file:<projectId>:<path>` 标签页（FileViewModal embedded）。二进制（docx/xlsx/pdf/图片/
+  //   音视频）由组件内部用项目 raw 端点 + 既有渲染器内嵌；html 默认沙箱 iframe 预览。
+  //   ⛔ 不再按扩展名另开独立预览窗（那会与右栏标签形成「小右栏 + 独立窗口」双通道）。
   const openProjectFile = useCallback((projectId: string, path: string) => {
-    const kind = previewKindOfPath(path)
-    if (kind) {
-      openStandalone({ type: kind, title: basenameOf(path), project: { id: projectId, path } })
-      return
-    }
-    setOpenFile({ projectId, path })
-  }, [])
+    openRightTab(`file:${projectId}:${path}`)
+  }, [openRightTab])
 
   // [Phase3 @引用预览] 点消息里 @引用卡片 → 打开绑定项目文件（docx/图等独立预览，文本进 FileViewModal）
   const openRefFile = useCallback((path: string) => {
@@ -3383,12 +3554,13 @@ const knownSessionIds = useMemo(() => {
   // [产物/来源] 产物卡点击 → **按类型分发**的统一打开函数（右栏「产物」tab 与正文下方共用同一个）。
   //   ⛔ 不能走 openRefFile/openProjectFile：产物的 localPath 是**归档副本**的绝对路径
   //      （{configHome}/artifacts/<sessionId>/…），不在任何项目根内 ⇒ 必报「文件路径非法」。
-  //   分发口径（用户 2026-10-31 裁定 + 2026-11-19 修订）：
+  //   分发口径（用户 2026-10-31 裁定 + 2026-11-19 修订 + 2026-12-08 单一通道）：
   //     目录           → 桌面端打开所在目录（资源管理器）/ 浏览器端复制路径 + 说明
   //     html / md / 其它文本 → **右栏 ArtifactDock**（grid 列：压缩中栏、⛔ 不覆盖对话）；
-  //                      右栏的「全屏」才走单独弹窗（html → ArtifactViewModal，文本 → ArtifactPreviewModal）
-  //     docx/xlsx/pdf/img → 现有渲染（独立预览窗：DocxPreview / ExcelPreview / PdfPreview / 图片）
+  //     docx/xlsx/pdf/img → **同一右栏 ArtifactDock 的 rich 分支**（内嵌 DocxPreview / ExcelPreview /
+  //                      PdfPreview / 图片），⛔ 不再另开独立预览窗（消除双通道）。
   //     其它二进制      → 提示「该类型暂不支持预览」+ 复制路径（Tauri 下交给系统默认程序）
+  //   右栏唯一的「扩大」是面板级全屏（PanelFullscreen），不再有产物专属弹窗/新窗口。
   const openArtifact = useCallback(async (a: SessionArtifactDto) => {
     if (!activeSessionId) {
       showToast('无法打开产物：未选中会话', 'info')
@@ -3412,31 +3584,18 @@ const knownSessionIds = useMemo(() => {
       showToast('该产物是目录，路径已复制，请在文件管理器中打开', 'info')
       return
     }
-    if (action.kind === 'view-html') {
-      // [2026-11-19 用户裁定] html 点击也和 md 一样 → **右栏渲染**（不再是单独弹窗）；
-      //   弹窗只由右栏「全屏」触发（expandArtifact → ArtifactViewModal）。
-      setRightDrawerOpen(false)
-      fitDockWidthToViewport()
-      setDockInitialEdit(false)
-      setDockArtifact(a)
-      return
-    }
-    if (action.kind === 'standalone') {
-      openStandalone({
-        type: action.previewType,
-        title: a.title,
-        artifact: { sessionId: activeSessionId, artifactId: a.id },
+    if (action.kind === 'view-html' || action.kind === 'standalone' || action.kind === 'preview-text') {
+      // [2026-12-08 单一通道] html / 文本 / 二进制（docx/xlsx/pdf/图片）都打开**同一个**
+      //   `artifact:<id>` 右栏标签：ArtifactDock 的 rich 分支已能内嵌 pdf/docx/xlsx/图片，
+      //   ⛔ 不再按类型另开独立预览窗（那会与自动推送已打开的标签形成重复预览）。
+      //   副作用放进 beforeOpen：草稿确认被取消时不得留下半个切换。
+      openRightTab(`artifact:${a.id}`, () => {
+        // 用户手动明确打开 ⇒ 复位「已收起」：之后的新产物仍可自动打开（2026-12-08）。
+        dockUserClosedRef.current = false
+        fitDockWidthToViewport()
+        setDockInitialEdit(false)
+        setDockArtifact(a)
       })
-      return
-    }
-    if (action.kind === 'preview-text') {
-      // [2026-11-19 用户裁定] 文本产物点击 → **右栏展示**（grid 列，压缩中栏而不遮挡对话）；
-      //   弹窗只留给右栏的「全屏」（见 expandArtifact）。
-      //   ⚠️ 抽屉（z-index 24）和右栏产物面板（22）占同一列，抽屉开着会盖住面板 ⇒ 先收抽屉。
-      setRightDrawerOpen(false)
-      fitDockWidthToViewport()
-      setDockInitialEdit(false)
-      setDockArtifact(a)
       return
     }
     // 其它二进制（pptx / zip / …）：浏览器里没有对应渲染器 ⇒ 复制路径 + 提示；
@@ -3454,7 +3613,7 @@ const knownSessionIds = useMemo(() => {
       try { await navigator.clipboard.writeText(path) } catch { /* 剪贴板被拒不影响提示 */ }
     }
     showToast('该类型暂不支持预览，产物路径已复制', 'info')
-  }, [activeSessionId, showToast, fitDockWidthToViewport])
+  }, [activeSessionId, showToast, fitDockWidthToViewport, openRightTab])
 
   // [产物卡 · 在浏览器中打开] **只有 html 有**这个入口 → raw 端点（后端未上线时降级复制路径）
   const openArtifactInBrowser = useCallback(async (a: SessionArtifactDto) => {
@@ -3469,46 +3628,65 @@ const knownSessionIds = useMemo(() => {
   }, [activeSessionId, showToast])
 
   // [产物卡 · 编辑] 文本类产物（含 html）统一进**右栏编辑态**（与点开同一处展示，
-  //   ⛔ 不弹遮罩层盖住对话）；全屏（ArtifactViewModal）里仍可用 Monaco 编辑。
+  //   ⛔ 不弹遮罩层盖住对话；右栏唯一的扩大是面板级全屏）。
   const editArtifact = useCallback((a: SessionArtifactDto) => {
     if (!activeSessionId) {
       showToast('无法编辑产物：未选中会话', 'info')
       return
     }
-    // 同 openArtifact：抽屉会盖住右栏产物面板 ⇒ 先收抽屉
-    setRightDrawerOpen(false)
-    fitDockWidthToViewport()
-    setDockInitialEdit(true)
-    setDockArtifact(a)
-  }, [activeSessionId, showToast, fitDockWidthToViewport])
+    // 同 openArtifact：统一右栏内直接打开 `artifact:<id>` 标签并进编辑态
+    openRightTab(`artifact:${a.id}`, () => {
+      dockUserClosedRef.current = false
+      fitDockWidthToViewport()
+      setDockInitialEdit(true)
+      setDockArtifact(a)
+    })
+  }, [activeSessionId, showToast, fitDockWidthToViewport, openRightTab])
 
-  /**
-   * 右栏「全屏」→ **单独弹窗**（用户 2026-11-19：「用右栏展示，全屏就是单独弹窗」）。
-   *
-   * <p>⛔ 不能复用 {@link openArtifact}：那里文本类已经改成进右栏，全屏必须显式走弹窗，
-   * 否则点「全屏」只是把同一个产物再塞回右栏（空操作）。
-   */
-  const expandArtifact = useCallback((a: SessionArtifactDto) => {
-    if (!activeSessionId) return
-    const action = artifactOpenActionOf(a)
-    if (action.kind === 'view-html') {
-      setViewArtifact({ sessionId: activeSessionId, artifact: a })
-      return
+  // 统一右栏底部产物列表切换：更新当前产物并激活对应 `artifact:<id>` 标签
+  const selectArtifactInPanel = useCallback((a: SessionArtifactDto) => {
+    openRightTab(`artifact:${a.id}`, () => {
+      dockUserClosedRef.current = false
+      setDockInitialEdit(false)
+      setDockArtifact(a)
+    })
+  }, [openRightTab])
+
+  // 关闭右栏标签：关闭当前产物标签时记录「用户主动收起」，新产物不再自动弹回。
+  // 只有关闭**当前**标签才可能是「离开正在编辑的产物」⇒ 走闸门；关闭别的标签不打扰。
+  const closeRightPanelTab = useCallback((t: RightPanelTabKey) => {
+    const doClose = () => {
+      rightPanelTabs.closeTab(t)
+      // 关闭预览标签 → 同步释放注册表项（防 base64 / 大文本长期驻留）；已关闭项也是淘汰首选。
+      if (t.startsWith('preview:') && activeSessionId) {
+        const regKey = previewRegistryKey(activeSessionId, t.slice('preview:'.length))
+        previewOpenRef.current.delete(regKey)
+        setPreviewPayloads((prev) => {
+          if (!(regKey in prev)) return prev
+          const next = { ...prev }
+          delete next[regKey]
+          return next
+        })
+      }
+      if (dockArtifact && t === `artifact:${dockArtifact.id}`) {
+        dockUserClosedRef.current = true
+        setDockInitialEdit(false)
+        setDockArtifact(null)
+      }
     }
-    if (action.kind === 'preview-text') {
-      setPreviewArtifact({ sessionId: activeSessionId, artifact: a })
-      return
-    }
-    if (action.kind === 'standalone') {
-      openStandalone({
-        type: action.previewType,
-        title: a.title,
-        artifact: { sessionId: activeSessionId, artifactId: a.id },
-      })
-      return
-    }
-    void openArtifact(a)
-  }, [activeSessionId, openArtifact])
+    if (t === rightPanelTabs.active) guardRightLeave(doClose)
+    else doClose()
+  }, [rightPanelTabs.closeTab, rightPanelTabs.active, dockArtifact, guardRightLeave, activeSessionId])
+
+  // [2026-12-08] 右栏「关闭」唯一入口：头部「收起面板」与右栏 ×/Esc 必须同一语义 ——
+  //   都置 dismissed（之后新产物只留卡片，不抢开）。手动重新打开时由调用方清除。
+  const closeRightDrawer = useCallback(() => {
+    dockUserClosedRef.current = true
+    setRightDrawerOpen(false)
+  }, [])
+
+  // [2026-12-08] 产物专属「全屏查看」入口已删除：右栏只保留一个面板级扩大/还原按钮
+  //   （RightPanel.panelFullscreen），不再有产物弹窗/新窗口这一第二扩大通道。
 
   // [Phase3 @引用] 项目树右键「引用到对话」/ 未来其它入口 → 把 @path 插进输入框（与输入框 @ 补全同效）
   const insertReference = useCallback((path: string) => {
@@ -3632,6 +3810,23 @@ const knownSessionIds = useMemo(() => {
   }
   /** 已排队「进入计划模式」的会话（跨会话保留；chip 据此显示 pending 态）。 */
   const [pendingPlanEnter, setPendingPlanEnter] = useState<Set<string>>(() => new Set())
+
+  /**
+   * [prePlanMode 自动记录] 模型直调 EnterPlanMode 时用户没点前端入口 ⇒ localStorage 没有
+   * 「进入前模式」，之后胶囊/Shift+Tab 退出会落到 default。这里按「同一会话 mode 从非 plan
+   * 变为 plan」的边沿统一记录，覆盖前端入口与模型工具两条进入路径。
+   * 只记边沿（plan→plan 不覆盖，先记的快照保持）；切会话后 ref 按 sid 判等，不串会话。
+   */
+  const lastModeRef = useRef<{ sid: string; mode: PermissionMode } | null>(null)
+  useEffect(() => {
+    if (!activeSessionId || !activePermissionMode) return
+    const prev = lastModeRef.current
+    if (prev && prev.sid === activeSessionId
+        && prev.mode !== 'plan' && activePermissionMode === 'plan') {
+      try { localStorage.setItem(PRE_PLAN_MODE_KEY(activeSessionId), prev.mode) } catch { /* ignore */ }
+    }
+    lastModeRef.current = { sid: activeSessionId, mode: activePermissionMode }
+  }, [activeSessionId, activePermissionMode])
 
   const applyEnterPlanMode = useCallback(async (sid: string): Promise<boolean> => {
     // 排队期间切走了会话 → 不把计划模式落到别的会话
@@ -4068,12 +4263,9 @@ const knownSessionIds = useMemo(() => {
   // ⛔ 折叠态第三列只留 36px：右栏**不展示内容面板**，只剩一个裸按钮（用户裁定）。
   return (
     <div
-      className={`app${leftCollapsed ? ' left-collapsed' : ''}${rightCollapsed ? ' right-collapsed' : ''}${rightDrawerOpen ? ' right-drawer-open' : ''}${dockArtifact ? ' artifact-dock-open' : ''} workspace-surface`}
+      className={`app${leftCollapsed ? ' left-collapsed' : ''}${rightCollapsed ? ' right-collapsed' : ''}${rightDrawerOpen ? ' right-drawer-open' : ''} workspace-surface`}
       data-page={showMarketPage ? 'market' : showImPage ? 'im' : showSchedulesPage ? 'schedules' : 'chat'}
       style={{
-        // [产物侧栏 2026-11-02] 面板宽度写到根节点上：CSS 的 `.artifact-dock-open` 读这个变量
-        //   决定第三列列宽（真正压缩中栏，不是覆盖）。
-        ...({ '--artifact-dock-w': `${dockWidth}px` } as React.CSSProperties),
         // ⚠️ 内联样式优先级最高，CSS 里的 left-collapsed 规则盖不住它。
         //   左栏收起 = **0 宽**（完全隐藏，用户 2026-11-01 二次裁定），不再是 48px rail。
         //   ⚠️ 第三列必须用 workspace 布局的 `--right-col`（右栏是抽屉、收起时占 0），
@@ -4312,13 +4504,19 @@ const knownSessionIds = useMemo(() => {
           onOpenInbox={toggleInbox}
           showPanelToggle
           rightCollapsed={!rightDrawerOpen}
-          onTogglePanel={() => setRightDrawerOpen((v) => !v)}
+          onTogglePanel={() => {
+            // 头部按钮与右栏关闭/打开走同一套 dismissed 语义（2026-12-08）。
+            if (rightDrawerOpen) { closeRightDrawer(); return }
+            // 用户从头部明确打开右栏 ⇒ 复位「已收起」，新产物可再次自动打开。
+            dockUserClosedRef.current = false
+            setRightDrawerOpen(true)
+          }}
         />
         <div className="stream">
           {centerView === 'trace' ? (
             <TraceView messages={traceMessages} snippedIds={activeSnippedIds} />
           ) : (
-            <MessageList sessionId={activeSessionId} messages={storeMessages} onDelete={handleDeleteMessage} conversationId={conversationId} scrollSignal={permScrollSignal + toBottomSignal} thinking={turnRunning && !hasStream} turnRunning={turnLive} onNearBottomChange={setChatAtBottom} onOpenRefFile={openRefFile} onLoadOlder={handleLoadOlder} jumpToMessage={historyJump} onOpenRightTab={openRightTab} artifacts={sessionArtifacts} onOpenArtifact={openArtifact} onEditArtifact={editArtifact} onOpenArtifactInBrowser={openArtifactInBrowser} linkBaseDirs={localLinkBaseDirs} onLinkUnresolved={onLinkUnresolved} turnUsageFallback={turnUsageByUser} onEditResend={handleEditResend} onForkTurn={handleForkTurn} foldedTurnCount={foldedTurnCount} onExpandOlder={() => { if (activeSessionId) void handleExpandOlder(activeSessionId) }}
+            <MessageList sessionId={activeSessionId} messages={storeMessages} onDelete={handleDeleteMessage} conversationId={conversationId} scrollSignal={permScrollSignal + toBottomSignal} thinking={turnRunning && !hasStream} turnRunning={turnLive} onNearBottomChange={setChatAtBottom} onOpenRefFile={openRefFile} onLoadOlder={handleLoadOlder} jumpToMessage={historyJump} onOpenRightTab={openRightTab} artifacts={sessionArtifacts} onOpenArtifact={openArtifact} onEditArtifact={editArtifact} onOpenArtifactInBrowser={openArtifactInBrowser} linkBaseDirs={localLinkBaseDirs} onLinkUnresolved={onLinkUnresolved} onOpenAttachment={openAttachmentPreview} onOpenLocal={openLocalPreview} turnUsageFallback={turnUsageByUser} onEditResend={handleEditResend} onForkTurn={handleForkTurn} foldedTurnCount={foldedTurnCount} onExpandOlder={() => { if (activeSessionId) void handleExpandOlder(activeSessionId) }}
               pendingPlanApproval={inlinePlanApproval}
               onPlanClearContext={appSettings?.showClearContextOnPlanAccept === true ? planClearHandler : undefined}
               onPlanDecision={permissionDecisionHandler}
@@ -4556,7 +4754,7 @@ const knownSessionIds = useMemo(() => {
       <RightPanel
         activeSessionId={activeSessionId}
         mainProject={sessionProject.main}
-        rightTab={ui.rightTab}
+        rightTab={rightPanelTabs.active}
         setRightTab={setRightTabCb}
         onOpenFileRow={openChangedFileDiff}
         onOpenFile={openProjectFile}
@@ -4573,37 +4771,47 @@ const knownSessionIds = useMemo(() => {
         onRollbackFile={rollbackChangedFile}
         onToggleCollapse={toggleRightCollapsed}
         collapsed={rightCollapsed}
-        // 改版后右栏是默认收起的抽屉（不占列宽）⇒ 用抽屉自带的 × / Esc 关闭，不再有「收起成窄条」
+        // 统一右栏：单一 grid 列 + 一套标签（2026-12-07）
         drawer={RIGHT_PANEL_DRAWER}
         drawerOpen={rightDrawerOpen}
-        onDrawerClose={() => setRightDrawerOpen(false)}
+        onDrawerClose={closeRightDrawer}
         // 「终端」tab 复用既有 STOMP 连接（不新开连接）
         socketClientRef={clientRef}
-        // 抽屉的 tab 集合：通用 tab（不含任何场景专属 tab）。'tasks' 无抽屉文案，
-        //   RightPanel 会按 DRAWER_TAB_LABEL 过滤掉，保留以对齐图标轨的 tab 口径。
-        visibleTabs={['files', 'tasks', 'projects', 'artifacts', 'sources', 'team', 'run', 'terminal']}
+        // 统一标签：固定功能面板 + 文件/产物标签；文件、产物与功能共用顶部标签栏
+        tabs={rightPanelTabs.tabs}
+        activeTab={rightPanelTabs.active}
+        onOpenTab={setRightTabCb}
+        onCloseTab={closeRightPanelTab}
+        activeArtifact={activeRightArtifact}
+        artifactTab={activeRightArtifact ? (
+          <ArtifactDock
+            embedded
+            sessionId={activeSessionId ?? ''}
+            artifact={activeRightArtifact}
+            items={sessionArtifacts.deliverables}
+            initialEdit={dockArtifact?.id === activeRightArtifact.id ? dockInitialEdit : false}
+            onSelect={selectArtifactInPanel}
+            onClose={() => closeRightPanelTab(rightPanelTabs.active)}
+            width={dockWidth}
+            onWidthChange={setDockWidth}
+            onDraftChange={draftGuard.reportDraft}
+            getCachedDraft={draftGuard.getCachedDraft}
+            onSaved={handleArtifactSaved}
+          />
+        ) : null}
+        fileTab={activeFileTabInfo ? (
+          <FileViewModal
+            // 文件标签复用同一组件实例时，用标签 key 强制按目标重挂；组件内还有错写防护兜底。
+            key={activeFileTabInfo.key}
+            embedded
+            projectId={activeFileTabInfo.projectId}
+            path={activeFileTabInfo.path}
+            close={() => closeRightPanelTab(activeFileTabInfo.key)}
+          />
+        ) : null}
+        previewTab={previewTabNode}
+        tabTitles={previewTabTitles}
       />
-      {/* [产物独立侧栏 2026-11-02] 产物（自动打开与卡片点击）都在这里展示。
-          与上面的 RightPanel 抽屉**并存**：抽屉浏览全部会话资源，本面板跟进单个产物。
-          「全屏」→ 单独弹窗（expandArtifact），⛔ 不是再塞回右栏。 */}
-      {dockArtifact && activeSessionId && (
-        <ArtifactDock
-          sessionId={activeSessionId}
-          artifact={dockArtifact}
-          items={sessionArtifacts.deliverables}
-          initialEdit={dockInitialEdit}
-          onSelect={(a) => { setDockInitialEdit(false); setDockArtifact(a) }}
-          onClose={() => {
-            // 用户手动收起 → 记住这个意图，新产物不再自动弹回来
-            dockUserClosedRef.current = true
-            setDockInitialEdit(false)
-            setDockArtifact(null)
-          }}
-          onExpand={(a) => expandArtifact(a)}
-          width={dockWidth}
-          onWidthChange={setDockWidth}
-        />
-      )}
       {/* 右栏拖拽 resizer（.app 层，fixed 相对 viewport）
           改版后右栏是抽屉（宽度由抽屉自身 `--right-drawer-w` 决定、不占三栏列宽）⇒ 不渲染该 resizer。 */}
       {!RIGHT_PANEL_DRAWER && !rightCollapsed && <div className="right-resizer" ref={resizerRef} onMouseDown={handleResizeStart} />}
@@ -4613,30 +4821,6 @@ const knownSessionIds = useMemo(() => {
         <DiffModal
           diff={liveDiff ?? currentDiff}
           close={() => { uiDispatch({ type: 'SET_DIFF', file: null }); setLiveDiff(null) }}
-        />
-      )}
-      {openFile && (
-        <FileViewModal
-          projectId={openFile.projectId}
-          path={openFile.path}
-          close={() => setOpenFile(null)}
-        />
-      )}
-      {previewArtifact && (
-        <ArtifactPreviewModal
-          sessionId={previewArtifact.sessionId}
-          artifact={previewArtifact.artifact}
-          initialEdit={previewArtifact.initialEdit}
-          close={() => setPreviewArtifact(null)}
-        />
-      )}
-      {/* [产物 · html] Monaco 查看/编辑/保存 + 运行 + 在浏览器中打开（与项目文件 FileViewModal 同一套交互） */}
-      {viewArtifact && (
-        <ArtifactViewModal
-          sessionId={viewArtifact.sessionId}
-          artifact={viewArtifact.artifact}
-          initialEdit={viewArtifact.initialEdit}
-          close={() => setViewArtifact(null)}
         />
       )}
       {showEffort && (
@@ -4744,6 +4928,32 @@ const knownSessionIds = useMemo(() => {
               <span className="spacer" />
               <button className="fm-btn" onClick={() => answerQuickBind(false)}>取消</button>
               <button className="fm-btn danger" onClick={() => answerQuickBind(true)}>确定切换</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* [产物草稿 2026-12-07] 离开编辑中的产物前的应用内确认。
+          为什么不用 window.confirm：Tauri WebView 里它不会真的弹（会被静默放行）⇒ 等于直接丢稿。 */}
+      {draftGuard.ask && (
+        <div className="fm-backdrop" style={{ zIndex: 210 }} onClick={() => draftGuard.answer(false)}>
+          <div
+            className="fm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="未保存修改确认"
+            style={{ width: 460 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="fm-header">
+              <div className="fm-title">放弃未保存的修改？</div>
+            </div>
+            <div style={{ padding: '12px 24px 16px', fontSize: 13, lineHeight: 1.65 }}>
+              「{draftGuard.ask.label || '当前产物'}」存在未保存修改，离开将丢弃，是否继续？
+            </div>
+            <div className="fm-footer">
+              <span className="spacer" />
+              <button className="fm-btn" onClick={() => draftGuard.answer(false)}>取消</button>
+              <button className="fm-btn danger" onClick={() => draftGuard.answer(true)}>放弃修改并继续</button>
             </div>
           </div>
         </div>

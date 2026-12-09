@@ -140,7 +140,7 @@ describe('SessionList · IM 会话块', () => {
         <SessionList
           activeSession=""
           switchSession={() => {}}
-          sessions={[mkSession('s-both', '2026-11-01T00:00:00Z', true)]}
+          sessions={[mkSession('s-both', new Date().toISOString(), true)]}
           imSessionIds={new Set(['s-both'])}
           workspaceRedesign
         />,

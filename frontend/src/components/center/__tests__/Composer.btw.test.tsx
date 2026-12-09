@@ -82,7 +82,8 @@ describe('旁问（/btw）面板与 Composer 集成', () => {
 
     const btwItem = host.querySelector('[data-testid="plus-btw-item"]') as HTMLButtonElement
     expect(btwItem).toBeTruthy()
-    expect(btwItem.textContent).toContain('旁问（单次，不打断主任务）')
+    expect(btwItem.textContent).toContain('旁问')
+    expect(btwItem.textContent).not.toContain('（')
     expect(btwItem.textContent).toContain('/btw')
 
     // 点击「旁问」→ 打开面板

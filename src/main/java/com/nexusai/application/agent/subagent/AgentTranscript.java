@@ -44,6 +44,25 @@ public class AgentTranscript {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     /**
+     * 末行状态推断 · 从文件末尾向前扫描的分块大小（字节）。
+     *
+     * <p>WHY 不能再用固定 8KB 窗口整块截行：末条消息 JSON 可远大于 8KB（现网实测 max 94KB），
+     * 窗口起点落在一条记录中间时，窗口里没有任何以 {@code &#123;} 起始的完整行 ⇒ 真实
+     * completed 被误判 unknown。按换行边界分块向前补齐，才能定位「最后一条完整记录」。
+     */
+    private static final int STATUS_TAIL_CHUNK_BYTES = 16 * 1024;
+
+    /**
+     * 末行状态推断 · 向前扫描上限（字节）。仍然有界：现网末行 max 94KB，1MB 留足余量；
+     * 超出仍未找到完整可解析记录 → 保守 {@code unknown}（不猜 completed）。
+     */
+    private static final int STATUS_TAIL_MAX_BYTES = 1024 * 1024;
+
+    /** 列表有效性判定 · 头部最小扫描上限（行数 / 字符数）。常规 transcript 首行即命中。 */
+    private static final int LIST_HEAD_MAX_LINES = 200;
+    private static final long LIST_HEAD_MAX_CHARS = 128L * 1024;
+
+    /**
      * [agent-notice-persist] 本进程已落盘的 {@code transcriptPath|uuid}。
      *
      * <p><b>WHY</b>：SendMessage 通知现在「入队即落库」（{@code AgentNameRegistry#queue}），
@@ -205,6 +224,10 @@ public class AgentTranscript {
                     String n = p.getFileName().toString();
                     return n.startsWith("agent-") && n.endsWith(".jsonl");
                 })
+                // 纯 content-replacement 文件（只有 tool result 替换记录、没有任何消息）不是
+                // transcript：点进详情必然空 → 404。按**内容**排除，不按 UUID 命名一律排除
+                // （真实子代理也出现过 UUID 形态的文件名）。
+                .filter(AgentTranscript::hasTranscriptRecord)
                 .sorted((a, b) -> {
                     try {
                         return Files.getLastModifiedTime(b).compareTo(Files.getLastModifiedTime(a));
@@ -224,19 +247,24 @@ public class AgentTranscript {
     }
 
     /**
-     * 从 transcript **末行**推断子代理结局（meta.json 里没有状态字段，CC 也没有）。
+     * 从 transcript **最后一条完整可解析记录**推断子代理结局（meta.json 里没有状态字段，CC 也没有）。
      *
      * <p>口径（保守，拿不到就 unknown，不编造）：
      * <ul>
      *   <li>末条消息 role=assistant 且正文/思考非空 → {@code completed}</li>
      *   <li>末条带 {@code isError=true}（tool 结果失败 / API 错误）→ {@code failed}</li>
      *   <li>末条是 tool / user（没有最终答复）→ {@code incomplete}（未正常收尾）</li>
-     *   <li>空文件 / 解析失败 → {@code unknown}</li>
+     *   <li>{@code content-replacement} / {@code blockContinuation} 不是消息记录 → 跳过继续向上</li>
+     *   <li>空文件 / 全部损坏 / 有界扫描内没有可解析记录 → {@code unknown}</li>
      * </ul>
      *
-     * <p>性能：只读文件末尾 8KB（单文件可达数 MB，不能整读）。
+     * <p><b>性能与正确性</b>：不再只读末尾固定 8KB 并在窗口中间截行（末条 JSON &gt; 8KB 时窗口
+     * 内没有完整行 ⇒ 误判 unknown，现网 1221 条中 153 条）。改为从文件末尾按
+     * {@link #STATUS_TAIL_CHUNK_BYTES} 分块向前补齐，只在换行边界之后解码整行（多字节字符不会被
+     * 切断）；最多回看 {@link #STATUS_TAIL_MAX_BYTES}。常规文件只读最后一个分块。
+     * 末条被截断（写一半）时回退到上一条完整记录；全部不可解析仍是 unknown。
      *
-     * @return {@code completed} / {@code failed} / {@code unknown}
+     * @return {@code completed} / {@code failed} / {@code incomplete} / {@code unknown}
      */
     public static String inferStatus(Path sessionDir, String sessionId, String agentId) {
         Path file = getTranscriptPath(sessionDir, sessionId, agentId);
@@ -244,44 +272,159 @@ public class AgentTranscript {
             return "unknown";
         }
         try {
-            long size = Files.size(file);
-            int readLen = (int) Math.min(size, 8192L);
-            byte[] buf = new byte[readLen];
-            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file.toFile(), "r")) {
-                raf.seek(size - readLen);
-                raf.readFully(buf);
-            }
-            String tail = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
-            String[] lines = tail.split("\\n");
-            for (int i = lines.length - 1; i >= 0; i--) {
-                String line = lines[i].trim();
-                if (line.isEmpty() || !line.startsWith("{")) {
-                    continue;
-                }
-                try {
-                    JsonNode node = JSON.readTree(line);
-                    if (node.has("isError") && node.path("isError").asBoolean(false)) {
-                        return "failed";
-                    }
-                    String role = node.path("role").asText("");
-                    boolean hasBody = !node.path("content").asText("").isBlank()
-                        || !node.path("reasoning").asText("").isBlank();
-                    if ("assistant".equals(role) && hasBody) {
-                        return "completed";
-                    }
-                    if ("tool".equals(role) || "user".equals(role)) {
-                        // 末条是工具结果 / 用户输入 ⇒ 没有最终助手答复 = 未正常收尾
-                        //（实测历史会话大量如此：跑完最后一批工具后进程结束，没有收尾文本）
-                        return "incomplete";
-                    }
-                } catch (Exception ignore) {
-                    // 末行可能被截断（不是完整 JSON）→ 继续往上找
-                }
-            }
-            return "unknown";
+            String status = inferStatusFromTail(file);
+            return status != null ? status : "unknown";
         } catch (Exception e) {
             log.debug("推断子代理状态失败 agentId={}: {}", agentId, e.getMessage());
             return "unknown";
+        }
+    }
+
+    /**
+     * 尾部向前分块扫描，返回最后一条有效记录的结局；没有可解析记录返回 {@code null}。
+     */
+    private static String inferStatusFromTail(Path file) throws IOException {
+        long size = Files.size(file);
+        if (size <= 0) {
+            return null;
+        }
+        byte[] window = new byte[0];
+        long windowStart = size;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file.toFile(), "r")) {
+            while (true) {
+                // 自底向上检查窗口内的行。窗口左边界不是文件头时，最左一段可能是半行 → 不解析、先向前补读。
+                int segEnd = window.length;
+                while (segEnd > 0) {
+                    int nl = lastNewlineByte(window, segEnd);
+                    if (nl < 0 && windowStart > 0) {
+                        break; // 最左一段是半行：向前补读
+                    }
+                    int segStart = nl >= 0 ? nl + 1 : 0;
+                    String status = statusOfRecordLine(window, segStart, segEnd);
+                    if (status != null) {
+                        return status;
+                    }
+                    segEnd = nl >= 0 ? nl : 0;
+                }
+                if (windowStart == 0) {
+                    return null;
+                }
+                if (size - windowStart >= STATUS_TAIL_MAX_BYTES) {
+                    log.debug("推断子代理状态：末 {}B 内无完整可解析记录，保守判 unknown: {}",
+                        STATUS_TAIL_MAX_BYTES, file);
+                    return null;
+                }
+                int len = (int) Math.min(STATUS_TAIL_CHUNK_BYTES, windowStart);
+                long newStart = windowStart - len;
+                byte[] chunk = new byte[len];
+                raf.seek(newStart);
+                raf.readFully(chunk);
+                byte[] merged = new byte[len + window.length];
+                System.arraycopy(chunk, 0, merged, 0, len);
+                System.arraycopy(window, 0, merged, len, window.length);
+                window = merged;
+                windowStart = newStart;
+            }
+        }
+    }
+
+    /** 在 {@code buf[0, endExclusive)} 内自后向前找换行字节下标；没有返回 -1。 */
+    private static int lastNewlineByte(byte[] buf, int endExclusive) {
+        for (int i = endExclusive - 1; i >= 0; i--) {
+            if (buf[i] == '\n') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 单行记录 → 结局。非 JSON / 非对象 / content-replacement / blockContinuation 都不是完整消息，
+     * 返回 {@code null} 让调用方继续向上找。
+     */
+    private static String statusOfRecordLine(byte[] buf, int start, int end) {
+        int from = start;
+        int to = end;
+        while (from < to && (buf[from] == ' ' || buf[from] == '\t' || buf[from] == '\r')) {
+            from++;
+        }
+        while (to > from && (buf[to - 1] == ' ' || buf[to - 1] == '\t' || buf[to - 1] == '\r')) {
+            to--;
+        }
+        if (to <= from || buf[from] != '{') {
+            return null;
+        }
+        JsonNode node;
+        try {
+            // 只解码「换行边界之后」的整行：分块边界即使落在 UTF-8 多字节字符中间也不会污染这里。
+            node = JSON.readTree(new String(buf, from, to - from, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception ignore) {
+            return null; // 截断/损坏尾行 → 继续向上找
+        }
+        if (node == null || !node.isObject() || isContentReplacementNode(node)
+                || node.path("blockContinuation").asBoolean(false)) {
+            return null;
+        }
+        if (node.has("isError") && node.path("isError").asBoolean(false)) {
+            return "failed";
+        }
+        String role = node.path("role").asText("");
+        boolean hasBody = !node.path("content").asText("").isBlank()
+            || !node.path("reasoning").asText("").isBlank();
+        if ("assistant".equals(role) && hasBody) {
+            return "completed";
+        }
+        if ("tool".equals(role) || "user".equals(role)) {
+            // 末条是工具结果 / 用户输入 ⇒ 没有最终助手答复 = 未正常收尾
+            //（实测历史会话大量如此：跑完最后一批工具后进程结束，没有收尾文本）
+            return "incomplete";
+        }
+        return null;
+    }
+
+    /**
+     * 文件是否含至少一条**消息记录**（不是纯 content-replacement / 块续行）。
+     *
+     * <p>与读侧判据一致：JSON 对象、非 {@code type=content-replacement}、非
+     * {@code blockContinuation}、且带非空 {@code role}。头部最小扫描（{@link #LIST_HEAD_MAX_LINES}
+     * 行 / {@link #LIST_HEAD_MAX_CHARS} 字符，命中即停）⇒ 常规 transcript 只读首行；
+     * 纯 content-replacement 文件本身就很小（现网 1~3 行），会读到 EOF 才排除。
+     *
+     * <p>头窗耗尽仍没找到 / 读取失败 → fail-open 返回 {@code true}：宁可保留一个可能为空的条目，
+     * 也不静默隐藏真实子代理（读不了不等于不是 transcript）。
+     */
+    private static boolean hasTranscriptRecord(Path file) {
+        try (java.io.BufferedReader reader =
+                 Files.newBufferedReader(file, java.nio.charset.StandardCharsets.UTF_8)) {
+            String line;
+            int lines = 0;
+            long chars = 0;
+            while ((line = reader.readLine()) != null) {
+                lines++;
+                chars += line.length() + 1L;
+                String trimmed = line.trim();
+                if (!trimmed.isEmpty()) {
+                    try {
+                        JsonNode node = JSON.readTree(trimmed);
+                        if (node != null && node.isObject()
+                                && !isContentReplacementNode(node)
+                                && !node.path("blockContinuation").asBoolean(false)
+                                && !node.path("role").asText("").isBlank()) {
+                            return true;
+                        }
+                    } catch (Exception ignore) {
+                        // 坏行：与读侧/推断侧一致地跳过
+                    }
+                }
+                if (lines >= LIST_HEAD_MAX_LINES || chars >= LIST_HEAD_MAX_CHARS) {
+                    log.debug("列表有效性头窗耗尽，按存在处理: {}", file);
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            log.debug("判定子代理 transcript 有效性失败 {}: {}", file, e.getMessage());
+            return true;
         }
     }
 

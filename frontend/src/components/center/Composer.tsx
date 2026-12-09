@@ -2115,7 +2115,7 @@ export function Composer({composerText, setComposerText, sendMessage, attachment
                           <path d="M2 3.2h7.2a1 1 0 0 1 1 1v4.2a1 1 0 0 1-1 1H6.2L4 11.6V9.4H2a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1Z" />
                           <path d="M11.2 1.2h.8a1 1 0 0 1 1 1v3.2" strokeLinecap="round" />
                         </svg>
-                        <span>旁问（单次，不打断主任务）</span>
+                        <span>旁问</span>
                         <span className="plus-badge btw">/btw</span>
                       </button>
                     )}

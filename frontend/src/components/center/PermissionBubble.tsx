@@ -12,7 +12,7 @@ interface Props {
   request: PermissionRequestItem
   onDecision: (requestId: string, decision: 'allow' | 'deny', answers?: AskUserAnswers, annotations?: AskUserAnnotations, permissionUpdates?: PermissionUpdate[], acceptFeedback?: string, updatedInput?: unknown, afk?: { afkTimeoutMs: number; isByCountdown: boolean }) => void
   /** [plan-approval] 清空上下文后执行（对齐 CC clear-context 批准）：由 App 负责新建会话并发送执行指令 */
-  onPlanClearContext?: (plan: string) => void
+  onPlanClearContext?: (plan: string, mode?: 'acceptEdits' | 'bypassPermissions') => void
   /** 中止权限请求（用户放弃决策 → App 发 deny + dequeue · 对齐 CC Ctrl+C onReject，解除 worker 等待） */
   onAbort?: () => void
   /**
@@ -150,9 +150,6 @@ export function PermissionBubble({ request, onDecision, onPlanClearContext, onAb
   }
   // [plan-approval] 计划审批：正文是主角，选项是「执行方式」，不是普通工具授权。
   if (isPlanApprovalRequest(request)) {
-    if (suggestionOptions.length > 0) {
-      console.warn('[perm] 计划审批使用专属卡片，忽略后端通用 suggestions', request.requestId)
-    }
     return (
       <PlanApprovalCard
         request={request}
@@ -461,12 +458,20 @@ export function PlanApprovalCard({
   const [feedbackError, setFeedbackError] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
   const summary = useMemo(() => summarizePlan(plan), [plan])
+  // 批准执行的第一档 · 对齐 CC buildPlanApprovalOptions：bypass 可用时是
+  // 「Yes, and bypass permissions」，否则才是「Yes, auto-accept edits」。
+  // 后端在 suggestions 里把可达的档位带过来（ExitPlanModeTool.checkPermissions）。
+  const elevatedMode = useMemo<'acceptEdits' | 'bypassPermissions'>(() => {
+    const hasBypass = (request.suggestions ?? []).some(
+      (u) => u.type === 'setMode' && u.mode === 'bypassPermissions')
+    return hasBypass ? 'bypassPermissions' : 'acceptEdits'
+  }, [request.suggestions])
 
-  const modeUpdate = (mode: 'acceptEdits' | 'default'): PermissionUpdate[] => [
+  const modeUpdate = (mode: 'acceptEdits' | 'default' | 'bypassPermissions'): PermissionUpdate[] => [
     { type: 'setMode', mode, destination: 'session' },
   ]
 
-  function approve(mode: 'acceptEdits' | 'default') {
+  function approve(mode: 'acceptEdits' | 'default' | 'bypassPermissions') {
     const planChanged = editing && editedPlan !== plan
     const updatedInput = planChanged ? { ...(toolInput ?? {}), plan: editedPlan, planFilePath } : undefined
     onDecision(
@@ -626,9 +631,14 @@ export function PlanApprovalCard({
         {onPlanClearContext && (
           <button className="fm-btn" onClick={() => setConfirmClear(true)}>批准并清空上下文执行</button>
         )}
-        <button className="fm-btn primary" onClick={() => approve('acceptEdits')}>批准并执行</button>
+        <button className="fm-btn primary" onClick={() => approve(elevatedMode)}>
+          {elevatedMode === 'bypassPermissions' ? '批准并绕过权限' : '批准并执行'}
+        </button>
       </div>
       <div className="pb-hint">
+        {elevatedMode === 'bypassPermissions'
+          ? '批准并绕过权限 = 回到绕过权限模式：之后的工具调用不再逐条确认。'
+          : '批准并执行 = 切到接受编辑模式：项目目录内的改写自动放行。'}
         手动批准编辑 = 切到默认权限模式：读文件照常，之后每次编辑或运行命令都要你单独确认。
       </div>
       {confirmClear && onPlanClearContext && (
@@ -640,7 +650,7 @@ export function PlanApprovalCard({
               className="fm-btn primary"
               onClick={() => {
                 setConfirmClear(false)
-                onPlanClearContext(editing && editedPlan !== plan ? editedPlan : plan)
+                onPlanClearContext(editing && editedPlan !== plan ? editedPlan : plan, elevatedMode)
               }}
             >
               确认，清空并执行

@@ -9035,6 +9035,53 @@ html {
 /* Monaco 编辑查看（FileViewModal）：容器无内边距 + 编辑器占满 */
 .file-view-body.monaco-body { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .file-view-body .monaco-box { flex: 1; min-height: 320px; }
+/* [2026-12-08 统一右栏预览收口] 预览内容高度链：
+   body 的高度来自 .file-view-modal 的 flex 列（embedded 由 .right-drawer-body.fill-body 提供确定高度），
+   html/binary 预览用 flex 列把 iframe / 媒体 / 文档渲染器撑满可用区；⛔ 不给整个 drawer 加 overflow。 */
+.file-view-body.html-preview-body,
+.file-view-body.binary-preview-body {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+/* 替换元素默认 display:inline（含 300×150 默认尺寸）⇒ block + flex 撑满，min-* 防 min-content 撑破 */
+.file-view-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  display: block;
+  background: #fff;
+}
+/* pdf.js / docx-preview / Univer 的根容器在 binary body 下同样吃满剩余高度 */
+.file-view-body.binary-preview-body > .pdf-preview,
+.file-view-body.binary-preview-body > .rp-docx,
+.file-view-body.binary-preview-body > .excel-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.file-view-img {
+  display: block;
+  align-self: center;
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.file-view-video {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 100%;
+  margin: auto;
+  object-fit: contain;
+  background: #000;
+}
+.file-view-audio { display: block; width: 100%; margin: auto; }
 /* FileViewModal docx 预览（docx-preview 渲染容器） */
 .fvm-docx { position: relative; flex: 1; min-height: 0; background: #fff; }
 .fvm-docx-body { position: absolute; inset: 0; overflow: auto; padding: 16px; }
@@ -14498,8 +14545,8 @@ html {
    ================================================================== */
 
 /* ---- 三栏全高：顶栏不再占一行（window controls 浮在左栏上方） ---- */
-/* 右栏自 2026-10-28 改为**默认收起的抽屉**（absolute + transform，宽 384px）⇒ 网格里恒为
-   「左栏 + 中栏」两列，右栏不占列宽。`right-collapsed` 历史类在抽屉形态下不再改变列宽。 */
+/* 右栏自 2026-12-07 统一为 grid 第三列（默认宽 368px，可拖拽）；收起时列宽 0，
+   展开时占列压缩中栏。 */
 .app.workspace-surface {
   /* 新工作区布局（与业务场景无关）：左栏 280px；:root 的 260px 供旧布局继续使用。 */
   --left-w: 280px;
@@ -14510,17 +14557,18 @@ html {
      ④ 全屏 + 两侧栏都收起：1120
      任何档位最窄 550（宽度公式里的 clamp 下限）。 */
   --content-w: 787px;
-  /* 右侧抽屉**不占列**：中间栏不被压缩，抽屉以 absolute 覆盖层从右侧滑出 */
+  /* 右栏统一为 grid 第三列（2026-12-07）：收起时列宽 0，展开时 = --right-drawer-w。
+     不再有「absolute 抽屉 + ArtifactDock 第二列」两套并存的布局。 */
   --right-col: 0px;
   position: relative;
   grid-template-rows: minmax(0, 1fr);
   grid-template-columns: var(--left-w, 280px) 1fr var(--right-col);
-  grid-template-areas: "left center";
+  grid-template-areas: "left center right";
 }
 
 .app.workspace-surface.work-surface {
-  grid-template-columns: var(--left-w, 280px) 1fr;
-  grid-template-areas: "left center";
+  grid-template-columns: var(--left-w, 280px) 1fr var(--right-col);
+  grid-template-areas: "left center right";
 }
 
 /* 收起态：左栏**完全隐藏**（0 宽），展开入口移到顶栏红绿灯右侧（`.topbar-side-toggle`）。
@@ -14534,8 +14582,8 @@ html {
    ⚠️ 曾短暂改成 absolute 覆盖（不压缩），用户实测「会覆盖」⇒ 恢复占列。
    内容列宽度按 `--content-w` 随中栏可用宽度收缩，仍保持左右居中。 */
 .app.workspace-surface.right-drawer-open {
-  --right-col: var(--right-drawer-w, 384px);
-  /* [2026-11-24 用户实测「右栏偶尔挡住输入框」] 与 .artifact-dock-open 同一类根因：
+  --right-col: var(--right-drawer-w, 368px);
+  /* [2026-11-24 用户实测「右栏偶尔挡住输入框」] 右栏占列后的同一类根因：
      抽屉占列后中栏被压窄，但正文/输入框的 clamp 只按下限 --content-min(575px) 撑宽
      ⇒ 内容比列还宽 → 被 .center 的 overflow:hidden 裁掉，看起来就像「侧栏盖住了输入框」。
      窗口越窄越容易出现，所以是「偶尔」。停靠抽屉时把下限降到 320px，让内容随列宽重排。 */
@@ -14544,40 +14592,19 @@ html {
 .app.workspace-surface.right-drawer-open.left-collapsed { grid-template-columns: 0 1fr var(--right-col); }
 
 /* ══════════════════════════════════════════════════════════════════
-   产物独立侧栏（ArtifactDock · 2026-11-02 用户裁定「新增面板」）
-   WHY 独立于 RightPanel 抽屉：抽屉是 7 个 tab 的导航器，产物只是其中一格；
-   而「产物自动打开」要的是单个产物的沉浸预览。两者并存、互不干扰。
-   ⚠️ 本面板**参与 grid 列宽**（不是 absolute 覆盖）⇒ 中栏真正变窄，不遮挡输入框。
+   产物面板（ArtifactDock）
+   [2026-12-07 右栏统一] 不再是独立 grid 列：作为统一右栏 `artifact:<id>` 标签页的
+   嵌入内容渲染（embedded），列宽由 --right-col 统一控制。三态/保存/列表/全屏能力保留。
    ══════════════════════════════════════════════════════════════════ */
-
-/* 打开时把第三列设成面板宽度（覆盖抽屉的 --right-col：产物面板优先占位） */
-/* ⚠️⚠️ [2026-11-02 实测「中间直接消失」的根因] 基础规则的 `grid-template-areas` 只有
-   `"left center"` **两列**（第三列平时宽度为 0，抽屉是 absolute 定位不参与网格）。
-   而 `.artifact-dock { grid-area: right; }` 需要一个**名为 right 的区域** ——
-   区域不存在时该元素会被丢进隐式网格，整张网格列数被重新解释 ⇒ 中栏被挤没。
-   故打开态必须把 areas 显式扩成三列。 */
-.app.workspace-surface.artifact-dock-open {
-  --right-col: var(--artifact-dock-w, 460px);
-  /* [2026-11-20 用户实测「产物默认打开会覆盖当前对话内容」]
-     产物面板本身占网格列（不覆盖），但中栏内容列（正文/输入框）有 `--content-min: 575px`
-     的 clamp 下限 ⇒ 面板一宽、中栏被压到 < 639px 时，内容比列还宽 → 被 `.center` 的
-     overflow:hidden 裁掉，看起来就像「面板把对话盖住了」。
-     ⇒ 停靠产物时把下限降到 320px：对话真正随列宽重排（变窄但完整可见），而不是被裁。 */
-  --content-min: 320px;
-  grid-template-areas: "left center right";
-}
-.app.workspace-surface.artifact-dock-open.left-collapsed {
-  grid-template-columns: 0 1fr var(--right-col);
-  grid-template-areas: "left center right";
-}
-/* work-surface（左栏 + 中栏 两列布局）同样要显式扩列，否则产物面板无区域可放 */
-.app.workspace-surface.artifact-dock-open.work-surface {
-  grid-template-columns: var(--left-w, 280px) 1fr var(--right-col);
-  grid-template-areas: "left center right";
-}
-.app.workspace-surface.artifact-dock-open.work-surface.left-collapsed {
-  grid-template-columns: 0 1fr var(--right-col);
-  grid-template-areas: "left center right";
+.artifact-dock.embedded {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1;
+  border-left: 0;
+  box-shadow: none;
+  background: transparent;
+  z-index: auto;
 }
 
 .artifact-dock {
@@ -14814,8 +14841,8 @@ html {
    ⚠️ 右栏自 2026-10-28 改成抽屉后，`right-collapsed` 这个类**再也不会被加上**
    （App.tsx 里 `rightCollapsed` 恒 false，只有 `right-drawer-open` 在动）⇒
    原先用 `.left-collapsed.right-collapsed` 判断等于永不命中，宽度一直停在 787。
-   真实判据 = 左栏收起 ∧ 右栏抽屉没打开 ∧ 产物停靠栏没打开。 */
-.app.workspace-surface.left-collapsed:not(.right-drawer-open):not(.artifact-dock-open) {
+   真实判据 = 左栏收起 ∧ 右栏抽屉没打开（产物已并入统一右栏，不再有独立 dock 类）。 */
+.app.workspace-surface.left-collapsed:not(.right-drawer-open) {
   --content-w: 962px;
 }
 
@@ -14826,7 +14853,7 @@ html {
     --content-w: 962px;
     --content-min: 787px;
   }
-  .app.workspace-surface.left-collapsed:not(.right-drawer-open):not(.artifact-dock-open) {
+  .app.workspace-surface.left-collapsed:not(.right-drawer-open) {
     --content-w: 1120px;
   }
 }
@@ -15546,15 +15573,16 @@ html {
    仍走原有图标轨形态，逐字节不变。
    ================================================================== */
 
-/* 抽屉容器：absolute 贴右缘，translateX 开合，不参与网格列宽 */
+/* 统一右栏容器：作为 grid 第三列（grid-area: right）占位；开合由列宽 + visibility 控制 */
 .app.workspace-surface .right.right-drawer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: var(--right-drawer-w, 384px);
-  max-width: calc(100% - 64px);
-  grid-area: auto;
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  width: 100%;
+  max-width: none;
+  grid-area: right;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   background: rgba(250, 250, 252, 0.97);
@@ -15562,15 +15590,10 @@ html {
   -webkit-backdrop-filter: blur(30px) saturate(180%);
   border-left: 1px solid var(--hairline, #eceef2);
   border-radius: 0;
-  box-shadow: -14px 0 44px rgba(0, 0, 0, 0.10);
-  transform: translateX(102%);
-  transition: transform 0.26s var(--ease, ease), visibility 0s linear 0.26s,
-              box-shadow 0.26s var(--ease, ease);
-  visibility: hidden;
-  /* [2026-11-01 用户实测] 收起态曾保留 `box-shadow: -14px 0 44px` —— 抽屉本体滑出屏外了，
-     但那道 14px/44px 的投影仍落在屏幕内，看起来就是「右侧凭空一块毛玻璃影」。
-     收起态把阴影一并去掉（展开时由 .open 恢复），跟随同一条 0.26s 曲线淡出。 */
   box-shadow: none;
+  transform: none;
+  transition: visibility 0s linear 0.26s;
+  visibility: hidden;
   z-index: 24;
   overflow: hidden;
 }
@@ -15622,10 +15645,32 @@ html {
 .async-stop-all-row .stop-all:focus-visible { outline: 2px solid rgba(217, 44, 32, .4); outline-offset: 1px; }
 
 .app.workspace-surface .right.right-drawer.open {
-  transform: translateX(0);
+  transform: none;
   visibility: visible;
-  box-shadow: -14px 0 44px rgba(0, 0, 0, 0.10);
-  transition: transform 0.26s var(--ease, ease), box-shadow 0.26s var(--ease, ease);
+  box-shadow: none;
+  transition: visibility 0s linear 0s;
+}
+
+/* [2026-12-07 全屏修复] 上面的统一右栏基础态以更高 specificity + 更晚顺序覆盖了
+   13975 的 `.right.right-fullscreen`（position/width/grid-area/z-index 全部被改写），
+   导致点「全屏面板」只变图标、不铺满。这里在基础态之后用同等 specificity 复位；
+   z-index 取 100（低于 .fm-backdrop 的 110），保证全屏内的脏稿确认弹窗仍在最上层。 */
+.app.workspace-surface .right.right-drawer.open.right-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  min-width: 0;
+  grid-area: auto;
+  transform: none;
+  visibility: visible;
+  border-left: 0;
+  border-radius: 0;
+  background: var(--canvas, #fff);
+  box-shadow: none;
+  overflow: hidden;
+  z-index: 100;
 }
 
 /* 关闭态滑出屏外：不拦截点击（屏外也本就点不到，双保险） */
@@ -15640,8 +15685,22 @@ html {
   gap: 1px;
   padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--hairline, #eceef2);
-  overflow: hidden;
+  /* 标签横向滚动交给 .right-tabs-scroll；本行不裁剪，否则 + / 全屏 / 关闭会被裁掉。 */
+  overflow: visible;
 }
+
+.app.workspace-surface .right-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.app.workspace-surface .right-tabs-scroll::-webkit-scrollbar { height: 4px; }
+.app.workspace-surface .right-tabs-scroll::-webkit-scrollbar-thumb { background: rgba(120, 120, 128, 0.28); border-radius: 2px; }
 
 .app.workspace-surface .right-drawer-tabs .rtab {
   border: none;
@@ -15698,6 +15757,174 @@ html {
 .app.workspace-surface .right-drawer-tabs .right-close:hover { background: var(--surface-3, #f6f8fb); color: var(--ink, #1d1d1f); }
 
 .app.workspace-surface .right-drawer-tabs .right-close svg { width: 13px; height: 13px; }
+
+/* ---- 统一右栏（2026-12-07）：标签关闭、+ guide、动作区 ---- */
+.app.workspace-surface .right-drawer-tabs .rtab { max-width: 150px; overflow: hidden; }
+.app.workspace-surface .right-drawer-tabs .rtab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app.workspace-surface .right-drawer-tabs .rtab-x {
+  margin-left: 4px; width: 14px; height: 14px; line-height: 12px;
+  text-align: center; border-radius: 50%; color: var(--ink-faint, #9aa3b2); font-size: 12px;
+}
+.app.workspace-surface .right-drawer-tabs .rtab-x:hover { background: var(--surface-2, #eff2f8); color: var(--ink, #1d1d1f); }
+.app.workspace-surface .right-drawer-tabs .rtab-plus { font-size: 16px; padding: 2px 9px; }
+.app.workspace-surface .right-tabs-actions { margin-left: auto; display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+.app.workspace-surface .right-tab-act {
+  width: 27px; height: 27px; border: none; border-radius: 50%;
+  background: transparent; color: var(--ink-subtle, #5f6875);
+  display: grid; place-items: center; cursor: pointer;
+}
+.app.workspace-surface .right-tab-act:hover { background: var(--surface-2, #eff2f8); color: var(--ink, #1d1d1f); }
+.app.workspace-surface .right-tab-act svg { width: 14px; height: 14px; }
+
+/* + 打开的新标签页：现代设置页样式（标题/说明 + 本地筛选 + 分组行），单列自适应窄栏 */
+.app.workspace-surface .guide-page { display: flex; flex-direction: column; gap: 14px; padding: 2px 0 8px; min-width: 0; }
+.app.workspace-surface .guide-head { display: flex; flex-direction: column; gap: 3px; }
+.app.workspace-surface .guide-title { font-size: 16px; font-weight: 600; color: var(--ink, #1d1d1f); }
+.app.workspace-surface .guide-sub { font-size: 12px; line-height: 1.5; color: var(--ink-faint, #9aa3b2); }
+.app.workspace-surface .guide-search {
+  display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 10px;
+  border: 1px solid var(--hairline-strong, #e2e2e2); border-radius: 9px;
+  background: var(--canvas, #fff); color: var(--ink-faint, #9aa3b2);
+}
+.app.workspace-surface .guide-search:focus-within { border-color: var(--accent, #0f5fd4); }
+.app.workspace-surface .guide-search-input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  font-family: inherit; font-size: 12.5px; color: var(--ink, #1d1d1f);
+}
+.app.workspace-surface .guide-search-clear {
+  width: 18px; height: 18px; flex: 0 0 auto; border: none; border-radius: 50%;
+  background: transparent; color: var(--ink-faint, #9aa3b2); font-size: 13px; line-height: 1; cursor: pointer;
+}
+.app.workspace-surface .guide-search-clear:hover { background: var(--surface-2, #eff2f8); color: var(--ink, #1d1d1f); }
+.app.workspace-surface .guide-group { display: flex; flex-direction: column; gap: 2px; }
+.app.workspace-surface .guide-group-title {
+  padding: 0 4px 3px; font-size: 11px; font-weight: 500; color: var(--ink-faint, #9aa3b2);
+}
+.app.workspace-surface .guide-row {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0;
+  padding: 8px 9px; border: none; border-radius: 9px; background: transparent;
+  text-align: left; cursor: pointer; font-family: inherit;
+}
+.app.workspace-surface .guide-row:hover { background: var(--surface-2, #eff2f8); }
+.app.workspace-surface .guide-row-ico {
+  width: 28px; height: 28px; flex: 0 0 auto; display: grid; place-items: center;
+  border-radius: 7px; background: var(--surface-2, #eff2f8); color: var(--ink-subtle, #5f6875);
+}
+.app.workspace-surface .guide-row-ico svg { width: 15px; height: 15px; }
+.app.workspace-surface .guide-row-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.app.workspace-surface .guide-row-name { font-size: 13px; color: var(--ink, #1d1d1f); }
+.app.workspace-surface .guide-row-desc {
+  font-size: 11.5px; color: var(--ink-faint, #9aa3b2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.app.workspace-surface .guide-empty { padding: 18px 4px; font-size: 12px; color: var(--ink-faint, #9aa3b2); }
+
+/* 嵌入标签页（产物/文件）铺满右栏，避免重复 padding */
+.app.workspace-surface .right-drawer-body.fill-body { padding: 0; overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+.file-view-modal.embedded { width: 100%; height: 100%; max-height: none; border-radius: 0; box-shadow: none; }
+.artifact-dock.embedded .ad-modes { padding-left: 12px; padding-right: 12px; }
+
+/* 概览（2026-12-07 按已认可 V2 index.html:1499-1516 / CSS:394-415）
+   外框 12px + 本块 6/4 = V2 的 18/16/22；信息不足的字段一律省略，不造状态/计数。 */
+.right-overview { display: flex; flex-direction: column; gap: 15px; padding: 6px 4px 4px; }
+.right-overview .ro-project { display: flex; flex-direction: column; }
+.right-overview .ro-eyebrow { font-size: 10px; letter-spacing: .45px; color: var(--ink-tertiary, #8a93a2); }
+.right-overview .ro-title {
+  display: flex; align-items: center; gap: 8px; margin-top: 3px;
+  font-size: 16px; font-weight: 600; letter-spacing: -.2px; color: var(--ink, #1d1d1f);
+}
+.right-overview .ro-status {
+  display: inline-flex; align-items: center; height: 19px; padding: 0 7px;
+  border-radius: var(--r-pill, 9999px); background: var(--success-soft, rgba(93, 184, 114, .12));
+  color: var(--success-dark, #2D6E3D); font-size: 10px; font-weight: 550; letter-spacing: 0;
+}
+.right-overview .ro-sub { margin-top: 2px; font-size: 11.5px; color: var(--ink-tertiary, #8a93a2); }
+.right-overview .ro-stat { font-size: 11.5px; color: var(--ink-subtle, #5f6875); }
+.right-overview .ro-stat b { font-weight: 600; color: var(--ink-muted, #2c3440); }
+.right-overview .ro-empty {
+  display: flex; align-items: flex-start; gap: 10px; padding: 13px 0;
+  border-top: 1px solid var(--hairline, #eceef2); border-bottom: 1px solid var(--hairline, #eceef2);
+}
+.right-overview .ro-empty-ico {
+  width: 26px; height: 26px; border-radius: 8px; background: var(--surface-2, #eff2f8);
+  color: var(--ink-tertiary, #8a93a2); display: grid; place-items: center; flex: 0 0 auto;
+}
+.right-overview .ro-empty b { display: block; font-size: 12px; font-weight: 550; color: var(--ink-muted, #2c3440); }
+.right-overview .ro-empty span { display: block; margin-top: 2px; font-size: 11px; line-height: 1.6; color: var(--ink-tertiary, #8a93a2); }
+.right-overview .ro-quiet-link {
+  display: flex; align-items: center; gap: 5px; width: fit-content; padding: 2px 0;
+  border: 0; background: transparent; font-family: inherit; font-size: 11.5px;
+  color: var(--ink-subtle, #5f6875); cursor: pointer;
+}
+.right-overview .ro-quiet-link:hover { color: var(--accent, #0f5fd4); }
+.right-overview .ro-quiet-link svg { color: var(--ink-faint, #9aa3b2); }
+.right-overview .ro-recent { display: flex; flex-direction: column; gap: 2px; }
+.right-overview .ro-recent-row {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 6px;
+  border: 0; border-radius: 8px; background: transparent; text-align: left;
+  color: var(--ink-muted, #2c3440); font-family: inherit; cursor: pointer;
+}
+.right-overview .ro-recent-row:hover { background: var(--surface-2, #eff2f8); }
+.right-overview .ro-recent-row .ro-recent-ico {
+  width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 auto;
+}
+.right-overview .ro-recent-main { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.right-overview .ro-recent-main b {
+  font-size: 11.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.right-overview .ro-recent-main span { font-size: 10px; color: var(--ink-tertiary, #8a93a2); }
+.right-overview .ro-recent-kind { font-size: 10px; color: var(--ink-faint, #9aa3b2); flex: 0 0 auto; }
+
+/* 概览 / 项目文件共用小视图下拉（V2 .view-btn / .menu；不占顶部标签条） */
+.rp-view-switch { position: relative; margin: 0 0 2px; }
+.rp-view-btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px;
+  border-radius: 7px; font-size: 11.5px; color: var(--ink-muted, #2c3440);
+  cursor: pointer; list-style: none; user-select: none;
+}
+.rp-view-btn::-webkit-details-marker { display: none; }
+.rp-view-btn:hover, .rp-view-switch[open] .rp-view-btn { background: var(--surface-2, #eff2f8); }
+.rp-view-menu {
+  position: absolute; top: 30px; left: 0; z-index: 20; width: 220px; padding: 4px;
+  border: 1px solid var(--hairline, #eceef2); border-radius: 10px;
+  background: var(--canvas, #fff); box-shadow: 0 8px 22px rgba(0, 0, 0, .12);
+}
+.rp-view-menu button {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px;
+  border: 0; border-radius: 7px; background: transparent; text-align: left;
+  font-family: inherit; cursor: pointer;
+}
+.rp-view-menu button:hover { background: var(--surface-2, #eff2f8); }
+.rp-view-ico { display: inline-flex; color: var(--ink-tertiary, #8a93a2); flex: 0 0 auto; }
+.rp-view-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.rp-view-main b { font-size: 12px; font-weight: 550; color: var(--ink, #1d1d1f); }
+.rp-view-main small { font-size: 10.5px; color: var(--ink-tertiary, #8a93a2); }
+.rp-view-check { color: var(--accent, #0f5fd4); font-size: 12px; }
+
+/* 内置浏览器标签页 */
+/* 浏览器标签常驻挂载、非激活 hidden：切走再回来 iframe 不重载（会话切换由 key 重挂）。 */
+.right-browser-holder { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.right-browser-holder[hidden] { display: none; }
+.browse-tab { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; }
+.browse-bar { display: flex; gap: 6px; flex: 0 0 auto; }
+.browse-input {
+  flex: 1; min-width: 0; height: 30px; padding: 0 10px;
+  border: 1px solid var(--hairline-strong, #e2e2e2); border-radius: 8px;
+  background: var(--canvas, #fff); color: var(--ink, #1d1d1f); font-size: 12.5px;
+}
+.browse-btn {
+  height: 30px; padding: 0 12px; border: none; border-radius: 8px;
+  background: var(--accent, #0f5fd4); color: #fff; font-size: 12.5px; cursor: pointer;
+}
+.browse-btn.ghost { background: var(--surface-2, #eff2f8); color: var(--ink-subtle, #5f6875); }
+.browse-btn:disabled { opacity: 0.5; cursor: default; }
+.browse-error { font-size: 12px; color: var(--error-dark, #c03439); }
+.browse-frame { flex: 1; min-height: 0; width: 100%; border: 1px solid var(--hairline, #eceef2); border-radius: 8px; background: #fff; }
+.browse-note { flex: 0 0 auto; font-size: 11px; color: var(--ink-faint, #9aa3b2); line-height: 1.5; }
+.browse-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--ink-faint, #9aa3b2); }
+.browse-empty-title { font-size: 13px; color: var(--ink-subtle, #5f6875); }
+.browse-empty-desc { font-size: 12px; }
 
 /* 抽屉内容区 */
 .app.workspace-surface .right-drawer-body {
@@ -16256,6 +16483,1193 @@ html {
 .app.workspace-surface .right.right-drawer .run-more:hover {
   background: var(--surface-3, #f6f8fb);
   color: var(--ink);
+}
+
+/* ===== 运行 tab：友好版（2026-12-07 · 单列 · 磨玻璃） =====
+   设计真源 D:/tmp/nexusai-run-tab-friendly-design/index.html。
+   只作用于 .right.right-drawer 内的 .run-*；368/760 均纵向单列；
+   保留 @supports 实底 fallback 与深色规则。 */
+.app.workspace-surface .right.right-drawer .run-tab {
+  container: run-tab / inline-size;
+  box-sizing: border-box;
+  min-width: 0;
+  /* 外层玻璃面板：对齐批准设计 .panel（24px 圆角 + 白描边 + 浅渐变 + 柔影 + blur）。
+     圆角靠 body 的 12px 留白与面板内边距呈现，不裁切内部卡片。 */
+  padding: 22px 20px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 24px;
+  background: linear-gradient(180deg, rgba(252, 253, 255, 0.82), rgba(248, 250, 253, 0.66));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 2px 6px rgba(15, 23, 42, 0.04),
+    0 34px 80px -46px rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(26px) saturate(1.25);
+  -webkit-backdrop-filter: blur(26px) saturate(1.25);
+}
+
+/* ---- 页头：运行 + 真实计数 ---- */
+.app.workspace-surface .right.right-drawer .run-tab-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  margin: 0 0 14px;
+}
+
+.app.workspace-surface .right.right-drawer .run-tab-head-main {
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-tab-heading {
+  margin: 0 0 3px;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+  color: var(--ink);
+}
+
+.app.workspace-surface .right.right-drawer .run-tab-hint {
+  margin: 0;
+  max-width: 40ch;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-faint);
+}
+
+.app.workspace-surface .right.right-drawer .run-tab-head-side {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  padding-top: 1px;
+}
+
+.app.workspace-surface .right.right-drawer .run-tab-counts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.app.workspace-surface .right.right-drawer .run-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .run-count.running {
+  background: rgba(15, 95, 212, 0.10);
+  color: #0f5fd4;
+}
+
+.app.workspace-surface .right.right-drawer .run-count.ended {
+  background: rgba(120, 120, 128, 0.085);
+  color: var(--ink-tertiary);
+}
+
+.app.workspace-surface .right.right-drawer .run-count-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 3px rgba(15, 95, 212, 0.12);
+}
+
+.app.workspace-surface .right.right-drawer .run-stop-all {
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(198, 69, 69, 0.18);
+  border-radius: 999px;
+  background: transparent;
+  color: #a94444;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.app.workspace-surface .right.right-drawer .run-stop-all:hover {
+  background: rgba(198, 69, 69, 0.07);
+  border-color: rgba(198, 69, 69, 0.30);
+}
+
+/* ---- 筛选：进行中 / 全部 / 已结束 ---- */
+.app.workspace-surface .right.right-drawer .run-filter {
+  display: flex;
+  gap: 3px;
+  min-width: 0;
+  padding: 3px;
+  margin: 0 0 16px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.app.workspace-surface .right.right-drawer .run-filter-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-subtle);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+
+.app.workspace-surface .right.right-drawer .run-filter-btn span {
+  color: var(--ink-faint);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .run-filter-btn:hover {
+  color: var(--ink);
+}
+
+.app.workspace-surface .right.right-drawer .run-filter-btn[aria-pressed="true"] {
+  border-color: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.10), 0 0 0 1px rgba(15, 95, 212, 0.10);
+}
+
+.app.workspace-surface .right.right-drawer .run-filter-btn[aria-pressed="true"] span {
+  color: #0f5fd4;
+}
+
+.app.workspace-surface .right.right-drawer .run-filter-btn:focus-visible,
+.app.workspace-surface .right.right-drawer .run-action:focus-visible,
+.app.workspace-surface .right.right-drawer .run-ended-action:focus-visible,
+.app.workspace-surface .right.right-drawer .run-ended-more:focus-visible,
+.app.workspace-surface .right.right-drawer .run-schedule-add:focus-visible,
+.app.workspace-surface .right.right-drawer .run-schedule-summary:focus-visible,
+.app.workspace-surface .right.right-drawer .run-stop-all:focus-visible {
+  outline: 2px solid rgba(15, 95, 212, 0.55);
+  outline-offset: 2px;
+}
+
+/* ---- 区块标题 ---- */
+.app.workspace-surface .right.right-drawer .run-active-block,
+.app.workspace-surface .right.right-drawer .run-ended-block {
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  margin: 0 2px 9px;
+}
+
+.app.workspace-surface .right.right-drawer .run-sec-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--ink-subtle);
+}
+
+.app.workspace-surface .right.right-drawer .run-sec-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2da96b;
+  box-shadow: 0 0 0 3px rgba(45, 169, 107, 0.14);
+  animation: run-pulse 2.2s ease-in-out infinite;
+}
+
+/* ---- 活跃卡：首张视觉突出 + 同时进行轻量卡 ---- */
+.app.workspace-surface .right.right-drawer .run-card {
+  position: relative;
+  min-width: 0;
+  padding: 12px 13px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  border-radius: 15px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.66), rgba(255, 255, 255, 0.46));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.82) inset,
+    0 1px 3px rgba(15, 23, 42, 0.03),
+    0 14px 30px -26px rgba(15, 23, 42, 0.30);
+  backdrop-filter: blur(12px) saturate(1.16);
+  -webkit-backdrop-filter: blur(12px) saturate(1.16);
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+
+.app.workspace-surface .right.right-drawer .run-card:hover,
+.app.workspace-surface .right.right-drawer .run-card:focus-within {
+  border-color: rgba(255, 255, 255, 0.96);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.88) inset,
+    0 2px 5px rgba(15, 23, 42, 0.04),
+    0 18px 36px -28px rgba(15, 23, 42, 0.34);
+}
+
+.app.workspace-surface .right.right-drawer .run-card.focus {
+  padding: 14px 14px 12px;
+  border-color: rgba(255, 255, 255, 0.88);
+  border-radius: 18px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0.64));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.92) inset,
+    0 2px 5px rgba(15, 23, 42, 0.045),
+    0 20px 44px -30px rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  overflow: hidden;
+}
+
+.app.workspace-surface .right.right-drawer .run-card.focus::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: linear-gradient(90deg, #0f5fd4, rgba(45, 169, 107, 0.72), transparent 90%);
+  opacity: 0.72;
+}
+
+.app.workspace-surface .right.right-drawer .run-card.expanded {
+  border-color: rgba(15, 95, 212, 0.28);
+  box-shadow: 0 0 0 2px rgba(15, 95, 212, 0.08), 0 14px 30px -20px rgba(15, 23, 42, 0.26);
+}
+
+.app.workspace-surface .right.right-drawer .run-also-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 14px 2px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-faint);
+}
+
+.app.workspace-surface .right.right-drawer .run-also-head::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.app.workspace-surface .right.right-drawer .run-active-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+/* ---- 卡片内部 ---- */
+.app.workspace-surface .right.right-drawer .run-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-type-icon,
+.app.workspace-surface .right.right-drawer .run-schedule-ico {
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: rgba(120, 120, 128, 0.08);
+  color: var(--ink-tertiary);
+}
+
+.app.workspace-surface .right.right-drawer .run-type-icon {
+  width: 29px;
+  height: 29px;
+  border-radius: 9px;
+}
+
+.app.workspace-surface .right.right-drawer .run-card.focus .run-type-icon {
+  width: 30px;
+  height: 30px;
+}
+
+.app.workspace-surface .right.right-drawer .run-type-icon svg { width: 15px; height: 15px; }
+.app.workspace-surface .right.right-drawer .run-type-icon.subagent { background: rgba(15, 95, 212, 0.09); color: #0f5fd4; }
+.app.workspace-surface .right.right-drawer .run-type-icon.workflow { background: rgba(124, 77, 255, 0.10); color: #6b4ad6; }
+.app.workspace-surface .right.right-drawer .run-type-icon.async { background: rgba(255, 149, 0, 0.11); color: #b26b00; }
+
+.app.workspace-surface .right.right-drawer .run-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-card.focus .run-card-title {
+  font-size: 14.5px;
+}
+
+.app.workspace-surface .right.right-drawer .run-card-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-type-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.08);
+  color: var(--ink-tertiary);
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-status::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.app.workspace-surface .right.right-drawer .run-status.running { color: #0b58c7; background: rgba(15, 95, 212, 0.10); }
+.app.workspace-surface .right.right-drawer .run-status.pending { color: #9a4d08; background: rgba(255, 149, 0, 0.12); }
+.app.workspace-surface .right.right-drawer .run-status.completed { color: #2d6e3d; background: rgba(45, 110, 61, 0.10); }
+.app.workspace-surface .right.right-drawer .run-status.failed { color: #b02d33; background: rgba(198, 69, 69, 0.10); }
+.app.workspace-surface .right.right-drawer .run-status.stopped { color: #5b6472; background: rgba(91, 100, 114, 0.10); }
+.app.workspace-surface .right.right-drawer .run-status.incomplete { color: #9a4d08; background: rgba(255, 149, 0, 0.10); }
+.app.workspace-surface .right.right-drawer .run-status.unknown { color: var(--ink-tertiary); background: rgba(120, 120, 128, 0.08); }
+
+.app.workspace-surface .right.right-drawer .run-status.running::before {
+  animation: run-pulse 1.8s ease-in-out infinite;
+}
+
+.app.workspace-surface .right.right-drawer .run-duration {
+  flex: none;
+  margin-left: auto;
+  padding-top: 2px;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .run-now-action {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 11px;
+  border: 1px solid rgba(15, 95, 212, 0.08);
+  border-radius: 12px;
+  background: rgba(15, 95, 212, 0.055);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.app.workspace-surface .right.right-drawer .run-card:not(.focus) .run-now-action {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-color: rgba(60, 60, 67, 0.06);
+  background: transparent;
+  font-size: 11px;
+}
+
+.app.workspace-surface .right.right-drawer .run-spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 2px;
+  border: 1.6px solid rgba(15, 95, 212, 0.22);
+  border-top-color: #0f5fd4;
+  border-radius: 50%;
+  animation: run-spin 1s linear infinite;
+}
+
+.app.workspace-surface .right.right-drawer .run-card:not(.focus) .run-spinner {
+  width: 11px;
+  height: 11px;
+}
+
+.app.workspace-surface .right.right-drawer .run-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-meta-item {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(120, 120, 128, 0.07);
+  color: var(--ink-tertiary);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.app.workspace-surface .right.right-drawer .run-action {
+  height: 25px;
+  padding: 0 10px;
+  border: 1px solid rgba(60, 60, 67, 0.12);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.42);
+  color: var(--ink-subtle);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.13s var(--ease), border-color 0.13s var(--ease), color 0.13s var(--ease);
+}
+
+.app.workspace-surface .right.right-drawer .run-action-conversation,
+.app.workspace-surface .right.right-drawer .run-action-detail {
+  border-color: rgba(15, 95, 212, 0.16);
+  background: rgba(255, 255, 255, 0.72);
+  color: #0f5fd4;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .run-action:hover {
+  background: var(--surface-1);
+  border-color: rgba(60, 60, 67, 0.20);
+  color: var(--ink);
+}
+
+.app.workspace-surface .right.right-drawer .run-action-conversation:hover,
+.app.workspace-surface .right.right-drawer .run-action-detail:hover {
+  background: rgba(15, 95, 212, 0.08);
+  border-color: rgba(15, 95, 212, 0.30);
+  color: #0f5fd4;
+}
+
+.app.workspace-surface .right.right-drawer .run-action-stop {
+  margin-left: auto;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-tertiary);
+  font-size: 11px;
+  box-shadow: none;
+}
+
+.app.workspace-surface .right.right-drawer .run-action-stop:hover {
+  background: rgba(198, 69, 69, 0.08);
+  color: #b02d33;
+}
+
+/* ---- 空态 ---- */
+.app.workspace-surface .right.right-drawer .run-empty-active {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 13px 14px;
+  border: 1px dashed rgba(15, 23, 42, 0.13);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.36);
+}
+
+.app.workspace-surface .right.right-drawer .run-empty-ico {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: rgba(45, 169, 107, 0.10);
+  color: #2d6e3d;
+}
+
+.app.workspace-surface .right.right-drawer .run-empty-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.app.workspace-surface .right.right-drawer .run-empty-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-faint);
+}
+
+/* ---- 最近结束：每条独立轻玻璃卡 ---- */
+.app.workspace-surface .right.right-drawer .run-ended-block {
+  margin-top: 20px;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-wrap {
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card {
+  position: relative;
+  min-width: 0;
+  padding: 11px 12px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.44));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.82) inset,
+    0 1px 3px rgba(15, 23, 42, 0.03),
+    0 14px 30px -26px rgba(15, 23, 42, 0.30);
+  backdrop-filter: blur(12px) saturate(1.14);
+  -webkit-backdrop-filter: blur(12px) saturate(1.14);
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card:hover,
+.app.workspace-surface .right.right-drawer .run-ended-card:focus-within {
+  border-color: rgba(255, 255, 255, 0.96);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.88) inset,
+    0 2px 5px rgba(15, 23, 42, 0.04),
+    0 18px 36px -28px rgba(15, 23, 42, 0.34);
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card.failed {
+  background:
+    linear-gradient(90deg, rgba(198, 69, 69, 0.055), transparent 62%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.44));
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card .run-type-icon {
+  width: 25px;
+  height: 25px;
+  border-radius: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card .run-type-icon svg { width: 13px; height: 13px; }
+.app.workspace-surface .right.right-drawer .run-ended-card.failed .run-type-icon { background: rgba(198, 69, 69, 0.10); color: #b02d33; }
+
+.app.workspace-surface .right.right-drawer .run-ended-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.36;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 3px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  line-height: 1.3;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-dur {
+  flex: none;
+  padding-top: 1px;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-tertiary);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-action:hover {
+  background: rgba(15, 95, 212, 0.07);
+  color: #0f5fd4;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-more {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px dashed rgba(15, 23, 42, 0.12);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.34);
+  color: var(--ink-subtle);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease);
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-more:hover {
+  border-color: rgba(15, 95, 212, 0.25);
+  background: rgba(255, 255, 255, 0.6);
+  color: #0f5fd4;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+/* ---- Workflow 原位展开（沿用既有结构，不新造弹层） ---- */
+.app.workspace-surface .right.right-drawer .run-workflow-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(60, 60, 67, 0.08);
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-ended-card .run-workflow-detail {
+  margin-top: 6px;
+  padding-top: 6px;
+}
+
+.app.workspace-surface .right.right-drawer .run-workflow-phases,
+.app.workspace-surface .right.right-drawer .run-workflow-agents {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.app.workspace-surface .right.right-drawer .run-workflow-agents { margin-top: 6px; }
+
+.app.workspace-surface .right.right-drawer .run-workflow-phase,
+.app.workspace-surface .right.right-drawer .run-workflow-agent {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+
+.app.workspace-surface .right.right-drawer .run-workflow-phase.done { color: #2d6e3d; }
+.app.workspace-surface .right.right-drawer .run-workflow-phase-dot,
+.app.workspace-surface .right.right-drawer .run-workflow-agent-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.app.workspace-surface .right.right-drawer .run-workflow-agent-dot.done { background: #2d6e3d; }
+.app.workspace-surface .right.right-drawer .run-workflow-agent-dot.running { background: #0f5fd4; }
+.app.workspace-surface .right.right-drawer .run-workflow-agent-label { color: var(--ink-subtle); }
+.app.workspace-surface .right.right-drawer .run-workflow-agent-phase { color: var(--ink-faint); }
+.app.workspace-surface .right.right-drawer .run-workflow-agent-count { margin-left: auto; color: var(--ink-faint); }
+.app.workspace-surface .right.right-drawer .run-workflow-return,
+.app.workspace-surface .right.right-drawer .run-workflow-error,
+.app.workspace-surface .right.right-drawer .run-workflow-empty {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-tertiary);
+  overflow-wrap: anywhere;
+}
+.app.workspace-surface .right.right-drawer .run-workflow-error { color: #c03439; }
+
+/* ---- 定时计划：原生 details 默认折叠，仅真实 cadence/lastRun ---- */
+.app.workspace-surface .right.right-drawer .run-schedule {
+  margin-top: 20px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.4);
+  backdrop-filter: blur(10px) saturate(1.12);
+  -webkit-backdrop-filter: blur(10px) saturate(1.12);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-summary::-webkit-details-marker { display: none; }
+
+.app.workspace-surface .right.right-drawer .run-schedule-summary:hover {
+  background: rgba(255, 255, 255, 0.46);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-ico {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: rgba(45, 110, 61, 0.10);
+  color: #2d6e3d;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-ico svg { width: 14px; height: 14px; }
+
+.app.workspace-surface .right.right-drawer .run-schedule-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.2;
+  color: var(--ink-subtle);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-hint {
+  margin-top: 1px;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-count {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.08);
+  color: var(--ink-tertiary);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-chev {
+  flex: none;
+  color: var(--ink-tertiary);
+  transition: transform 0.2s var(--ease);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-chev svg {
+  display: block;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule[open] .run-schedule-chev {
+  transform: rotate(180deg);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-body {
+  padding: 0 12px 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.05);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid rgba(60, 60, 67, 0.10);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-tertiary);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-tools {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 0 2px;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-add:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 2px;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-row + .run-schedule-row {
+  border-top: 1px solid rgba(15, 23, 42, 0.04);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2da96b;
+  box-shadow: 0 0 0 3px rgba(45, 169, 107, 0.10);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-dot.unknown {
+  background: var(--ink-faint);
+  box-shadow: 0 0 0 3px rgba(120, 120, 128, 0.10);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-dot.failed {
+  background: #c03439;
+  box-shadow: 0 0 0 3px rgba(198, 69, 69, 0.10);
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-name {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-sub {
+  display: flex;
+  gap: 4px;
+  margin-top: 1px;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-sub span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app.workspace-surface .right.right-drawer .run-schedule-empty {
+  padding: 8px 2px;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+/* 368 宽度收起结束项时长，把空间留给标题与操作 */
+@container run-tab (max-width: 420px) {
+  .app.workspace-surface .right.right-drawer .run-ended-dur {
+    display: none;
+  }
+}
+
+/* ---- 深色主题 ---- */
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-tab {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(180deg, rgba(44, 51, 64, 0.66), rgba(29, 35, 45, 0.52));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 2px 6px rgba(0, 0, 0, 0.28),
+    0 34px 80px -46px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(26px) saturate(1.2);
+  -webkit-backdrop-filter: blur(26px) saturate(1.2);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-count.running {
+  background: rgba(80, 140, 255, 0.16);
+  color: #8db8ff;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-count.ended,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-schedule-count,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-type-chip,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-meta-item {
+  background: rgba(255, 255, 255, 0.06);
+  color: #aab3c2;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-filter {
+  border-color: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-filter-btn[aria-pressed="true"] {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.12);
+  color: #f3f5f9;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-filter-btn[aria-pressed="true"] span {
+  color: #8db8ff;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-card {
+  border-color: rgba(255, 255, 255, 0.10);
+  background: linear-gradient(180deg, rgba(42, 49, 62, 0.68), rgba(31, 38, 49, 0.54));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 14px 30px -22px rgba(0, 0, 0, 0.55);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-card.focus {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: linear-gradient(180deg, rgba(48, 56, 70, 0.82), rgba(34, 41, 53, 0.66));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.06) inset,
+    0 2px 5px rgba(0, 0, 0, 0.28),
+    0 20px 44px -30px rgba(0, 0, 0, 0.62);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-card:hover,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-card:focus-within {
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.05) inset,
+    0 2px 5px rgba(0, 0, 0, 0.28),
+    0 16px 34px -22px rgba(0, 0, 0, 0.62);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-now-action {
+  border-color: rgba(80, 140, 255, 0.14);
+  background: rgba(80, 140, 255, 0.08);
+  color: #c3cbd8;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-card:not(.focus) .run-now-action {
+  border-color: rgba(255, 255, 255, 0.07);
+  background: transparent;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.running { color: #8db8ff; background: rgba(80, 140, 255, 0.14); }
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.pending,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.incomplete { color: #ffc46b; background: rgba(255, 149, 0, 0.14); }
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.completed { color: #86cf9c; background: rgba(45, 160, 80, 0.14); }
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.failed { color: #ff9b9f; background: rgba(198, 69, 69, 0.16); }
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.stopped { color: #aab3c2; background: rgba(170, 179, 194, 0.12); }
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-status.unknown { color: #aab3c2; background: rgba(255, 255, 255, 0.06); }
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-action {
+  border-color: rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.05);
+  color: #c3cbd8;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-action-conversation,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-action-detail {
+  border-color: rgba(80, 140, 255, 0.20);
+  background: rgba(80, 140, 255, 0.08);
+  color: #8db8ff;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-action-stop {
+  border: 0;
+  background: transparent;
+  color: #aab3c2;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-schedule {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-card {
+  border-color: rgba(255, 255, 255, 0.10);
+  background: linear-gradient(180deg, rgba(42, 49, 62, 0.68), rgba(31, 38, 49, 0.54));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 14px 30px -22px rgba(0, 0, 0, 0.55);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-card:hover,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-card:focus-within {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-card.failed {
+  background:
+    linear-gradient(90deg, rgba(198, 69, 69, 0.12), transparent 62%),
+    linear-gradient(180deg, rgba(42, 49, 62, 0.68), rgba(31, 38, 49, 0.54));
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-empty-active {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-more,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-schedule-add {
+  border-color: rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.04);
+  color: #c3cbd8;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-schedule-summary:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .run-schedule-body {
+  border-top-color: rgba(255, 255, 255, 0.07);
+}
+
+/* ---- 不支持 backdrop-filter 时给实底，避免半透明糊成一片 ---- */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .app.workspace-surface .right.right-drawer .run-tab,
+  .app.workspace-surface .right.right-drawer .run-card,
+  .app.workspace-surface .right.right-drawer .run-card.focus,
+  .app.workspace-surface .right.right-drawer .run-ended-card,
+  .app.workspace-surface .right.right-drawer .run-schedule,
+  .app.workspace-surface .right.right-drawer .run-empty-active {
+    background: var(--surface-1, #fff);
+  }
+
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-tab,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-card,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-card.focus,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-card,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-schedule,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-empty-active {
+    background: var(--surface-1, #1e242e);
+  }
+
+  /* 失败卡在无 blur 时也要实底，保留浅红提示但不再透出背景 */
+  .app.workspace-surface .right.right-drawer .run-ended-card.failed {
+    background:
+      linear-gradient(90deg, rgba(198, 69, 69, 0.055), transparent 62%),
+      var(--surface-1, #fff);
+  }
+
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .run-ended-card.failed {
+    background:
+      linear-gradient(90deg, rgba(198, 69, 69, 0.12), transparent 62%),
+      var(--surface-1, #1e242e);
+  }
+}
+
+@keyframes run-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+
+@keyframes run-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app.workspace-surface .right.right-drawer .run-live-dot,
+  .app.workspace-surface .right.right-drawer .run-status.running::before,
+  .app.workspace-surface .right.right-drawer .run-spinner {
+    animation: none;
+  }
+
+  .app.workspace-surface .right.right-drawer .run-schedule-chev {
+    transition: none;
+  }
 }
 
 /* ---- 文件树 / 文件行：字号对齐正文级 ---- */

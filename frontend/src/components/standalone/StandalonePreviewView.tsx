@@ -9,16 +9,11 @@
  */
 import { useEffect, useState } from 'react'
 import type { Window as TauriWindow } from '@tauri-apps/api/window'
-import { usePreviewContent } from '@/components/preview/usePreviewContent'
-import { PdfPreview } from '@/components/preview/PdfPreview'
-import { DocxPreview } from '@/components/preview/DocxPreview'
-import { ExcelPreview } from '@/components/preview/ExcelPreview'
+import { PreviewBody } from '@/components/preview/PreviewBody'
 import { IS_TAURI, STANDALONE_LS_KEY, readStandalonePayload, type StandalonePayload } from '@/utils/standalonePreview'
-import { MarkdownTextV2 } from '@/markdown/vendor/renderer'
 
 export function StandalonePreviewView() {
   const [payload, setPayload] = useState<StandalonePayload | null>(readStandalonePayload)
-  const content = usePreviewContent(payload)
 
   // 无边框窗口（decorations:false）自绘标题栏控制：与知识库独立窗同一做法
   // —— 系统标题栏底色不受页面 CSS 控制，会顶出一条异色。
@@ -64,46 +59,6 @@ export function StandalonePreviewView() {
     document.title = payload?.title || '独立预览'
   }, [payload?.title])
 
-  const type = payload?.type
-  const { code, url, bytes, loading, error } = content
-  const showErr = !!error && !url && !bytes && !code
-
-  const body = type === 'html' ? (
-    <iframe
-      className="shtml-frame"
-      sandbox="allow-scripts allow-modals allow-forms allow-popups"
-      srcDoc={code ?? ''}
-      title="HTML 运行预览"
-    />
-  ) : showErr ? (
-    <div className="rp-err">{error}</div>
-  ) : type === 'markdown' ? (
-    // Markdown 与主对话同一渲染器 + 同一套正文排版（content md markdown-prose）
-    <div className="stand-md">
-      {code != null
-        ? <MarkdownTextV2 text={code} className="content md markdown-prose" />
-        : <div className="rp-hint">加载中…</div>}
-    </div>
-  ) : type === 'text' ? (
-    <pre className="stand-text">{code ?? ''}</pre>
-  ) : loading && !url && !bytes ? (
-    <div className="rp-hint">加载中…</div>
-  ) : type === 'pdf' && url ? (
-    <PdfPreview url={url} />
-  ) : type === 'docx' ? (
-    <DocxPreview bytes={bytes ?? null} error={error ?? null} />
-  ) : type === 'xlsx' ? (
-    <ExcelPreview bytes={bytes ?? null} error={error ?? null} />
-  ) : type === 'image' && url ? (
-    <img className="stand-img" src={url} alt={payload?.title || ''} draggable={false} />
-  ) : type === 'video' && url ? (
-    <video className="stand-media" controls src={url} />
-  ) : type === 'audio' && url ? (
-    <audio className="stand-audio" controls src={url} />
-  ) : (
-    <div className="rp-err">{error ?? '暂不支持预览该文件类型'}</div>
-  )
-
   return (
     <div className="stand">
       <div className="stand-bar" data-tauri-drag-region>
@@ -141,7 +96,7 @@ export function StandalonePreviewView() {
           </span>
         )}
       </div>
-      <div className="stand-body">{body}</div>
+      <PreviewBody payload={payload} />
     </div>
   )
 }

@@ -204,6 +204,16 @@ nexusai:
     extract-size-threshold: 3145728
     max-extract-size: 104857600
   # ---------------------------------------------------------------
+  # [responses-store] Responses 协议是否允许服务端存储 response（/ 启用 previous_response_id 续接）。
+  #   false（默认）= store=false，每轮发送完整 input，⛔ 不发 previous_response_id
+  #                  （端点不保存 response 时避免每轮一次 "Previous response ... not found"）。
+  #   true         = store=true，允许 previous_response_id 增量续接（服务端原样复用上轮 items）。
+  # 消费点：ResponsesSdkProvider（buildWsRequest / buildParams + 增量判定门控）。
+  # 修改后需重启后端；桌面打包升级会覆盖 jar 内 yml，长期自定义请放 application-local.yml。
+  # ---------------------------------------------------------------
+  responses:
+    store-response: false
+  # ---------------------------------------------------------------
   # [附件双模式 + 统一附件表 contentId · 2026-09-02 用户拍板] 附件 local-read 开关。
   # local-read=true：前后端同机（Tauri 本地桌面），大文件（>5MB PDF/媒体/大图）前端传本地绝对路径
   #   path（AttachmentRequest.path），后端直读磁盘（省 upload）；消费/预览统一经 attachments 表

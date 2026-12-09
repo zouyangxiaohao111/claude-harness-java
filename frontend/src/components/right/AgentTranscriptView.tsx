@@ -338,6 +338,10 @@ export function AgentTranscriptView({ sessionId, agentId, name, subtitle, active
             messages={chatMessages}
             onDelete={noop}
             thinking={running}
+            // [回放结果语义] 显式注入真实结局（含 running）：非实时宿主没有会话流式态，
+            // 正文轮末状态行不能靠 `activeTurnKeys` 推断。MessageList 只把它应用到最后一个
+            // 有效 assistant 轮（早前完整历史轮保持「已完成」）。
+            historicalOutcome={outcome}
             prose
           />
         )}

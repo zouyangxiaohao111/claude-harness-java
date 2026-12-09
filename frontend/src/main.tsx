@@ -5,6 +5,10 @@ import './utils/frontLog'
 import React, { useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+// 滚动条自动隐藏：样式由 JS 门控（安装失败则所有规则不生效，退回常显）。
+// ⚠️ 必须排在 App（→ globals.css）之后，保证覆盖顺序；详见 styles/scrollbar-autohide.css。
+import './styles/scrollbar-autohide.css'
+import { installScrollbarAutoHide } from '@/utils/scrollbarAutoHide'
 import { ErrorBoundary } from '@/components/common/ErrorBoundary'
 import { LaunchGate } from '@/components/startup/LaunchGate'
 import { StandalonePreviewView } from '@/components/standalone/StandalonePreviewView'
@@ -21,6 +25,10 @@ import '@fontsource/inter/400.css'
 import '@fontsource/inter/500.css'
 import '@fontsource/inter/600.css'
 import '@fontsource/inter/700.css'
+
+// 滚动条自动隐藏：三个根（App / 独立预览 / KB 独立窗）共用本入口，一处安装即可覆盖。
+// 安装失败只让滚动条保持常显，不影响启动（内部 fail-open）。
+installScrollbarAutoHide()
 
 /** 顶层分流：独立预览查看器路由渲染极简视图（跳过 LaunchGate/后端就绪门），其余走完整 App。 */
 function Root() {

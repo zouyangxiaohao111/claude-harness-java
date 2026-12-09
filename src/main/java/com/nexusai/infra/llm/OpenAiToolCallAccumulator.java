@@ -32,6 +32,13 @@ public class OpenAiToolCallAccumulator {
     public String type;    // 通常 "function"
     public String name;    // 第一块设定
     public String args = "";   // 跨块拼字符串
+    /**
+     * Gemini thought signature 信封（{@link GeminiThoughtSignature#KIND}）· 第一个非空即定。
+     *
+     * <p>只有 Gemini 会在 tool_call 的 {@code extra_content} 里带签名；其它 provider 恒 null。
+     * 随 AssistantMessage.thinkingSignature 落库，resume 后回放。
+     */
+    public String signature;
 
     public ToolUseBlock toBlock() {
         JsonNode input;

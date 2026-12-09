@@ -36,8 +36,14 @@ export interface StandalonePayload {
   item?: StandaloneAttachment
   /** 项目文件（docx/xlsx/pdf/image/video/audio 走后端 raw 端点） */
   project?: { id: string; path: string }
-  /** 会话产物（docx/xlsx/pdf/image 走后端 artifacts/{id}/raw 端点取字节/源） */
-  artifact?: { sessionId: string; artifactId: string }
+  /**
+   * 会话产物（docx/xlsx/pdf/image 走后端 artifacts/{id}/raw 端点取字节/源）。
+   *
+   * <p>{@code version} = 内容 revision（同 id 更新后 updatedAt/sizeBytes 变化）。
+   * 仅用于 raw 内容请求的 cache bust；不参与 {@link previewTokenOf} 的标签去重
+   * （同一产物更新应复用同一个预览标签/窗口，⛔ 不因版本变化新开一扇窗）。
+   */
+  artifact?: { sessionId: string; artifactId: string; version?: string }
   /**
    * 知识库文档（走 `GET /api/v1/knowledge/{id}/download` 取原始文件）。
    *
@@ -93,9 +99,46 @@ export function trimItemForTransfer(item: StandaloneAttachment): StandaloneAttac
   return { ...rest }
 }
 
-/** 附件 → 预览类型（docx/xlsx 按扩展名；pdf/video/audio 按 type 或扩展名；txt/log 纯文本；其余 file）。 */
+/** FNV-1a 32 位哈希（十六进制）——仅用于内联 html 的稳定去重键，非安全用途。 */
+function fnv1a(s: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return (h >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * 同一份预览资源在任意会话 / 重复点击下都必须得到同一 token（右栏标签键去重用）。
+ *
+ * <p><b>WHY 必带命名空间</b>：附件、本地文件、项目文件、产物、知识库、内联 html 是
+ * **互不相同的来源**，若各自只用裸 id/path 拼接，不同来源可能撞成同一个标签键
+ * （例如项目 id 与产物 id 同为数字）。各分支前缀 `att:` / `local:` / `proj:` /
+ * `art:` / `kb:` / `code:` 从源头隔开。
+ *
+ * <p><b>附件优先 contentId</b>：contentId 由后端持久化，跨会话 / 刷新稳定，
+ * 是附件的天然稳定 key；只有拿不到 contentId 时才退回 path（本地文件）或
+ * filename+mediaType+url 组合。会话维度的隔离不在这里——由右侧注册表的
+ * `` `${sessionId}\u0000${token}` `` 键负责（同一 contentId 在不同 fork 会话各自成标签）。
+ */
+export function previewTokenOf(p: StandalonePayload): string {
+  const it = p.item
+  if (it?.contentId) return `att:${it.contentId}`
+  if (it?.path) return `local:${it.path}`
+  if (it) return `att:${it.filename ?? ''}|${it.mediaType ?? ''}|${it.url ?? ''}`
+  if (p.project) return `proj:${p.project.id}:${p.project.path}`
+  if (p.artifact) return `art:${p.artifact.sessionId}:${p.artifact.artifactId}`
+  if (p.kb) return `kb:${p.kb.knowledgeId}`
+  if (p.code != null) return `code:${p.code.length}:${fnv1a(p.code)}`
+  return 'unknown'
+}
+
+/** 附件 → 预览类型（html/docx/xlsx 按扩展名；pdf/video/audio 按 type 或扩展名；txt/log 纯文本；其余 file）。 */
 export function previewKindOfAttachment(a: StandaloneAttachment): PreviewType {
   const name = a.filename ?? ''
+  // [2026-12-08] 已有 HTML 附件按 html 预览（取文本 → srcDoc 沙箱），⛔ 不扩后端上传白名单。
+  if (a.type === 'html' || /\.html?$/i.test(name)) return 'html'
   if (/\.(md|mdx|markdown)$/i.test(name)) return 'markdown'
   // [PASTE-TXT] 大段粘贴转出的 .txt / .log 按**纯文本**预览（<pre> 原样显示，不做 markdown 投影）
   if (/\.(txt|log)$/i.test(name)) return 'text'

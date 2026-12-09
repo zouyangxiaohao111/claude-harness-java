@@ -2,28 +2,35 @@ import { memo, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
-import type { SettingsTab, Project, SessionFile, RightTab } from '@/types'
+import type { SettingsTab, Project, SessionFile, RightTab, RightPanelTabKey } from '@/types'
 import { projectApi, type FileNode } from '@/api/projects'
 import { classifyFileType, FILE_KIND_COLORS } from '@/utils/fileType'
 import { FileTypeIcon } from './FileTypeIcon'
+import { AttachFileIcon } from '@/components/center/AttachFileIcon'
 import { workflowApi } from '@/api/workflows'
-import { tasksApi } from '@/api/tasks'
+import { tasksApi, type BackgroundTaskDto } from '@/api/tasks'
 import { subagentApi, type SubagentSummary } from '@/api/subagents'
 import { ApiError } from '@/api/rest'
 import type { SessionArtifacts, SessionArtifactDto } from '@/api/artifacts'
 import type { Schedule, ScheduleKind, WorkflowRunDto } from '@/api/types'
 import { useSchedules } from '@/hooks/useSchedules'
 import { CollapsibleGroup, RUN_ROW_CAP, RunMoreButton, capRunRows } from './CollapsibleGroup'
-import { ArtifactCards } from './ArtifactCards'
+import { ArtifactCards, ArtifactKindIcon } from './ArtifactCards'
 import { groupArtifactsByTurn } from '@/utils/artifactGrouping'
 import { AgentTranscriptView } from './AgentTranscriptView'
 import { cronToHuman } from '@/components/modals/SchedulesPanel'
 import { useSubagentStore, type SubagentIdentity } from '@/stores/subagentStore'
 import { TeamPanel } from '@/components/right/TeamPanel'
 import { TodoPanel } from '@/components/right/TodoPanel'
-import { AsyncTasksPanel } from '@/components/right/AsyncTasksPanel'
+import { AsyncTasksPanel, killBackgroundTask, stopAllBackgroundTasks } from '@/components/right/AsyncTasksPanel'
+import { RunTab } from '@/components/right/RunTab'
+import { buildRunRows, isActiveRunStatus, type RunTaskFilter } from '@/components/right/runTaskModel'
 import { useChatStore } from '@/stores/chatStore'
 import { TerminalPanel } from '@/components/right/TerminalPanel'
+import { BrowserTab } from '@/components/right/BrowserTab'
+import { artifactKindOf, type ArtifactKind } from '@/utils/artifactKind'
+import { formatFileSize } from '@/utils/format'
+import { Icon } from '@/icons'
 import type { Client } from '@stomp/stompjs'
 
 /**
@@ -78,13 +85,10 @@ function ArtifactsEmpty() {
  */
 const DEFAULT_TABS: PanelTab[] = ['files', 'tasks', 'projects']
 /**
- * 抽屉形态的 tab 文案（WORK / CODING 改版 · 2026-10-28）。
- *
- * <p>只有出现在本表里的 tab 才会在抽屉里渲染 —— 抽屉的 tab 集合由 App 的 `visibleTabs` 显式给定
- * （WORK = 项目/产物/变更/来源/团队；CODING 额外一个「运行」），旧图标轨的 files/tasks/projects
- * 语义在此被复用：files→变更（changedFiles）、projects→项目、team→团队、run→运行。
+ * 统一右栏固定标签文案（2026-12-07）
  */
-const DRAWER_TAB_LABEL: Partial<Record<PanelTab, string>> = {
+const KEY_TAB_LABEL: Partial<Record<RightPanelTabKey, string>> = {
+  overview: '概览',
   projects: '项目',
   artifacts: '产物',
   files: '变更',
@@ -92,7 +96,133 @@ const DRAWER_TAB_LABEL: Partial<Record<PanelTab, string>> = {
   team: '团队',
   run: '运行',
   terminal: '终端',
+  todo: '待办',
+  browser: '浏览器',
+  guide: '导航',
 }
+
+/** 概览最近产物的类型短标签（复用 artifactKindOf 的同一判定，不按标题猜）。 */
+const ARTIFACT_KIND_LABEL: Record<ArtifactKind, string> = {
+  html: 'HTML',
+  docx: 'DOCX',
+  pptx: 'PPTX',
+  xlsx: 'XLSX',
+  pdf: 'PDF',
+  md: 'MD',
+  img: 'IMG',
+  file: '文件',
+  dir: '目录',
+}
+
+/** 无可用扩展名时，按真实产物类型给原生字形一个稳定文件名（⛔ 不按标题猜类型）。 */
+const ARTIFACT_ICON_FALLBACK_NAME: Partial<Record<ArtifactKind, string>> = {
+  html: 'artifact.html',
+  docx: 'artifact.docx',
+  pptx: 'artifact.pptx',
+  xlsx: 'artifact.xlsx',
+  pdf: 'artifact.pdf',
+  md: 'artifact.md',
+  img: 'artifact.png',
+}
+
+/** 最近产物图标复用 `AttachFileIcon` 同一套分类：真实路径/标题有可识别后缀就用它。 */
+function artifactIconName(a: SessionArtifactDto, kind: ArtifactKind): string {
+  const real = (a.localPath || a.title || '').trim()
+  if (real && classifyFileType(real) !== 'other') return real
+  return ARTIFACT_ICON_FALLBACK_NAME[kind] ?? real
+}
+
+/** guide（右上角 +）新标签页里的面板入口 —— 三分区十入口，能力一个不少。 */
+const GUIDE_TABS: { key: RightPanelTabKey; label: string; desc: string; group: 'browse' | 'work' | 'tools' }[] = [
+  { key: 'overview', label: '概览', desc: '项目上下文与最近交付', group: 'browse' },
+  { key: 'projects', label: '项目文件', desc: '浏览工作区目录与文件', group: 'browse' },
+  { key: 'artifacts', label: '产物', desc: '本会话交付物与来源', group: 'browse' },
+  { key: 'browser', label: '浏览器', desc: '在右栏内嵌网页', group: 'browse' },
+  { key: 'run', label: '运行', desc: '子代理 / Workflow / 后台任务与定时', group: 'work' },
+  { key: 'team', label: '团队', desc: '成员与协作关系', group: 'work' },
+  { key: 'todo', label: '待办', desc: '本会话 Todo 清单与完成情况', group: 'work' },
+  { key: 'terminal', label: '终端', desc: '会话终端，直接输入命令', group: 'tools' },
+  { key: 'files', label: '变更', desc: '本会话改动文件与回滚', group: 'tools' },
+  { key: 'sources', label: '来源', desc: '检索到的引用来源', group: 'tools' },
+]
+
+/** guide 分组行图标：统一 1.5 描边线稿，沿用右栏既有图标风格。 */
+const GUIDE_ICONS: Partial<Record<RightPanelTabKey, ReactNode>> = {
+  overview: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <rect x="1.8" y="1.8" width="4.2" height="4.2" rx="1" />
+      <rect x="8" y="1.8" width="4.2" height="4.2" rx="1" />
+      <rect x="1.8" y="8" width="4.2" height="4.2" rx="1" />
+      <rect x="8" y="8" width="4.2" height="4.2" rx="1" />
+    </svg>
+  ),
+  projects: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <rect x="2.4" y="3.2" width="11.2" height="9.6" rx="1.8" />
+      <path d="M2.4 6.2h11.2" strokeLinecap="round" />
+    </svg>
+  ),
+  artifacts: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <path d="M3 2.6h6.2L13 6.4V13a.8.8 0 0 1-.8.8H3.8a.8.8 0 0 1-.8-.8V3.4A.8.8 0 0 1 3.8 2.6Z" strokeLinejoin="round" />
+      <path d="M9 2.8v3.8h3.8" strokeLinejoin="round" />
+    </svg>
+  ),
+  browser: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <circle cx="8" cy="8" r="5.6" />
+      <path d="M2.6 8h10.8M8 2.6c1.6 1.5 2.4 3.3 2.4 5.4S9.6 12 8 13.4C6.4 11.9 5.6 10.1 5.6 8S6.4 4.1 8 2.6Z" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ),
+  terminal: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <rect x="2.4" y="3" width="11.2" height="10" rx="1.8" />
+      <path d="M5 6.6l2 1.7-2 1.7M8.6 10.2h2.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ),
+  files: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <path d="M3 4.2h10M3 8h10M3 11.8h7" strokeLinecap="round" />
+      <circle cx="12.6" cy="11.8" r="1.5" />
+    </svg>
+  ),
+  sources: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <path d="M6.4 9.6a2.4 2.4 0 0 0 3.4 0l2-2a2.4 2.4 0 0 0-3.4-3.4l-.9.9" strokeLinecap="round" />
+      <path d="M9.6 6.4a2.4 2.4 0 0 0-3.4 0l-2 2a2.4 2.4 0 0 0 3.4 3.4l.9-.9" strokeLinecap="round" />
+    </svg>
+  ),
+  team: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <circle cx="6" cy="6.2" r="2.1" />
+      <path d="M2.8 12.6c.4-2 1.7-3.2 3.2-3.2s2.8 1.2 3.2 3.2M10.6 4.2a1.8 1.8 0 0 1 0 3.5M11.4 9.6c1 .4 1.7 1.5 1.9 3" strokeLinecap="round" />
+    </svg>
+  ),
+  run: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <circle cx="8" cy="8" r="5.6" />
+      <path d="M6.6 5.6l4 2.4-4 2.4z" strokeLinejoin="round" />
+    </svg>
+  ),
+  todo: (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
+      <rect x="2.6" y="2.6" width="10.8" height="10.8" rx="2.2" />
+      <path d="M5.4 8.2l1.7 1.7 3.5-3.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ),
+}
+
+/** 解析 `file:<projectId>:<path>` 标签键（项目 id 不含冒号；路径可含冒号）。 */
+function parseFileTabKey(key: string): { projectId: string; path: string } | null {
+  if (!key.startsWith('file:')) return null
+  const rest = key.slice('file:'.length)
+  const idx = rest.indexOf(':')
+  if (idx <= 0) return null
+  return { projectId: rest.slice(0, idx), path: rest.slice(idx + 1) }
+}
+
+const artifactIdOf = (key: string): string | null =>
+  key.startsWith('artifact:') ? key.slice('artifact:'.length) : null
 
 /** 稳定空身份 map（selector 兜底用 · 避免 `?? {}` 每次新对象触发 zustand 无限重渲染） */
 const EMPTY_IDENTITY_MAP: Record<string, SubagentIdentity> = {}
@@ -240,7 +370,7 @@ interface RightPanelProps {
   activeSessionId: string | null
   /** 会话绑定项目（「项目」tab · App 从 sessionProject 取 · 未绑定=空项目 → 未绑定零态） */
   mainProject: Project
-  rightTab: PanelTab
+  rightTab: PanelTab | RightPanelTabKey
   setRightTab: (t: RightTab) => void
   /** 改动文件行点击 → 打开真实 diff（App 拉 REST /files/diff 喂 DiffModal） */
   onOpenFileRow: (path: string) => void
@@ -298,6 +428,32 @@ interface RightPanelProps {
    * 省略 = 终端只显示历史与输入、不订阅实时输出（嵌入方/测试）。
    */
   socketClientRef?: { current: Client | null }
+
+  /* ---- 统一右栏（drawer 形态 · 2026-12-07）---- */
+  /** 当前打开的标签集合（省略 = 只显示当前标签） */
+  tabs?: RightPanelTabKey[]
+  /** 当前标签（优先于 rightTab；用于统一右栏） */
+  activeTab?: RightPanelTabKey
+  /** 打开/激活标签（guide、概览快捷入口、产物切换） */
+  onOpenTab?: (t: RightPanelTabKey) => void
+  /** 关闭标签（关闭最后一个非概览标签回概览） */
+  onCloseTab?: (t: RightPanelTabKey) => void
+  /** 当前产物（App 推送/点开时给出，避免产物列表刷新时序造成空窗） */
+  activeArtifact?: SessionArtifactDto | null
+  /** 产物标签是否直接进编辑态 */
+  activeArtifactInitialEdit?: boolean
+  /** 产物标签内部切换（底部产物列表） */
+  onSelectArtifact?: (a: SessionArtifactDto) => void
+  /**
+   * 资源标签内容槽：由 App 渲染（App 侧已完成按类型分发与权限/回调接线）。
+   * 这样 RightPanel 不需要静态引入 monaco 相关组件（保留测试环境可加载）。
+   */
+  artifactTab?: ReactNode
+  fileTab?: ReactNode
+  /** 预览资源标签内容槽（`preview:<token>`）：由 App 用公共 `PreviewBody` 渲染。 */
+  previewTab?: ReactNode
+  /** 资源标签标题覆盖（如 `preview:<token>` → 附件文件名）；缺省回退内置文案。 */
+  tabTitles?: Partial<Record<RightPanelTabKey, string>>
 }
 
 const PlusIcon = ({ size = 12 }: { size?: number }) => (
@@ -305,6 +461,44 @@ const PlusIcon = ({ size = 12 }: { size?: number }) => (
     <path d="M6 2.5V9.5M2.5 6H9.5" />
   </svg>
 )
+
+/**
+ * 右栏顶栏唯一「扩大 / 还原」按钮图标（2026-12-08 用户确认 A 稿）。
+ *
+ * <p>16px、1.5 描边、圆端细线的对角双向箭头：扩大向外、还原向内。
+ * <b>WHY 局部定义</b>：`icons.tsx` 的 {@code MaximizeDiagonal/RestoreDiagonal} 是实心三角，
+ * 与 OS 窗口绿钮同一视觉语义；这里只替换右栏按钮，⛔ 不改公共图标以免波及 TitleBar/OS。
+ */
+function ExpandDiagonalIcon({ restore }: { restore: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={16}
+      height={16}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {restore ? (
+        <>
+          <path d="M4.4 4.4 7.2 7.2" />
+          <path d="M4.9 7.2h2.3V4.9" />
+          <path d="M11.6 11.6 8.8 8.8" />
+          <path d="M11.1 8.8H8.8v2.3" />
+        </>
+      ) : (
+        <>
+          <path d="M4.4 4.4 11.6 11.6" />
+          <path d="M4.4 7.6V4.4h3.2" />
+          <path d="M11.6 8.4v3.2H8.4" />
+        </>
+      )}
+    </svg>
+  )
+}
 
 // ---- Workflow 运行辅助 ----
 /** status 小写值域 → 展示元数据（运行中 ● / 完成 ✅ / 失败 ✗ / 已停止 ⏹） */
@@ -630,6 +824,15 @@ export const RightPanel = memo(function RightPanel({
   drawerOpen = false,
   onDrawerClose,
   socketClientRef,
+  tabs: openTabs,
+  activeTab,
+  onOpenTab,
+  onCloseTab,
+  activeArtifact,
+  artifactTab,
+  fileTab,
+  previewTab,
+  tabTitles,
 }: RightPanelProps) {
   // [2026-10-21] 折叠态：参照左栏（SessionList 的 collapsed 分支）——只渲染窄条 + 展开按钮
   if (collapsed) {
@@ -680,6 +883,21 @@ export const RightPanel = memo(function RightPanel({
   /** 历史子代理（磁盘 transcript 目录 · 切会话重拉）：补上「重启后 /tasks 里没有」的那部分 */
   const [historySubs, setHistorySubs] = useState<SubagentSummary[]>([])
   /**
+   * 「运行」tab 的筛选/查看更多（提升到面板持有）。
+   *
+   * <p>WHY 不在 RunTab 内部：点「查看对话」时内容区三目替换成 AgentTranscriptView，
+   * RunTab 被卸载，内部 `useState('running')` 会把用户选的「全部」重置；提升后返回仍保留。
+   * 切会话由下方既有复位 effect 一并重置，不跨会话污染。
+   */
+  const [runFilter, setRunFilter] = useState<RunTaskFilter>('running')
+  const [runShowAllEnded, setRunShowAllEnded] = useState(false)
+  /** 统一 RunTab 的异步数据（由 headless AsyncTasksPanel 2s 轮询后上报，仅此一份） */
+  const [runAsyncTasks, setRunAsyncTasks] = useState<BackgroundTaskDto[]>([])
+  /** RunTab「查看详情」→ headless AsyncTasksPanel 打开原详情弹窗 */
+  const [runAsyncDetailId, setRunAsyncDetailId] = useState<string | null>(null)
+  /** 停止后让 headless 面板立即重拉（保持原异步面板语义） */
+  const [runAsyncReload, setRunAsyncReload] = useState(0)
+  /**
    * 子代理列表渲染分页（默认 5 条 · 用户 2026-10-21 两次强调「默认 5 条可下一页」）。
    *
    * <p>拉取与渲染分离：一次拉 {@link HISTORY_FETCH_LIMIT} 条（排序/过滤要有足够样本），
@@ -695,21 +913,53 @@ export const RightPanel = memo(function RightPanel({
     setRunShowAllByGroup((v) => ({ ...v, [key]: !v[key] }))
   /** ⤢ 扩大：右栏向左覆盖中间对话区（用户 2026-10-21：不要弹窗） */
   const [expandedView, setExpandedView] = useState(false)
+  /** 统一右栏全屏（2026-12-07）：对角三角形切换，不是四角方框 */
+  const [panelFullscreen, setPanelFullscreen] = useState(false)
+  /** 新标签页（右上角 +）里的本地搜索词（只筛选入口，不请求任何数据）。 */
+  const [guideQuery, setGuideQuery] = useState('')
+  /** 关闭右栏：同时复位 panelFullscreen，避免下次打开仍停留在全屏（旧状态残留）。 */
+  const closeDrawer = () => { setPanelFullscreen(false); onDrawerClose?.() }
   // [cross-session] 切换会话 → 退出子代理详情（连同全屏态），避免用新会话 ID 请求旧 agent 的
   //   transcript（后端按 sessionDir 定位，必 404 且按运行态重试 20 次）。
   useEffect(() => {
     setViewing(null)
     setExpandedView(false)
+    setPanelFullscreen(false)
+    setGuideQuery('')
+    setRunAsyncTasks([])
+    setRunAsyncDetailId(null)
+    // 「运行」筛选/查看更多也是会话内状态：切会话回默认，且不把旧会话的收起/展开带过来。
+    setRunFilter('running')
+    setRunShowAllEnded(false)
   }, [activeSessionId])  /** 抽屉宽度（可拖拽左缘调整；持久化 localStorage） */
   const [drawerW, setDrawerW] = useState<number>(() => {
     const saved = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('nexusai-right-drawer-w')) : 0
-    return Number.isFinite(saved) && saved >= 320 ? saved : 384
+    return Number.isFinite(saved) && saved >= 320 ? saved : 368
   })
   useEffect(() => {
     const appEl = document.querySelector('.app') as HTMLElement | null
     appEl?.style.setProperty('--right-drawer-w', `${drawerW}px`)
     try { localStorage.setItem('nexusai-right-drawer-w', String(drawerW)) } catch { /* ignore */ }
   }, [drawerW])
+  // 窗口缩小 / 重新打开右栏时把已存宽度夹回「中栏下限」以内（只缩不放）。
+  // 否则 localStorage 里的旧宽值会让右栏把中栏挤没（用户 2026-11-20 实测同类问题）。
+  useEffect(() => {
+    const fit = () => {
+      const appEl = document.querySelector('.app') as HTMLElement | null
+      const cs = appEl ? getComputedStyle(appEl) : null
+      const contentMin = Number.parseFloat(cs?.getPropertyValue('--content-min') ?? '')
+        || (appEl?.classList.contains('right-drawer-open') ? 320 : 575)
+      const leftW = appEl?.classList.contains('left-collapsed')
+        ? 0
+        : (Number.parseFloat(cs?.getPropertyValue('--left-w') ?? '') || 280)
+      const maxByCenter = Math.max(320, Math.round(window.innerWidth - leftW - contentMin - 64))
+      const maxW = Math.min(Math.max(420, Math.round(window.innerWidth * 0.7)), maxByCenter)
+      setDrawerW((w) => Math.max(320, Math.min(w, maxW)))
+    }
+    fit()
+    window.addEventListener('resize', fit)
+    return () => window.removeEventListener('resize', fit)
+  }, [drawerOpen])
   const startDrawerResize = (e: ReactMouseEvent) => {
     e.preventDefault()
     const startX = e.clientX
@@ -766,7 +1016,10 @@ export const RightPanel = memo(function RightPanel({
   //   原先只在切会话时拉一次 ⇒ 列表永久停在那一刻的推断，点进去（transcript 每次都重拉）
   //   已是完整记录 ⇒ 两处对不上（用户 2026-11-19 报的症状）。失败不清空既有列表。
   useEffect(() => {
-    if (!activeSessionId) { setHistorySubs([]); return }
+    // 切会话先清空：否则新会话会短暂展示上一会话的历史行（对齐 workflow:1043）。
+    // 只在会话变化/首次挂载执行；同一会话的 5s 轮询失败仍保留既有列表。
+    setHistorySubs([])
+    if (!activeSessionId) return
     let cancelled = false
     const load = () => {
       subagentApi.list(activeSessionId, HISTORY_FETCH_LIMIT)
@@ -1040,9 +1293,7 @@ export const RightPanel = memo(function RightPanel({
   // 本场景实际渲染的 tab 集合：显式给了 visibleTabs 就用它，否则 DEFAULT_TABS。
   const tabs = visibleTabs ?? DEFAULT_TABS
   // 实际高亮的 tab：rightTab 不在本场景集合里时（切场景后的首帧）兜底到集合首个。
-  const shownTab: PanelTab = tabs.includes(rightTab) ? rightTab : (tabs[0] ?? rightTab)
-  /** 抽屉 tab 可能超出 @/types 的 RightTab 联合（types 尚未并入），调用处统一收敛到该 setter */
-  const setTab = (t: PanelTab) => setRightTab(t as RightTab)
+  const shownTab: PanelTab = tabs.includes(rightTab as PanelTab) ? (rightTab as PanelTab) : (tabs[0] ?? (rightTab as PanelTab))
   const tabTitle = shownTab === 'files' ? '文件'
     : shownTab === 'tasks' ? '任务'
     : '项目'
@@ -1245,12 +1496,13 @@ export const RightPanel = memo(function RightPanel({
               onAction={onFileMenuAction}
             />
           )}
-          {opDialog && (
+          {opDialog && createPortal(
             <FileOpDialog
               state={opDialog}
               onCancel={() => setOpDialog(null)}
               onConfirm={confirmFileOp}
-            />
+            />,
+            document.body,
           )}
         </>
       ) : (
@@ -1282,10 +1534,10 @@ export const RightPanel = memo(function RightPanel({
     </div>
   )
 
-  /** 任务清单（仅图标轨的「任务」tab 保留；抽屉的「运行」口径不含它） */
+  /** 待办清单（独立 todo 标签 · 仅渲染原 TodoPanel，数据仍走 /tasks/list 轮询） */
   const todoSection = (
     // keepMounted：切换会话要立刻重拉任务（折叠即卸载 ⇒ TodoPanel 不轮询 ⇒ 计数恒 0）
-    <CollapsibleGroup title="任务清单" count={todoCount} keepMounted>
+    <CollapsibleGroup title="待办" count={todoCount} keepMounted>
       {activeSessionId && <TodoPanel sessionId={activeSessionId} showToast={showToast} hideHeader onCount={setTodoCount} />}
     </CollapsibleGroup>
   )
@@ -1596,15 +1848,72 @@ export const RightPanel = memo(function RightPanel({
   )
 
   /**
-   * 「运行」= 子代理 / Workflow / 异步任务 / 定时任务（用户 2026-10-28 裁定的分组顺序）。
-   * 团队有独立 tab，任务清单仅在图标轨的「任务」tab 中保留。
+   * 「运行」= 统一静态任务列表（2026-12-07 用户裁定：先改运行 tab，不做卡片生长）。
+   *
+   * <p>四路数据仍在原位置/原周期轮询（子代理 5s、Workflow 2s、异步面板 2s、定时 2s），
+   * 这里只把结果归一成一份 rows；异步用 headless 面板上报同一份清单，不另起 fetch。
+   * 定时计划独立在列表下方，不参与运行任务筛选/活跃计数。
    */
+  const runRows = buildRunRows({
+    liveSubagents: Object.values(subagentIdentities),
+    historySubagents: historySubs,
+    workflowRuns,
+    asyncTasks: runAsyncTasks,
+  })
   const runSection = (
     <>
-      {subagentSection}
-      {workflowSection}
-      {asyncSection}
-      {scheduleSection}
+      <AsyncTasksPanel
+        activeSessionId={activeSessionId}
+        showToast={showToast}
+        headless
+        onTasksChange={setRunAsyncTasks}
+        taskDetailId={runAsyncDetailId}
+        onDetailClose={() => setRunAsyncDetailId(null)}
+        reloadToken={runAsyncReload}
+      />
+      <RunTab
+        key={activeSessionId ?? ''}
+        rows={runRows}
+        filter={runFilter}
+        onFilterChange={setRunFilter}
+        showAllEnded={runShowAllEnded}
+        onShowAllEndedChange={setRunShowAllEnded}
+        schedules={schedules.list}
+        schedulesLoading={schedules.loading}
+        expandedWorkflowId={expandedRunId}
+        workflowDetail={runDetail}
+        onViewSubagent={(row) => {
+          const agentId = row.liveSubagent?.taskId ?? row.historySubagent?.agentId
+          if (!agentId) return
+          setViewing({
+            sessionId: activeSessionId ?? '',
+            agentId,
+            name: row.liveSubagent ? row.liveSubagent.name : (row.historySubagent?.agentType || '子代理'),
+            subtitle: row.statusLabel,
+            active: isActiveRunStatus(row.status),
+            kind: row.status === 'pending' ? 'running' : row.status,
+          })
+        }}
+        onToggleWorkflowDetail={(runId) => { void toggleRunDetail(runId) }}
+        onViewAsyncDetail={setRunAsyncDetailId}
+        onStopSubagent={(row) => { if (row.liveSubagent) void handleKillSubagent(row.liveSubagent) }}
+        onStopWorkflow={(runId) => { void killRun(runId) }}
+        onStopAsync={async (taskId) => {
+          if (await killBackgroundTask(taskId, activeSessionId, showToast)) {
+            setRunAsyncReload((v) => v + 1)
+          }
+        }}
+        onStopAllAsync={async () => {
+          if (await stopAllBackgroundTasks(activeSessionId, showToast)) {
+            setRunAsyncReload((v) => v + 1)
+          }
+        }}
+        onViewSchedule={setDetailSchedule}
+        onAddSchedule={() => openSettingsAt('schedules')}
+      />
+      {detailSchedule && (
+        <ScheduleDetailModal schedule={detailSchedule} onClose={() => setDetailSchedule(null)} />
+      )}
     </>
   )
 
@@ -1618,42 +1927,326 @@ export const RightPanel = memo(function RightPanel({
     runningSubagentKeys.size +
     workflowRuns.filter((r) => r.status === 'running').length
 
-  /** 抽屉里实际渲染的 tab（未登记文案的 tab 不出现） */
-  const drawerTabs = tabs.filter((t) => DRAWER_TAB_LABEL[t])
-
   // Esc 关闭抽屉（与原型一致）。抽屉关闭时只是滑出屏外、组件仍挂载，故仅在展开态监听。
   useEffect(() => {
     if (!drawer || !drawerOpen) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onDrawerClose?.() }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setPanelFullscreen(false); onDrawerClose?.() }
+    }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [drawer, drawerOpen, onDrawerClose])
 
-  // ---- 抽屉形态（WORK / CODING）：横向 tabs + 右上角 ×，absolute + transform 开合 ----
+  // ---- 抽屉形态（WORK / CODING）：统一右栏（2026-12-07）----
+  // 单一 grid 列 + 一套标签；文件/产物是标签页，功能面板由标签右侧 + 的 guide 打开。
   if (drawer) {
-    return (
-      <div className={`right right-drawer${drawerOpen ? ' open' : ''}${expandedView ? ' right-fullscreen' : ''}`} style={{ width: drawerW }}>
-        <div className="right-drawer-resizer" onMouseDown={startDrawerResize} title="拖拽调整宽度" />
-        <div className="right-drawer-tabs">
-          {drawerTabs.map((t) => (
-            <button
-              key={t}
-              type="button"
-              className={`rtab${shownTab === t ? ' on' : ''}`}
-              onClick={() => setTab(t)}
-            >
-              {DRAWER_TAB_LABEL[t]}
-              {t === 'run' && runActiveCount > 0 && <span className="rt-badge">{runActiveCount}</span>}
-            </button>
-          ))}
-          <button className="right-close" type="button" onClick={onDrawerClose} title="关闭" aria-label="关闭">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-              <path d="M6 6l12 12M18 6L6 18" />
-            </svg>
+    const activeKey: RightPanelTabKey = activeTab ?? (rightTab as RightPanelTabKey)
+    const openKeys: RightPanelTabKey[] = openTabs && openTabs.length > 0 ? openTabs : [activeKey]
+    const activeArtId = artifactIdOf(activeKey)
+    const fileInfo = parseFileTabKey(activeKey)
+    const resolvedArtifact: SessionArtifactDto | null = activeArtId
+      ? (activeArtifact?.id === activeArtId
+          ? activeArtifact
+          : (deliverables.find((a) => a.id === activeArtId)
+            ?? (artifacts?.sources ?? []).find((a) => a.id === activeArtId)
+            ?? null))
+      : null
+
+    const labelOf = (t: RightPanelTabKey): string => {
+      const fk = parseFileTabKey(t)
+      if (fk) return fk.path.split('/').pop() || fk.path
+      const aid = artifactIdOf(t)
+      if (aid) {
+        const a = deliverables.find((x) => x.id === aid)
+          ?? (artifacts?.sources ?? []).find((x) => x.id === aid)
+          ?? (activeArtifact?.id === aid ? activeArtifact : null)
+        return a?.title ?? '产物'
+      }
+      return tabTitles?.[t] ?? KEY_TAB_LABEL[t] ?? (t.startsWith('preview:') ? '预览' : t)
+    }
+
+    const openKey = (k: RightPanelTabKey) => { onOpenTab?.(k) }
+    const terminalActive = activeKey === 'terminal' && !viewingHere
+    const artifactActive = !!activeArtId && !!resolvedArtifact && !viewingHere
+    const fileActive = !!fileInfo && !viewingHere
+    const previewActive = !viewingHere && !!previewTab && activeKey.startsWith('preview:')
+
+    // 概览按已认可的 V2（index.html:1499-1516 / CSS:394-415）：项目上下文 + 真实产物，不做启动器。
+    // 字段缺失一律省略，⛔ 不造状态、不写 0、不遍历目录凑「项目文件总数」。
+    const projectDescription = (mainProject as Project & { description?: string | null }).description?.trim()
+    const recentArtifacts = [...deliverables]
+      .sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0))
+      .slice(0, 5)
+
+    const overviewNode = (
+      <div className="right-overview">
+        <div className="ro-project">
+          <div className="ro-eyebrow">当前项目</div>
+          <div className="ro-title">
+            {mainProject.name || '未绑定项目'}
+            {runActiveCount > 0 && <span className="ro-status">进行中</span>}
+          </div>
+          {projectDescription && <div className="ro-sub">{projectDescription}</div>}
+        </div>
+        <div className="ro-stat"><b>{deliverables.length}</b> 份产物</div>
+        {deliverables.length === 0 ? (
+          <div className="ro-empty">
+            <span className="ro-empty-ico" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 2h5l3 3v7H3z" />
+                <path d="M8 2v3h3" />
+              </svg>
+            </span>
+            <div>
+              <b>本会话暂无产物</b>
+              <span>运行任务后，报告与文件会出现在这里。</span>
+            </div>
+          </div>
+        ) : (
+          <div className="ro-recent" aria-label="最近产物">
+            {recentArtifacts.map((a) => {
+              const kind = artifactKindOf(a)
+              const time = formatGroupTime(a.updatedAt)
+              const size = a.directory ? '目录' : (a.sizeBytes != null ? formatFileSize(a.sizeBytes) : '')
+              const meta = [time, size].filter(Boolean).join(' · ')
+              return (
+                <button
+                  key={a.id}
+                  type="button"
+                  className="ro-recent-row"
+                  onClick={() => onOpenArtifact?.(a)}
+                  title={a.title}
+                >
+                  <span className="ro-recent-ico" aria-hidden="true">
+                    {kind === 'dir'
+                      ? <ArtifactKindIcon kind="dir" size={20} />
+                      : <AttachFileIcon name={artifactIconName(a, kind)} size={20} />}
+                  </span>
+                  <span className="ro-recent-main">
+                    <b>{a.title}</b>
+                    {meta && <span>{meta}</span>}
+                  </span>
+                  <span className="ro-recent-kind">{ARTIFACT_KIND_LABEL[kind]}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+        <button type="button" className="ro-quiet-link" onClick={() => openKey('projects')}>
+          项目文件
+          <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3 7h8M8 4l3 3-3 3" />
+          </svg>
+        </button>
+      </div>
+    )
+
+    // 概览 / 项目文件共用的小视图下拉（不挤顶部标签条；切换仍走统一标签状态）。
+    const showViewSwitch = !viewingHere && (activeKey === 'overview' || activeKey === 'projects')
+    const closeViewMenu = (el: HTMLElement) => el.closest('details')?.removeAttribute('open')
+    const viewSwitchNode = showViewSwitch ? (
+      <details
+        className="rp-view-switch"
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            e.currentTarget.removeAttribute('open')
+          }
+        }}
+      >
+        <summary className="rp-view-btn" aria-label="切换视图">
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect x="1.8" y="1.8" width="4.2" height="4.2" rx="1" />
+            <rect x="8" y="1.8" width="4.2" height="4.2" rx="1" />
+            <rect x="1.8" y="8" width="4.2" height="4.2" rx="1" />
+            <rect x="8" y="8" width="4.2" height="4.2" rx="1" />
+          </svg>
+          <span>{activeKey === 'projects' ? '项目文件' : '概览'}</span>
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M2.5 4.5L6 8l3.5-3.5" />
+          </svg>
+        </summary>
+        <div className="rp-view-menu" role="menu" aria-label="切换视图">
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={activeKey === 'overview'}
+            onClick={(e) => { closeViewMenu(e.currentTarget); openKey('overview') }}
+          >
+            <span className="rp-view-ico" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="1.8" y="1.8" width="4.2" height="4.2" rx="1" />
+                <rect x="8" y="1.8" width="4.2" height="4.2" rx="1" />
+                <rect x="1.8" y="8" width="4.2" height="4.2" rx="1" />
+                <rect x="8" y="8" width="4.2" height="4.2" rx="1" />
+              </svg>
+            </span>
+            <span className="rp-view-main"><b>概览</b><small>项目上下文与最近产物</small></span>
+            {activeKey === 'overview' && <span className="rp-view-check">✓</span>}
+          </button>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={activeKey === 'projects'}
+            onClick={(e) => { closeViewMenu(e.currentTarget); openKey('projects') }}
+          >
+            <span className="rp-view-ico" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h2.3l1.2 1.5h4.1c.7 0 1.2.5 1.2 1.2v4.5c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" />
+              </svg>
+            </span>
+            <span className="rp-view-main"><b>项目文件</b><small>浏览工作区目录与文件</small></span>
+            {activeKey === 'projects' && <span className="rp-view-check">✓</span>}
           </button>
         </div>
+      </details>
+    ) : null
+
+    // 新标签页（+）：现代浏览器设置页样式 —— 标题/说明/本地筛选/分组行；选择后直接激活真实面板。
+    const gq = guideQuery.trim().toLowerCase()
+    const guideHit = (g: typeof GUIDE_TABS[number]) =>
+      !gq || g.label.toLowerCase().includes(gq) || g.desc.toLowerCase().includes(gq)
+    const guideGroups = [
+      { title: '内容与浏览', items: GUIDE_TABS.filter((g) => g.group === 'browse' && guideHit(g)) },
+      { title: '执行与协作', items: GUIDE_TABS.filter((g) => g.group === 'work' && guideHit(g)) },
+      { title: '工具', items: GUIDE_TABS.filter((g) => g.group === 'tools' && guideHit(g)) },
+    ].filter((grp) => grp.items.length > 0)
+
+    const guidePage = (
+      <div className="guide-page">
+        <div className="guide-head">
+          <div className="guide-title">导航</div>
+          <div className="guide-sub">选择一个面板开始；文件与产物会以标签页打开。</div>
+        </div>
+        <div className="guide-search">
+          <Icon.Search size={12} />
+          <input
+            className="guide-search-input"
+            type="text"
+            value={guideQuery}
+            onChange={(e) => setGuideQuery(e.target.value)}
+            placeholder="搜索面板"
+            aria-label="搜索面板"
+          />
+          {guideQuery && (
+            <button
+              type="button"
+              className="guide-search-clear"
+              onClick={() => setGuideQuery('')}
+              aria-label="清除搜索"
+            >×</button>
+          )}
+        </div>
+        {guideGroups.length === 0 ? (
+          <div className="guide-empty">没有匹配的面板</div>
+        ) : guideGroups.map((grp) => (
+          <div className="guide-group" key={grp.title}>
+            <div className="guide-group-head">
+              <div className="guide-group-title">{grp.title}</div>
+              <span className="guide-group-count">{grp.items.length} 项</span>
+            </div>
+            <div className="guide-cards">
+              {grp.items.map((g) => (
+                <button
+                  key={g.key}
+                  type="button"
+                  className="guide-row"
+                  onClick={() => openKey(g.key)}
+                  title={g.desc}
+                >
+                  <span className="guide-row-ico" aria-hidden="true">{GUIDE_ICONS[g.key]}</span>
+                  <span className="guide-row-text">
+                    <span className="guide-row-name">{g.label}</span>
+                    <span className="guide-row-desc">{g.desc}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    )
+
+    return (
+      <div className={`right right-drawer${drawerOpen ? ' open' : ''}${panelFullscreen ? ' right-fullscreen' : ''}${panelFullscreen || drawerW >= 560 ? ' right-drawer--wide' : ' right-drawer--narrow'}`}>
+        <div className="right-drawer-resizer" onMouseDown={startDrawerResize} title="拖拽调整宽度" />
+        <div className="right-drawer-tabs">
+          {/* 顶栏：标签横滚从最左开始；+ 紧跟标签滚动区右侧；右固定「唯一扩大 / 侧栏开关」。
+              左上导航图标已按用户 2026-12-08 裁定删除。⛔ 固定操作区绝不放进滚动容器。 */}
+          <div className="right-tabs-scroll">
+            {openKeys.map((t) => (
+              <button
+                key={t}
+                type="button"
+                className={`rtab${activeKey === t ? ' on' : ''}`}
+                onClick={() => onOpenTab?.(t)}
+                title={labelOf(t)}
+              >
+                <span className="rtab-label">{labelOf(t)}</span>
+                {t === 'run' && runActiveCount > 0 && <span className="rt-badge">{runActiveCount}</span>}
+                {t !== 'overview' && (
+                  <span
+                    className="rtab-x"
+                    role="button"
+                    aria-label={`关闭 ${labelOf(t)}`}
+                    onClick={(e) => { e.stopPropagation(); onCloseTab?.(t) }}
+                  >×</span>
+                )}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className={`rtab rtab-plus${activeKey === 'guide' ? ' on' : ''}`}
+            title="导航"
+            aria-label="导航"
+            onClick={() => { setGuideQuery(''); onOpenTab?.('guide') }}
+          >+</button>
+          <div className="right-tabs-actions">
+            {/* [2026-12-08 唯一扩大] 产物专属「全屏查看」已删除：右上角只保留一个
+                「全屏面板/还原面板」按钮（下方 panelFullscreen → .right-fullscreen）。
+                html 的「在浏览器中打开」仍是显式外链动作，不属于预览通道。 */}
+            {artifactActive && resolvedArtifact && artifactKindOf(resolvedArtifact) === 'html' && (
+              <button
+                type="button"
+                className="right-tab-act"
+                onClick={() => onOpenArtifactInBrowser?.(resolvedArtifact)}
+                title="在浏览器中打开产物"
+                aria-label="在浏览器中打开产物"
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M6.5 9.5a2.2 2.2 0 0 0 3.1 0l2-2a2.2 2.2 0 0 0-3.1-3.1L7.6 5.3" />
+                  <path d="M9.5 6.5a2.2 2.2 0 0 0-3.1 0l-2 2a2.2 2.2 0 0 0 3.1 3.1l.9-.9" />
+                </svg>
+              </button>
+            )}
+            <button
+              type="button"
+              className="right-expand-toggle"
+              data-expand-toggle="true"
+              data-state={panelFullscreen ? 'restore' : 'expand'}
+              aria-pressed={panelFullscreen}
+              onClick={() => setPanelFullscreen((v) => !v)}
+              title={panelFullscreen ? '还原面板' : '全屏面板'}
+              aria-label={panelFullscreen ? '还原面板' : '全屏面板'}
+            >
+              <ExpandDiagonalIcon restore={panelFullscreen} />
+            </button>
+            {/* 最右「侧栏开关」= 原关闭能力（panel-right 图标替换多余 × 图标）；Esc 仍可关闭。 */}
+            <button className="right-close" type="button" onClick={closeDrawer} title="关闭右栏" aria-label="关闭右栏">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round">
+                <rect x="2.2" y="3" width="11.6" height="10" rx="2" />
+                <path d="M9.8 3v10M11.9 6h.01M11.9 8h.01M11.9 10h.01" />
+              </svg>
+            </button>
+          </div>
+        </div>
         {/* 终端要占满整个抽屉高度（xterm 自适应依赖容器真高度）→ 该 tab 去掉 body 的滚动与内边距 */}
-        <div className={`right-drawer-body${shownTab === 'terminal' && !viewingHere ? ' term-body' : ''}`}>
+        <div className={`right-drawer-body${terminalActive ? ' term-body' : ''}${artifactActive || fileActive || previewActive ? ' fill-body' : ''}`}>
+          {/* 浏览器常驻挂载、非激活 hidden（2026-12-07）：切到功能 tab 再回来时地址/iframe 不丢。
+              按会话 key 重挂，避免跨会话复用同一个 iframe。⛔ 不卸载，也不加 allow-same-origin。 */}
+          <div className="right-browser-holder" hidden={activeKey !== 'browser' || !!viewingHere}>
+            <BrowserTab key={activeSessionId ?? ''} />
+          </div>
           {viewingHere ? (
             <AgentTranscriptView
               sessionId={activeSessionId}
@@ -1666,19 +2259,33 @@ export const RightPanel = memo(function RightPanel({
               showToast={showToast}
               clientRef={socketClientRef}
             />
-          ) : shownTab === 'projects' ? projectsSection
-            : shownTab === 'files' ? filesSection
-            : shownTab === 'artifacts' ? artifactsSection
-            : shownTab === 'sources' ? sourcesSection
-            : shownTab === 'team' ? teamSection
-            : shownTab === 'run' ? runSection
-            : shownTab === 'terminal' ? (
+          ) : artifactActive && artifactTab ? artifactTab
+            : previewActive && previewTab ? previewTab
+            : fileActive && fileTab ? fileTab
+            : activeKey === 'run' ? runSection
+            : activeKey === 'browser' ? null
+            : activeKey === 'terminal' ? (
               activeSessionId
                 // key=sessionId：切会话必须重新挂载（清掉旧会话的 xterm 实例并重拉列表）
                 ? <TerminalPanel key={activeSessionId} sessionId={activeSessionId} clientRef={socketClientRef} showToast={showToast} />
                 : <div className="right-empty">请先打开一个会话</div>
             )
-            : <div className="right-empty">暂无内容</div>}
+            : (
+              // 内容级玻璃外壳：与运行 Tab 自带的 .run-tab 同一配方（24px + 22/20/18 + blur）。
+              // ⛔ 运行 / 终端 / 资源标签 / 子代理详情各有壳或高度链，绝不双包。
+              <div className={`rp-tab-panel${activeKey === 'projects' ? ' rp-tab-panel--projects' : ''}`}>
+                {viewSwitchNode}
+                {activeKey === 'guide' ? guidePage
+                  : activeKey === 'overview' ? overviewNode
+                  : activeKey === 'projects' ? projectsSection
+                  : activeKey === 'files' ? filesSection
+                  : activeKey === 'artifacts' ? artifactsSection
+                  : activeKey === 'sources' ? sourcesSection
+                  : activeKey === 'team' ? teamSection
+                  : activeKey === 'todo' ? todoSection
+                  : <div className="right-empty">暂无内容</div>}
+              </div>
+            )}
         </div>
       </div>
     )

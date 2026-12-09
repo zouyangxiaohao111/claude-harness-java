@@ -1,0 +1,1450 @@
+/* ==================================================================
+   右栏其余 Tab 视觉统一（2026-12-07 · 用户批准「其他 tab 也按照这个设计风格来吧」）
+   ------------------------------------------------------------------
+   设计基线：D:/tmp/nexusai-run-tab-friendly-design/index.html
+     .panel（24px / rgba(252,253,255,.82→.66) / 白 .85 描边 / inset 高光）
+     .focus-card（18px / 白 .88→.64 / blur(14px) saturate(1.2)）
+     .mini-card（15px / 白 .66→.46 / blur(12px) saturate(1.16)）
+   运行段已落地配方：globals.css `.run-card`（16px + 白 .58 描边 + inset 高光 + blur(12px)）。
+   本文件只做「其余 Tab」叠加，选择器全部以
+     .app.workspace-surface .right.right-drawer
+   作用域开头；⛔ 不覆盖 .run-*、xterm 屏、Monaco、iframe、markdown、transcript、portal 菜单。
+   长列表（文件树/来源/历史）逐行不 blur；仅 .main-card / .gcard / .team-card 三层玻璃。
+   抽屉/body 不再整层 backdrop-filter（规避 position:fixed 包含块）。
+   ================================================================== */
+
+.app.workspace-surface .right.right-drawer {
+  /* 旧抽屉整层 blur 会让内部 fixed 元素以抽屉为包含块；本批改为卡片层玻璃。 */
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+
+  --rp-card-radius: 16px;
+  --rp-row-radius: 12px;
+  --rp-glass-border: rgba(255, 255, 255, 0.58);
+  --rp-glass-border-hover: rgba(255, 255, 255, 0.72);
+  --rp-glass-card-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.64), rgba(255, 255, 255, 0.44));
+  --rp-glass-card-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.75) inset,
+    0 1px 2px rgba(15, 23, 42, 0.035),
+    0 12px 30px -20px rgba(15, 23, 42, 0.24);
+  --rp-quiet-bg: rgba(255, 255, 255, 0.52);
+  --rp-quiet-bg-hover: rgba(255, 255, 255, 0.72);
+  --rp-quiet-border: rgba(255, 255, 255, 0.55);
+  --rp-quiet-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  --rp-quiet-shadow-hover: 0 3px 10px rgba(15, 23, 42, 0.06);
+  /* [2026-12-08 · 产物卡可见外影] 产物 tab 的圆角矩形与白玻璃底太融合，读不出卡边界。
+     两层影：近距接触影压边界 + 远距柔和影托起，只挂 .gcard / .artifact-card。
+     ⛔ 不动共享的 --rp-glass-card-shadow（.main-card/.team-card 共用）
+        与 --rp-quiet-shadow（大量行卡共用）。 */
+  --rp-artifact-card-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 5px 14px -8px rgba(15, 23, 42, 0.22);
+  /* hover 保留基础两层，只加深落影；几何与基础一致 ⇒ 不会被 .gcard 的 overflow 硬切。 */
+  --rp-artifact-card-shadow-hover:
+    0 1px 2px rgba(15, 23, 42, 0.08),
+    0 5px 14px -8px rgba(15, 23, 42, 0.28);
+  /* 分组卡：保留 inset 高光，再叠接触影 + 远距柔影。 */
+  --rp-artifact-group-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.75) inset,
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 10px 24px -18px rgba(15, 23, 42, 0.30);
+  --rp-focus-ring: 0 0 0 2px rgba(15, 95, 212, 0.26);
+  --rp-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ---------- 内容级外壳：与运行 Tab 自带的 .run-tab 同一玻璃面板 ---------- */
+/* 运行 Tab 在 globals.css 已有 24px 外壳；其余内容 Tab 由 RightPanel 统一包 .rp-tab-panel。
+   ⛔ 外壳不加 overflow（不创建新滚动层），body 的 12px 外留白与既有滚动保持。
+
+   [2026-12-08 · 模态包含块回归] 玻璃视觉层（backdrop-filter / background / border /
+   box-shadow）必须放在**非祖先的 ::before 伪元素**上，根元素保持干净：
+     · backdrop-filter / filter / transform / perspective / contain 都会为后代的
+       position:fixed 建立包含块；
+     · .rp-tab-panel 里内联着 team/tasks 的遮罩弹窗（TeamMemberModal / FormModal /
+       TaskDetailModal / AsyncTaskDetailModal / ScheduleDetailModal），曾因此把
+       全屏遮罩收窄成右栏 341×816；
+     · 伪元素不可能成为 DOM 后代的祖先 ⇒ 无论滤镜多重都不会建立包含块。
+   根元素只保留 position:relative（给伪元素定位，且 z-index:auto 不建层叠上下文）
+   与 24px 圆角；::before 用 z-index:-1 垫在内容之后，靠右栏抽屉自身的层叠上下文
+   （globals.css z-index:24 + 自身背景）保证可见，pointer-events:none 不拦交互。 */
+.app.workspace-surface .right.right-drawer .rp-tab-panel {
+  position: relative;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 100%;
+  padding: 22px 20px 18px;
+  border: 0;
+  border-radius: 24px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.app.workspace-surface .right.right-drawer .rp-tab-panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: inherit;
+  background: linear-gradient(180deg, rgba(252, 253, 255, 0.82), rgba(248, 250, 253, 0.66));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 2px 6px rgba(15, 23, 42, 0.04),
+    0 34px 80px -46px rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(26px) saturate(1.25);
+  -webkit-backdrop-filter: blur(26px) saturate(1.25);
+  pointer-events: none;
+}
+
+/* 项目 tab：空白区域也要能接右键（原 .right-projects-surface minHeight:100%）
+   ⇒ 壳用列 flex 撑高，surface 吃掉剩余高度。 */
+.app.workspace-surface .right.right-drawer .rp-tab-panel--projects {
+  display: flex;
+  flex-direction: column;
+}
+
+.app.workspace-surface .right.right-drawer .rp-tab-panel--projects > .right-projects-surface {
+  flex: 1 1 auto;
+}
+
+/* ---------- 标题 / 分组 / 元信息 ---------- */
+.app.workspace-surface .right.right-drawer .fold-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--ink-subtle, #5f6875);
+}
+
+.app.workspace-surface .right.right-drawer .fold-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-faint, #9aa3b2);
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .guide-group-title,
+.app.workspace-surface .right.right-drawer .team-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .sub-header {
+  padding: 10px 0 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--ink-subtle, #5f6875);
+}
+
+.app.workspace-surface .right.right-drawer .ctx-label {
+  padding: 2px 0 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .right-hint {
+  padding-top: 8px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+/* ---------- 概览：保持既定信息架构，只统一层级与间距 ---------- */
+.app.workspace-surface .right.right-drawer .right-overview {
+  gap: 16px;
+  padding: 8px 2px 6px;
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.4px;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-title {
+  margin-top: 4px;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--ink, #1d1d1f);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-status {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid rgba(45, 110, 61, 0.12);
+  background: rgba(45, 169, 107, 0.1);
+  color: #2d6e3d;
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-sub {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 999px;
+  background: var(--rp-quiet-bg);
+  font-size: 11.5px;
+  color: var(--ink-subtle, #5f6875);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-stat b {
+  font-weight: 650;
+  color: var(--ink-muted, #2c3440);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-empty {
+  padding: 13px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 14px;
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-empty-ico {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: rgba(15, 95, 212, 0.08);
+  color: var(--accent, #0f5fd4);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-empty b {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-muted, #2c3440);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-empty > div > span {
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-recent {
+  gap: 3px;
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-recent-row {
+  padding: 8px 7px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-recent-row:hover {
+  border-color: var(--rp-quiet-border);
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-recent-main b {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-recent-main span {
+  font-size: 10.5px;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-recent-kind {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.08);
+  font-size: 10px;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-quiet-link {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 550;
+  transition: background 0.14s var(--rp-ease), color 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .right-overview .ro-quiet-link:hover {
+  background: var(--rp-quiet-bg);
+  color: var(--accent, #0f5fd4);
+}
+
+/* ---------- 新标签页（guide）：保留原设置式导航 ---------- */
+.app.workspace-surface .right.right-drawer .guide-page {
+  gap: 16px;
+  padding: 4px 2px 10px;
+}
+
+.app.workspace-surface .right.right-drawer .guide-head {
+  gap: 4px;
+}
+
+.app.workspace-surface .right.right-drawer .guide-title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.app.workspace-surface .right.right-drawer .guide-sub {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+.app.workspace-surface .right.right-drawer .guide-search {
+  height: 32px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 10px;
+  background: var(--rp-quiet-bg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.app.workspace-surface .right.right-drawer .guide-search:focus-within {
+  border-color: rgba(15, 95, 212, 0.3);
+  box-shadow: 0 0 0 2px rgba(15, 95, 212, 0.08);
+}
+
+.app.workspace-surface .right.right-drawer .guide-search-input {
+  font-size: 12.5px;
+}
+
+.app.workspace-surface .right.right-drawer .guide-search-clear {
+  border-radius: 50%;
+}
+
+.app.workspace-surface .right.right-drawer .guide-search-clear:hover {
+  background: var(--rp-quiet-bg-hover);
+}
+
+.app.workspace-surface .right.right-drawer .guide-group {
+  gap: 6px;
+}
+
+.app.workspace-surface .right.right-drawer .guide-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.app.workspace-surface .right.right-drawer .guide-group-title {
+  padding: 0;
+}
+
+.app.workspace-surface .right.right-drawer .guide-group-count {
+  font-size: 10px;
+  color: var(--ink-faint, #9aa3b2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 轻卡网格：宽 760 两等分；窄 368 单列紧凑；全屏三列。
+   ⛔ 这里只用 quiet 底色 + 细边 + 柔影，不加 backdrop-filter（玻璃只在外壳视觉层）。 */
+.app.workspace-surface .right.right-drawer .guide-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: stretch;
+}
+
+.app.workspace-surface .right.right-drawer.right-drawer--narrow .guide-cards {
+  grid-template-columns: 1fr;
+}
+
+.app.workspace-surface .right.right-drawer.open.right-fullscreen .guide-cards {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.app.workspace-surface .right.right-drawer .guide-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 54px;
+  padding: 9px 10px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 13px;
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer.right-drawer--narrow .guide-row {
+  min-height: 50px;
+  padding: 8px 10px;
+}
+
+.app.workspace-surface .right.right-drawer.open.right-fullscreen .guide-row {
+  min-height: 54px;
+  padding: 9px 10px;
+}
+
+.app.workspace-surface .right.right-drawer .guide-row:hover {
+  border-color: rgba(15, 95, 212, 0.3);
+  background: var(--rp-quiet-bg-hover);
+  box-shadow: var(--rp-quiet-shadow-hover);
+}
+
+.app.workspace-surface .right.right-drawer .guide-row:focus-visible {
+  outline: none;
+  box-shadow: var(--rp-focus-ring);
+}
+
+.app.workspace-surface .right.right-drawer .guide-row-ico {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: rgba(15, 95, 212, 0.07);
+  color: var(--accent, #0f5fd4);
+}
+
+.app.workspace-surface .right.right-drawer .guide-row-text {
+  flex: 1 1 auto;
+}
+
+.app.workspace-surface .right.right-drawer .guide-row-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .guide-row-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app.workspace-surface .right.right-drawer .guide-empty {
+  padding: 22px 4px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+/* ---------- 顶栏：标签滚动区 → + → 右侧「唯一扩大 + 侧栏开关」（2026-12-08 裁定） ---------- */
+/* 有空间时滚动区按内容宽度，+ 紧跟最后可见 tab；标签溢出时滚动区收缩（min-width:0），+ 固定在其右缘。 */
+.app.workspace-surface .right.right-drawer .right-tabs-scroll {
+  flex: 0 1 auto;
+}
+
+/* + 是顶栏里独立于滚动容器的固定按钮（浏览器新标签按钮语义），不压缩、不被滚走。 */
+.app.workspace-surface .right.right-drawer .right-drawer-tabs > .rtab-plus {
+  flex: 0 0 auto;
+}
+
+/* 标签不挤压：横向滚动交给 .right-tabs-scroll，固定操作区永不被挤出。 */
+.app.workspace-surface .right.right-drawer .right-tabs-scroll .rtab {
+  flex: 0 0 auto;
+}
+
+/* ---------- 顶栏唯一「扩大 / 还原」按钮（2026-12-08 A 稿正式落地） ---------- */
+/* 用户裁定旧实心双三角 + 常驻圆底「太 low」；改为 16px / 1.5 圆端细线对角双向箭头：
+   扩大向外、还原向内；28×28 点击区、7px 圆角；常态透明无圆底，hover 浅蓝灰、focus-visible 清晰环；
+   与最右侧栏开关同色同视觉重量。⛔ 只作用本按钮，不改 .right-close（侧栏开关）的圆底与点击语义。 */
+.app.workspace-surface .right.right-drawer .right-expand-toggle {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-subtle, #5f6875);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.14s var(--rp-ease), color 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .right-expand-toggle:hover {
+  background: var(--surface-2, #eff2f8);
+  color: var(--ink, #1d1d1f);
+}
+
+.app.workspace-surface .right.right-drawer .right-expand-toggle:active {
+  transform: scale(0.96);
+}
+
+.app.workspace-surface .right.right-drawer .right-expand-toggle:focus-visible {
+  outline: 2px solid var(--accent, #0f5fd4);
+  outline-offset: 2px;
+}
+
+.app.workspace-surface .right.right-drawer .right-expand-toggle svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  overflow: visible;
+}
+
+/* 深色：hover 取浅蓝灰（与 A 稿 dark hover 一致），常态仍透明 */
+.app[data-theme="dark"].workspace-surface .right.right-drawer .right-expand-toggle:hover {
+  background: rgba(106, 166, 255, 0.16);
+  color: #9cc4ff;
+}
+
+/* ---------- 项目：主卡玻璃 + 文件树紧凑行 ---------- */
+.app.workspace-surface .right.right-drawer .right-projects-surface {
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .main-card {
+  padding: 12px 13px;
+  border: 1px solid var(--rp-glass-border);
+  border-radius: var(--rp-card-radius);
+  background: var(--rp-glass-card-bg);
+  box-shadow: var(--rp-glass-card-shadow);
+  backdrop-filter: blur(12px) saturate(1.18);
+  -webkit-backdrop-filter: blur(12px) saturate(1.18);
+  transition: border-color 0.15s var(--rp-ease), box-shadow 0.15s var(--rp-ease), background 0.15s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .main-card:hover {
+  border-color: var(--rp-glass-border-hover);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.8) inset,
+    0 2px 5px rgba(15, 23, 42, 0.04),
+    0 16px 34px -24px rgba(15, 23, 42, 0.28);
+}
+
+.app.workspace-surface .right.right-drawer .main-card .icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(15, 95, 212, 0.08);
+  color: var(--accent, #0f5fd4);
+}
+
+.app.workspace-surface .right.right-drawer .main-card .name {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.app.workspace-surface .right.right-drawer .main-card .meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .file-tree {
+  gap: 1px;
+}
+
+.app.workspace-surface .right.right-drawer .file-tree-node {
+  min-height: 26px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.app.workspace-surface .right.right-drawer .file-tree-node:hover {
+  background: var(--rp-quiet-bg);
+  color: var(--ink, #1d1d1f);
+}
+
+/* ---------- 变更 / 来源：行级半透明实底（长列表不 blur） ---------- */
+.app.workspace-surface .right.right-drawer .file-row {
+  min-width: 0;
+  max-width: 100%;
+  padding: 9px 11px;
+  margin-bottom: 6px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: var(--rp-row-radius);
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .file-row:hover {
+  border-color: var(--rp-glass-border-hover);
+  background: var(--rp-quiet-bg-hover);
+  box-shadow: var(--rp-quiet-shadow-hover);
+}
+
+.app.workspace-surface .right.right-drawer .file-row .file-main {
+  gap: 8px;
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .file-row .icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: rgba(120, 120, 128, 0.08);
+  color: var(--ink-subtle, #5f6875);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.app.workspace-surface .right.right-drawer .file-row .file-stack .name {
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.app.workspace-surface .right.right-drawer .file-row .file-sub {
+  font-size: 11px;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .file-row .stats-line {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.workspace-surface .right.right-drawer .file-row .file-actions .file-action-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .todo-row-arrow {
+  font-size: 12px;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+/* ---------- 产物：组卡玻璃、产物卡实底、空态轻卡 ---------- */
+.app.workspace-surface .right.right-drawer .gcard {
+  border: 1px solid var(--rp-glass-border);
+  border-radius: var(--rp-card-radius);
+  background: var(--rp-glass-card-bg);
+  box-shadow: var(--rp-artifact-group-shadow);
+  backdrop-filter: blur(12px) saturate(1.18);
+  -webkit-backdrop-filter: blur(12px) saturate(1.18);
+  overflow: hidden;
+}
+
+.app.workspace-surface .right.right-drawer .gcard.cur {
+  border-color: rgba(15, 95, 212, 0.28);
+  box-shadow: var(--rp-focus-ring), var(--rp-artifact-group-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .gc-head {
+  padding: 9px 12px 8px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.app.workspace-surface .right.right-drawer .gc-top {
+  margin-bottom: 4px;
+}
+
+.app.workspace-surface .right.right-drawer .gc-time,
+.app.workspace-surface .right.right-drawer .gc-n {
+  font-size: 10.5px;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+.app.workspace-surface .right.right-drawer .gc-q {
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.5;
+  color: var(--ink, #1d1d1f);
+}
+
+.app.workspace-surface .right.right-drawer .cur-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent, #0f5fd4);
+  font-size: 9.5px;
+}
+
+.app.workspace-surface .right.right-drawer .gc-body {
+  padding: 10px 11px 11px;
+}
+
+.app.workspace-surface .right.right-drawer .artifact-cards,
+.app.workspace-surface .right.right-drawer .artifact-cards.compact {
+  gap: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .artifact-card {
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: var(--rp-row-radius);
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-artifact-card-shadow);
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-cards.compact .artifact-card {
+  padding: 8px 9px;
+  gap: 8px;
+}
+
+.app.workspace-surface .right.right-drawer .artifact-card:hover {
+  border-color: var(--rp-glass-border-hover);
+  background: var(--rp-quiet-bg-hover);
+  box-shadow: var(--rp-artifact-card-shadow-hover);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-card .src {
+  border-radius: 999px;
+  padding: 3px 6px;
+}
+
+.app.workspace-surface .right.right-drawer .ac-name {
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.app.workspace-surface .right.right-drawer .ac-size {
+  font-size: 10.5px;
+}
+
+.app.workspace-surface .right.right-drawer .art-empty {
+  padding: 34px 18px;
+}
+
+.app.workspace-surface .right.right-drawer .art-empty .ae-ico {
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 15px;
+  background: var(--rp-quiet-bg);
+  color: var(--ink-tertiary, #8a93a2);
+  box-shadow: var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .art-empty .ae-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.app.workspace-surface .right.right-drawer .art-empty .ae-desc {
+  font-size: 12px;
+}
+
+/* ---------- 团队：卡头玻璃、成员/收件箱行卡 ---------- */
+.app.workspace-surface .right.right-drawer .team-section {
+  min-width: 0;
+}
+
+.app.workspace-surface .right.right-drawer .team-card {
+  padding: 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--rp-glass-border);
+  border-radius: var(--rp-card-radius);
+  background: var(--rp-glass-card-bg);
+  box-shadow: var(--rp-glass-card-shadow);
+  backdrop-filter: blur(12px) saturate(1.18);
+  -webkit-backdrop-filter: blur(12px) saturate(1.18);
+}
+
+.app.workspace-surface .right.right-drawer .team-card-head {
+  padding: 0 0 8px;
+  gap: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .team-card-head .team-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+}
+
+.app.workspace-surface .right.right-drawer .team-card-head .team-name {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.app.workspace-surface .right.right-drawer .team-card-head .team-lead {
+  font-size: 11px;
+}
+
+.app.workspace-surface .right.right-drawer .team-dissolve,
+.app.workspace-surface .right.right-drawer .team-add-member {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 999px;
+  background: transparent;
+  font-size: 10.5px;
+}
+
+/* 解散保持危险色 hover（原规则语义），只统一添加成员的 quiet hover。 */
+.app.workspace-surface .right.right-drawer .team-dissolve:hover {
+  background: rgba(198, 69, 69, 0.08);
+  color: var(--error, #b02d33);
+}
+
+.app.workspace-surface .right.right-drawer .team-add-member:hover {
+  background: var(--rp-quiet-bg);
+  color: var(--ink, #1d1d1f);
+}
+
+.app.workspace-surface .right.right-drawer .team-sub {
+  margin: 2px 0 8px;
+}
+
+.app.workspace-surface .right.right-drawer .team-members {
+  gap: 5px;
+}
+
+.app.workspace-surface .right.right-drawer .team-member {
+  padding: 9px 10px;
+  margin-bottom: 0;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: var(--rp-row-radius);
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .team-member:hover {
+  border-color: var(--rp-glass-border-hover);
+  background: var(--rp-quiet-bg-hover);
+  box-shadow: var(--rp-quiet-shadow-hover);
+}
+
+.app.workspace-surface .right.right-drawer .team-member .info .name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .team-member .info .type {
+  font-size: 11px;
+}
+
+.app.workspace-surface .right.right-drawer .team-inbox {
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: var(--rp-row-radius);
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .team-inbox-head {
+  padding: 9px 11px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .team-inbox-head:hover {
+  background: var(--rp-quiet-bg-hover);
+}
+
+.app.workspace-surface .right.right-drawer .team-msg {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.app.workspace-surface .right.right-drawer .team-add-circle {
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 10px;
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .team-add-circle:hover {
+  background: var(--rp-quiet-bg-hover);
+}
+
+/* ---------- 旧任务（Team / Todo / 子代理 / 异步 / 定时 / Workflow） ---------- */
+.app.workspace-surface .right.right-drawer .fold {
+  margin-bottom: 10px;
+}
+
+.app.workspace-surface .right.right-drawer .fold-head {
+  padding: 4px 6px;
+  border-radius: 8px;
+  gap: 6px;
+}
+
+.app.workspace-surface .right.right-drawer .fold-head:hover {
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .fold-caret {
+  font-size: 9px;
+}
+
+.app.workspace-surface .right.right-drawer .fold-action .add-schedule {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .todo-rows {
+  gap: 5px;
+}
+
+.app.workspace-surface .right.right-drawer .todo-row {
+  padding: 9px 11px;
+  margin-bottom: 0;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: var(--rp-row-radius);
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .todo-row.in-progress {
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .todo-row:hover {
+  border-color: var(--rp-glass-border-hover);
+  background: var(--rp-quiet-bg-hover);
+  box-shadow: var(--rp-quiet-shadow-hover);
+}
+
+.app.workspace-surface .right.right-drawer .todo-row-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .todo-row-sub {
+  font-size: 11px;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .todo-chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 999px;
+  background: var(--rp-quiet-bg);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-subtle, #5f6875);
+}
+
+.app.workspace-surface .right.right-drawer .todo-chip:hover {
+  border-color: rgba(15, 95, 212, 0.2);
+  color: var(--accent, #0f5fd4);
+}
+
+.app.workspace-surface .right.right-drawer .todo-chip.on {
+  border-color: rgba(15, 95, 212, 0.16);
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--ink, #1d1d1f);
+  font-weight: 650;
+  box-shadow: 0 0 0 1px rgba(15, 95, 212, 0.1), 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.app.workspace-surface .right.right-drawer .sub-more {
+  height: 28px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 999px;
+  background: var(--rp-quiet-bg);
+  font-weight: 550;
+}
+
+.app.workspace-surface .right.right-drawer .sub-more:hover {
+  background: var(--rp-quiet-bg-hover);
+}
+
+.app.workspace-surface .right.right-drawer .workflow-card {
+  padding: 10px 11px;
+  margin-bottom: 7px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: var(--rp-row-radius);
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+  transition: background 0.14s var(--rp-ease), border-color 0.14s var(--rp-ease), box-shadow 0.14s var(--rp-ease);
+}
+
+.app.workspace-surface .right.right-drawer .workflow-card:hover {
+  border-color: var(--rp-glass-border-hover);
+  background: var(--rp-quiet-bg-hover);
+  box-shadow: var(--rp-quiet-shadow-hover);
+}
+
+.app.workspace-surface .right.right-drawer .workflow-card.expanded {
+  border-color: rgba(15, 95, 212, 0.28);
+  box-shadow: var(--rp-focus-ring), var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .workflow-head {
+  gap: 7px;
+}
+
+.app.workspace-surface .right.right-drawer .workflow-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .workflow-status,
+.app.workspace-surface .right.right-drawer .workflow-meta,
+.app.workspace-surface .right.right-drawer .workflow-summary {
+  font-size: 11px;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .subagent-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.app.workspace-surface .right.right-drawer .subagent-kill,
+.app.workspace-surface .right.right-drawer .at-kill,
+.app.workspace-surface .right.right-drawer .workflow-kill,
+.app.workspace-surface .right.right-drawer .team-kill {
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 999px;
+  background: transparent;
+  font-size: 10.5px;
+}
+
+.app.workspace-surface .right.right-drawer .subagent-kill:hover,
+.app.workspace-surface .right.right-drawer .at-kill:hover,
+.app.workspace-surface .right.right-drawer .workflow-kill:hover,
+.app.workspace-surface .right.right-drawer .team-kill:hover {
+  border-color: rgba(198, 69, 69, 0.32);
+  background: rgba(198, 69, 69, 0.08);
+  color: var(--error, #b02d33);
+}
+
+.app.workspace-surface .right.right-drawer .team-remove {
+  border-radius: 7px;
+}
+
+/* ---------- 空态：统一无虚线轻卡（沿用 2026-10-28 裁定） ---------- */
+.app.workspace-surface .right.right-drawer .right-empty {
+  padding: 38px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+.app.workspace-surface .right.right-drawer .todo-empty {
+  padding: 12px 2px;
+  border: 0;
+  background: transparent;
+  font-size: 11.5px;
+  color: var(--ink-faint, #9aa3b2);
+}
+
+.app.workspace-surface .right.right-drawer .right-empty-rich {
+  padding: 40px 16px;
+}
+
+.app.workspace-surface .right.right-drawer .right-empty-rich .re-icon {
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 15px;
+  background: var(--rp-quiet-bg);
+  color: var(--ink-tertiary, #8a93a2);
+  box-shadow: var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .right-empty-rich .re-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.app.workspace-surface .right.right-drawer .right-empty-rich .re-desc {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.app.workspace-surface .right.right-drawer .right-empty-rich .re-action {
+  height: 28px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 999px;
+  background: var(--rp-quiet-bg);
+  font-size: 12.5px;
+}
+
+.app.workspace-surface .right.right-drawer .right-empty-rich .re-action:hover {
+  background: var(--rp-quiet-bg-hover);
+}
+
+/* ---------- 终端：只统一标签/动作/状态/空态外壳；⛔ 不碰 .term-screen / .xterm 高度链 ---------- */
+.app.workspace-surface .right.right-drawer .term-tabs {
+  gap: 3px;
+}
+
+.app.workspace-surface .right.right-drawer .term-tab {
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.app.workspace-surface .right.right-drawer .term-tab:hover {
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .term-tab.on {
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.app.workspace-surface .right.right-drawer .term-icon-btn {
+  width: 27px;
+  height: 27px;
+  border-radius: 8px;
+}
+
+.app.workspace-surface .right.right-drawer .term-icon-btn:hover:not(:disabled) {
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .term-cwd,
+.app.workspace-surface .right.right-drawer .term-status {
+  font-size: 10.5px;
+}
+
+.app.workspace-surface .right.right-drawer .term-empty {
+  padding: 0 24px;
+}
+
+.app.workspace-surface .right.right-drawer .term-empty .term-empty-icon {
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 15px;
+  background: var(--rp-quiet-bg);
+  box-shadow: var(--rp-quiet-shadow);
+}
+
+.app.workspace-surface .right.right-drawer .term-empty h3 {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.app.workspace-surface .right.right-drawer .term-empty p {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* ---------- 浏览器：地址条/按钮/空态；⛔ 不动 .browse-frame 与 sandbox ---------- */
+.app.workspace-surface .right.right-drawer .browse-tab {
+  gap: 9px;
+}
+
+.app.workspace-surface .right.right-drawer .browse-bar {
+  gap: 6px;
+}
+
+.app.workspace-surface .right.right-drawer .browse-input {
+  height: 30px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 9px;
+  background: var(--rp-quiet-bg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.app.workspace-surface .right.right-drawer .browse-input:focus {
+  outline: none;
+  border-color: rgba(15, 95, 212, 0.3);
+  box-shadow: 0 0 0 2px rgba(15, 95, 212, 0.08);
+}
+
+.app.workspace-surface .right.right-drawer .browse-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .browse-btn.ghost {
+  border: 1px solid var(--rp-quiet-border);
+  background: var(--rp-quiet-bg);
+  color: var(--ink-subtle, #5f6875);
+}
+
+.app.workspace-surface .right.right-drawer .browse-btn.ghost:hover:not(:disabled) {
+  background: var(--rp-quiet-bg-hover);
+}
+
+.app.workspace-surface .right.right-drawer .browse-note {
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+.app.workspace-surface .right.right-drawer .browse-empty {
+  gap: 8px;
+}
+
+.app.workspace-surface .right.right-drawer .browse-empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.app.workspace-surface .right.right-drawer .browse-empty-desc {
+  max-width: 280px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+/* ---------- 资源标签（embedded 产物 / 文件）：只改 chrome，内容区保持原样 ---------- */
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-modes {
+  gap: 3px;
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-mode {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-mode:hover {
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-mode.on {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--accent, #0f5fd4);
+  font-weight: 650;
+  box-shadow: 0 0 0 1px rgba(15, 95, 212, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-save,
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-cancel {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-list {
+  border-top-color: rgba(15, 23, 42, 0.06);
+  background: rgba(255, 255, 255, 0.34);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-item {
+  border-radius: 8px;
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-item:hover {
+  background: var(--rp-quiet-bg);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-item.on {
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--ink, #1d1d1f);
+  box-shadow: 0 0 0 1px rgba(15, 95, 212, 0.1);
+}
+
+.app.workspace-surface .right.right-drawer .artifact-dock.embedded .ad-meta {
+  border-top-color: rgba(15, 23, 42, 0.06);
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .file-view-header {
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .file-view-name {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .file-view-path {
+  font-size: 10.5px;
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .artifact-mode-switch {
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.08);
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .artifact-mode-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .artifact-mode-btn.on {
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--accent, #0f5fd4);
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .diff-tbtn:not(.save) {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--rp-quiet-border);
+  border-radius: 8px;
+  background: var(--rp-quiet-bg);
+  font-size: 11.5px;
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .diff-tbtn:not(.save):hover {
+  background: var(--rp-quiet-bg-hover);
+}
+
+/* 「保存」保留原 success 语义，只统一几何尺寸。 */
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .diff-tbtn.save {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.app.workspace-surface .right.right-drawer .file-view-modal.embedded .diff-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+}
+
+/* ---------- 无 backdrop-filter 的实底回退（浅色） ---------- */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .app.workspace-surface .right.right-drawer .main-card,
+  .app.workspace-surface .right.right-drawer .gcard,
+  .app.workspace-surface .right.right-drawer .team-card,
+  .app.workspace-surface .right.right-drawer .rp-tab-panel::before {
+    background: var(--surface-1, #fff);
+  }
+}
+
+/* ---------- 深色：tokens 整体切到深底 + 玻璃卡实底语义 ---------- */
+.app[data-theme="dark"].workspace-surface .right.right-drawer {
+  --rp-glass-border: rgba(255, 255, 255, 0.1);
+  --rp-glass-border-hover: rgba(255, 255, 255, 0.16);
+  --rp-glass-card-bg: linear-gradient(180deg, rgba(38, 45, 57, 0.6), rgba(30, 36, 46, 0.46));
+  --rp-glass-card-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.05) inset,
+    0 4px 16px rgba(0, 0, 0, 0.3);
+  --rp-quiet-bg: rgba(255, 255, 255, 0.05);
+  --rp-quiet-bg-hover: rgba(255, 255, 255, 0.09);
+  --rp-quiet-border: rgba(255, 255, 255, 0.08);
+  --rp-quiet-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --rp-quiet-shadow-hover: 0 4px 12px rgba(0, 0, 0, 0.32);
+  /* 深色产物卡外影：与浅色同层次（近距压边界 + 远距托起），用中性黑避免发灰。 */
+  --rp-artifact-card-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.28),
+    0 6px 16px -10px rgba(0, 0, 0, 0.50);
+  --rp-artifact-card-shadow-hover:
+    0 1px 2px rgba(0, 0, 0, 0.32),
+    0 6px 16px -10px rgba(0, 0, 0, 0.58);
+  --rp-artifact-group-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.05) inset,
+    0 2px 6px rgba(0, 0, 0, 0.25),
+    0 12px 26px -18px rgba(0, 0, 0, 0.55);
+  --rp-focus-ring: 0 0 0 2px rgba(121, 174, 255, 0.16);
+}
+
+/* 内容级外壳深色：与 run-tab 深色面板同一配方（只作用在视觉层；根仍无滤镜）。 */
+.app[data-theme="dark"].workspace-surface .right.right-drawer .rp-tab-panel::before {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(180deg, rgba(44, 51, 64, 0.66), rgba(29, 35, 45, 0.52));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 2px 6px rgba(0, 0, 0, 0.28),
+    0 34px 80px -46px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(26px) saturate(1.2);
+  -webkit-backdrop-filter: blur(26px) saturate(1.2);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .gc-head,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .file-view-modal.embedded .file-view-header {
+  border-bottom-color: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .team-msg {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .todo-chip.on,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-dock.embedded .ad-mode.on,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-dock.embedded .ad-item.on,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .file-view-modal.embedded .artifact-mode-btn.on {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f5f5f7;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-dock.embedded .ad-modes {
+  border-bottom-color: rgba(255, 255, 255, 0.07);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-dock.embedded .ad-list {
+  border-top-color: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-dock.embedded .ad-meta {
+  border-top-color: rgba(255, 255, 255, 0.07);
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .term-tab.on {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f5f5f7;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .right-empty-rich .re-icon,
+.app[data-theme="dark"].workspace-surface .right.right-drawer .art-empty .ae-ico {
+  color: var(--ink-tertiary, #8a93a2);
+}
+
+/* 产物来源角标：浅色版的深绿/灰在深底对比不足，只调角标自身。 */
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-card .src.deliverables {
+  background: rgba(93, 184, 114, 0.18);
+  color: #8fe0a2;
+}
+
+.app[data-theme="dark"].workspace-surface .right.right-drawer .artifact-card .src.project-write {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink-tertiary, #a8a6a0);
+}
+
+/* ---------- 深色 + 无 blur 回退 ---------- */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .main-card,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .gcard,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .team-card,
+  .app[data-theme="dark"].workspace-surface .right.right-drawer .rp-tab-panel::before {
+    background: #1e242e;
+  }
+}
+
+/* ---------- 降低动态效果偏好 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .app.workspace-surface .right.right-drawer .main-card,
+  .app.workspace-surface .right.right-drawer .gcard,
+  .app.workspace-surface .right.right-drawer .file-row,
+  .app.workspace-surface .right.right-drawer .artifact-card,
+  .app.workspace-surface .right.right-drawer .team-member,
+  .app.workspace-surface .right.right-drawer .todo-row,
+  .app.workspace-surface .right.right-drawer .workflow-card,
+  .app.workspace-surface .right.right-drawer .guide-row,
+  .app.workspace-surface .right.right-drawer .ro-recent-row {
+    transition: none;
+  }
+}

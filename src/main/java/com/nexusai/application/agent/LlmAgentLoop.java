@@ -3927,8 +3927,12 @@ public class LlmAgentLoop implements AgentLoop {
         com.nexusai.application.agent.loop.AgentLoopContext mainCtx;
         if (contextFactory != null) {
             // [P3-③] 生产：factory.forSession 构造 ctx + 会话级可变状态（实例引用共享）+ override 事件通道
+            // [ws-template-override] 第 6 参透传 per-run `this.wsTemplate`（setStreamContext 注入，
+            //   生产可为 ReactProgressRelay 等 SimpMessagingTemplate 子类）。不传则 factory.build 用
+            //   全局 STOMP 单例，事件绕过 per-run 通道 → REACT 运行期 relay 收不到实时帧。
             mainCtx = contextFactory.forSession(this.streamTopic, this.streamSessionId,
-                streamUserMessageId, buildSessionStateFromInstance(), this.overrideEventPublisher);
+                streamUserMessageId, buildSessionStateFromInstance(), this.overrideEventPublisher,
+                this.wsTemplate);
         } else {
             // 非 Spring 场景（单测 new LlmAgentLoop）fallback：从实例字段装配（等价 toLoopContext 语义）
             mainCtx = buildMainLoopContext();
@@ -9446,16 +9450,13 @@ public class LlmAgentLoop implements AgentLoop {
             //   消息写进主会话状态（CC 侧靠隔离上下文天然隔离）。子代理（FORK/SUBAGENT/
             //   HOOK_AGENT）不在此判据内，行为不变。
             if (msg != null && !QuerySource.isBackgroundForkSource(params.querySource())) {
-                // [D10 双视图] 选边 = modelView()（模型面）。post-sampling hook 拿到的
-                //   PostSamplingContext.messages 是 CC `REPLHookContext.messages` 等价物
-                //   （postSamplingHooks.ts:53-60）→ 其源 = query.ts:1288-1289 的 messagesForQuery。
-                //   ⚠️ 计划与代码不符（如实记录）：审计 §八 的"约 10 个消费点"清单把本点写作
-                //   「PostSamplingContext( 的 messages 实参」并假设它吃的是"已投影的 state"，
-                //   实际改造前源码是 `params.messages()`（QueryParams.forLoop 在 run() 入口捕获的
-                //   **活引用**，见审计 §八 绕过点 4）—— 即入口投影对它**根本不生效**，它一直拿全量。
-                //   本批按 CC 语义改为 modelView()：这是**有意**的对齐修复（消掉一个既有绕过点），
-                //   不是"视图从哪来"的机械替换，登记在报告中。
-                java.util.List<com.nexusai.model.session.dto.ChatMessageDto> psBase = state.modelView();
+                // [D10 双视图 · 2026-12-06 修正] 选边 = **messagesForQuery**（本轮请求级投影：boundary
+                //   剥离 + snip + microcompact + collapse 之后的真实出站列表），不是 state.modelView()。
+                //   CC 真源：query.ts:1288-1289 的 REPLHookContext.messages 就是 messagesForQuery；
+                //   modelView() 是这些请求级投影**之前**的视图 ⇒ 与主请求前缀不一致时，SM/EXTRACT
+                //   fork 的 prompt cache 从第一条被投影的消息处断开（实测 fork input 198K 只命中 49K，
+                //   主链同前缀命中 262K/262K）。本条只改 hook 拿到的消息列表，不改主请求 wire。
+                java.util.List<com.nexusai.model.session.dto.ChatMessageDto> psBase = messagesForQuery;
                 // [SM/fork 模型直传] hook 的 toolUseContext 必须是「本轮真正模型」的上下文：
                 //   params.toolUseContext() 是 run 级 TUC，effectiveModelName 恒空 → SM fork 会话模型
                 //   直传解析拿不到模型 → model=null → provider 回落 mock（假回复、永不 Edit）。用本轮

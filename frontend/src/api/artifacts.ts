@@ -79,17 +79,49 @@ export interface ArtifactContent {
 }
 
 /**
+ * 产物内容版本（同 id 更新时的可靠 revision）。
+ *
+ * <p>后端同文件改写复用 artifactId，只把 updatedAt/sizeBytes 变新（见 SessionArtifactService
+ * upsert 分支）。把这三个字段拼成字符串作为内容缓存键：任一变化 ⇒ 已打开的预览应重取。
+ * 空值保留空段（历史行可能没有 updatedAt/sizeBytes/localPath）。
+ */
+export function artifactRevisionOf(
+  a: Pick<SessionArtifactDto, 'updatedAt' | 'sizeBytes' | 'localPath'>,
+): string {
+  return [a.updatedAt ?? '', a.sizeBytes ?? '', a.localPath ?? ''].join('|')
+}
+
+/**
+ * 给内容请求 URL 追加版本参数（cache bust）。
+ *
+ * <p>只用于 raw/content 这类内容端点；list/鉴权等请求不带。已有 query 时用 `&` 追加，
+ * 不吞掉原参数。先拆出 `#fragment` 再追加：版本参数必须落在 query 里，不能被塞进 fragment。
+ */
+export function withVersionQuery(url: string, version?: string | null): string {
+  if (!version) return url
+  const hashAt = url.indexOf('#')
+  const base = hashAt >= 0 ? url.slice(0, hashAt) : url
+  const fragment = hashAt >= 0 ? url.slice(hashAt) : ''
+  const sep = base.includes('?') ? '&' : '?'
+  return `${base}${sep}v=${encodeURIComponent(version)}${fragment}`
+}
+
+/**
  * 产物原始字节端点（**绝对**地址）。
  *
  * <p>dev 下 {@link BASE_URL} 是相对路径（走 vite proxy）⇒ 补页源 origin；
  * 打包版 {@link BASE_URL} 已是绝对地址（Tauri WebView 里相对路径指向 WebView 自己 ⇒ 全废）。
  * 「在浏览器中打开」要交给系统浏览器（openUrl），必须是绝对地址 ⇒ 统一在这里收口。
+ *
+ * <p>{@code version} 只用于预览内容请求的缓存失效（同 id 更新后必须拿到新字节）；
+ * 「在浏览器中打开」等外部动作不传，避免缓存 key 泄漏到用户可见地址。
  */
-export function artifactRawUrl(sessionId: string, artifactId: string): string {
+export function artifactRawUrl(sessionId: string, artifactId: string, version?: string | null): string {
   const path = `/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/raw`
-  if (BASE_URL.startsWith('http')) return `${BASE_URL}${path}`
-  const origin = typeof location !== 'undefined' ? location.origin : ''
-  return `${origin}${BASE_URL}${path}`
+  const url = BASE_URL.startsWith('http')
+    ? `${BASE_URL}${path}`
+    : `${typeof location !== 'undefined' ? location.origin : ''}${BASE_URL}${path}`
+  return withVersionQuery(url, version)
 }
 
 /** 保存产物内容后的返回（写回归档副本，不动项目源文件）。 */
@@ -102,9 +134,12 @@ export interface ArtifactSaveResult {
 export const artifactsApi = {
   list: (sessionId: string) =>
     api<SessionArtifacts>(`/sessions/${encodeURIComponent(sessionId)}/artifacts`),
-  content: (sessionId: string, artifactId: string) =>
+  content: (sessionId: string, artifactId: string, version?: string | null) =>
     api<ArtifactContent>(
-      `/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/content`),
+      withVersionQuery(
+        `/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
+        version,
+      )),
   /**
    * 产物原始字节（GET .../artifacts/{id}/raw）。
    *

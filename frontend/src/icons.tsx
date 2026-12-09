@@ -262,6 +262,44 @@ export const Icon = {
     14,
   ),
 
+  /**
+   * 对角三角形 · 最大化（左上 + 右下）。
+   *
+   * <p>路径逐字复用 `components/layout/TitleBar.tsx` 窗口绿钮现有 SVG（viewBox 10×10，
+   * 实心 fill）—— 用户 2026-12-07 明确「最大化应该是对角三角形，而不是正方形」。
+   * 面板全屏使用此图标；原生窗口红绿灯按钮本身保持不变。
+   */
+  MaximizeDiagonal: ({ size = 10, className, style }: IconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      fill="currentColor"
+      className={className ? `svg-icon ${className}` : 'svg-icon'}
+      style={style}
+      aria-hidden="true"
+    >
+      <path d="M1.6 1.6h4.4L1.6 6z" />
+      <path d="M8.4 8.4H4l4.4-4.4z" />
+    </svg>
+  ),
+
+  /** 对角三角形 · 还原（右上 + 左下，最大化态镜像）。路径同 TitleBar 还原态。 */
+  RestoreDiagonal: ({ size = 10, className, style }: IconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      fill="currentColor"
+      className={className ? `svg-icon ${className}` : 'svg-icon'}
+      style={style}
+      aria-hidden="true"
+    >
+      <path d="M8.4 1.6v4.4h-4.4z" />
+      <path d="M1.6 8.4V4h4.4z" />
+    </svg>
+  ),
+
   /** Convenience pass-through for callers that want raw size override. */
   Raw: baseProps,
 }

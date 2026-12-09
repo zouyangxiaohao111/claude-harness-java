@@ -108,6 +108,15 @@ public class ResponsesSdkProvider implements LlmProvider {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.nexusai.domain.provider.ProviderService providerService;
 
+    /**
+     * Responses 是否允许服务端存储 response（{@code nexusai.responses.store-response}，默认 false）。
+     *
+     * <p>false ⇒ 请求恒 {@code store=false}，且**不发** {@code previous_response_id}（每轮全量）；
+     * true ⇒ {@code store=true}，允许增量续接。无 Spring 上下文（单测直接 new）时保持 false。
+     */
+    @org.springframework.beans.factory.annotation.Value("${nexusai.responses.store-response:false}")
+    private boolean storeResponse = false;
+
     /** Responses over WebSocket 会话池（codex 端点专用）。 */
     private final ResponsesWsManager wsManager = new ResponsesWsManager();
 
@@ -391,7 +400,8 @@ public class ResponsesSdkProvider implements LlmProvider {
             // ── 增量判定（对齐 pi requestBodiesMatchExceptInput：除 input/previous_response_id 外全等） ──
             String previousResponseId = null;
             List<ResponseInputItem> toSend = input;
-            if (st.session != null && !st.session.isClosed()
+            if (storeResponse
+                && st.session != null && !st.session.isClosed()
                 && st.lastResponseId != null
                 && !st.conversationDigests.isEmpty()
                 && fingerprint.equals(st.fingerprint)
@@ -425,7 +435,8 @@ public class ResponsesSdkProvider implements LlmProvider {
                     }
 
                     ResponsesClientEvent.ResponseCreate request = buildWsRequest(modelName, instructions,
-                        toSend, sdkTools, maxOutputTokens, sessionId, resolvedEffort, previousResponseId);
+                        toSend, sdkTools, maxOutputTokens, sessionId, resolvedEffort, previousResponseId,
+                        storeResponse);
                     if (log.isDebugEnabled()) {
                         log.debug("[responses-ws] session={} model={} input={} send={} prev={} retry={}",
                             sessionId, modelName, input.size(), toSend.size(), previousResponseId, transportRetries);
@@ -631,11 +642,12 @@ public class ResponsesSdkProvider implements LlmProvider {
                                                                       Integer maxOutputTokens,
                                                                       String promptCacheKey,
                                                                       String reasoningEffort,
-                                                                      String previousResponseId) {
+                                                                      String previousResponseId,
+                                                                      boolean storeResponse) {
         ResponsesClientEvent.ResponseCreate.Builder b = ResponsesClientEvent.ResponseCreate.builder()
             .model(modelName)
             .inputOfResponse(input == null ? List.of() : input)
-            .store(false)
+            .store(storeResponse)
             .stream(true)
             .parallelToolCalls(true)
             .toolChoice(ToolChoiceOptions.AUTO)
@@ -1519,7 +1531,7 @@ public class ResponsesSdkProvider implements LlmProvider {
         ResponseCreateParams.Builder b = ResponseCreateParams.builder()
             .model(modelName)
             .inputOfResponse(input == null ? List.of() : input)
-            .store(false);
+            .store(storeResponse);
         if (instructions != null && !instructions.isBlank()) {
             b.instructions(instructions);
         }

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.nexusai.application.agent.QuerySource;
 import com.nexusai.application.agent.lsp.PromptCacheBreakDetection;
 import com.nexusai.application.agent.prompt.SystemPromptBlock;
 import com.nexusai.application.agent.tool.AbortController;
@@ -211,7 +212,7 @@ public class OpenAiSdkProvider implements LlmProvider {
         doStream(config, modelName, joined, history, tools, effortValue, null,
             onChunk, onAssistantMessage, onToolCallComplete, onReasoningChunk,
             onStreamingFallback, aborted, onError, onComplete, scope,   // [usage-gateway] scope 透传（含 sink）
-            streamIdleControl);   // [看门狗] 末参透传
+            streamIdleControl, querySource);   // [看门狗] 末参 + 探针分桶来源
     }
 
     /**
@@ -258,7 +259,9 @@ public class OpenAiSdkProvider implements LlmProvider {
         doStream(config, modelName, systemPrompt, history, tools, effortValue, thinkingConfig,
             onChunk, onAssistantMessage, onToolCallComplete, onReasoningChunk,
             onStreamingFallback, aborted, onError, onComplete, scope,   // [usage-gateway] scope 透传（含 sink）
-            streamIdleControl);   // [看门狗] 末参透传
+            streamIdleControl,
+            // 本重载（hook agent / thinkingConfig）接口无 querySource；探针按主链桶记账
+            null);   // [看门狗] 末参 + 探针分桶来源
     }
 
     /**
@@ -322,7 +325,9 @@ public class OpenAiSdkProvider implements LlmProvider {
                           Runnable onComplete,
                           LlmCallScope scope,
                           // [流空闲看门狗] 末参（读超时武装 + 触发标记 + stall 映射）
-                          com.nexusai.infra.llm.StreamIdleControl streamIdleControl) {
+                          com.nexusai.infra.llm.StreamIdleControl streamIdleControl,
+                          // 探针分桶来源（CC querySource；null = 无来源，按主链桶）
+                          String querySource) {
         if (config == null || !config.isUsable()) {
             // [usage-gateway] 尝试结局之一（请求未发出，无任何 usage 数据）—— 如实报 EMPTY+UNKNOWN+FAILED
             //   （不伪造估算值；下游按 LlmUsageSnapshot.hasTokens() 过滤零值行）。
@@ -373,13 +378,18 @@ public class OpenAiSdkProvider implements LlmProvider {
                     ? streamIdleControl.idleTimeoutMs() : null);
             // [DEC-04] 流式请求开启 stream_options.include_usage=true → final chunk 携带 usage
             // （OpenAI streaming 默认不返回 usage；对齐 CC Anthropic 流式 always-on usage）
+            // 探针分桶：后台 fork（session_memory / extract_memories / compact / auto_dream）与主链
+            // 共用同一 sessionId，但 prompt 不同 ⇒ 若记进主链桶会顶掉主链 turn、并踩脏主链的
+            // 「上一条 input/cacheRead」基线（实测把主链的 98% 依赖的基线踩成 24.9% 响应）。
+            // 对齐侧查询：fork 走 chain=side 独立桶；只有 repl_main_thread 类来源算主链。
+            QuerySource qs = QuerySource.fromString(querySource);
+            boolean streamingMainChain = qs == null || !QuerySource.isBackgroundForkSource(qs);
             ChatCompletionCreateParams params = buildRequestParams(
                 sdkModelName(modelName), systemPrompt, history, tools,
                 null, thinkingConfig != null && "disabled".equals(thinkingConfig.type()),
                 null, effortValue, null,
-                // includeUsage=true（流式 usage 采集）+ streamingMainChain=true（探针链标记：
-                // 本路径是唯一会在 :343 打「响应」探针的路径 ⇒ 与响应行同桶，1:1 可对排）。
-                true, true,
+                // includeUsage=true + streamingMainChain（主链 / fork 分桶，见上）
+                true, streamingMainChain,
                 // [D 可观测性 2026-09-24] 本次真的会注入的自定义 header 数（与 buildClient 内的注入
                 //   同源：同一 config.extraHeaders() + 同一谓词 ProviderHeaderInjector.isInjectableHeader）
                 //   ⇒ 探针行 hdrs=0 即指认「这条请求零自定义 header 出去」（fork 家族也走本路径 ⇒ 全覆盖）。
@@ -505,7 +515,7 @@ public class OpenAiSdkProvider implements LlmProvider {
             //   ⛔ 非流式 chatWithOptions* 不接此线：那条链路没有 [usage-push] 对排需求，
             //   且侧查询（标题/解释器/分类器）会把同会话的「上一条 input」基线踩脏。
             logHeadProbeResponse(sessionId, state.inputTokens,
-                state.cacheReadInputTokens, state.cacheCreationInputTokens);
+                state.cacheReadInputTokens, state.cacheCreationInputTokens, streamingMainChain);
             finished.set(true);
             try {
                 response.close();
@@ -1202,6 +1212,9 @@ public class OpenAiSdkProvider implements LlmProvider {
         if (outbound != null) {
             builder.proxy(outbound);
         }
+        // OpenAI 兼容 SSE 的必填字段修复（装饰器）· 不按 host/模型名选择：中转站域名同样生效；
+        // 合规分片零改动（只在缺 index 时才重写）。见 OpenAiSseSchemaRepairInterceptor。
+        builder.addInterceptor(new OpenAiSseSchemaRepairInterceptor());
         // [codex-cache-affinity 2026-11-18] ChatGPT Codex 订阅通道按 `session_id` 请求头做
         //   prompt cache 亲和：缺这条头时，同一会话的连续请求会被路由到不同后端分片，
         //   `input_tokens_details.cached_tokens` 大多返回 0（实测该会话 26 次调用仅 6 次命中：
@@ -1482,7 +1495,7 @@ public class OpenAiSdkProvider implements LlmProvider {
                 log.debug("OpenAiSdkProvider 发送边界配对修复: {} → {} 条（悬挂 tool_use/孤儿 tool_result）",
                     history.size(), outbound.size());
             }
-            for (ChatCompletionMessageParam param : toSdkMessageParams(outbound)) {
+            for (ChatCompletionMessageParam param : toSdkMessageParams(outbound, modelName)) {
                 b.addMessage(param);
                 sentMessageCount++;
             }
@@ -1599,10 +1612,15 @@ public class OpenAiSdkProvider implements LlmProvider {
      * 由 ToolResultApplier 产出 structured_output attachment）。
      */
     public static List<ChatCompletionMessageParam> buildSdkMessages(List<ChatMessageDto> history) {
+        return buildSdkMessages(history, null);
+    }
+
+    /** 带目标模型的版本：供 Gemini thought signature 回放判据（null = 不回放，旧调用方零变化）。 */
+    static List<ChatCompletionMessageParam> buildSdkMessages(List<ChatMessageDto> history, String modelName) {
         if (history == null) return new ArrayList<>();
         // [P1 发送边界配对修复] 与 buildRequestParams(:660) 同源同语义 —— 测试驱动路径与生产路径
         //   共用 ToolResultPairingRepair.ensureToolResultPairing（CC claude.ts:1324 唯一调用点同款）。
-        return toSdkMessageParams(ToolResultPairingRepair.ensureToolResultPairing(history));
+        return toSdkMessageParams(ToolResultPairingRepair.ensureToolResultPairing(history), modelName);
     }
 
     /**
@@ -1625,6 +1643,11 @@ public class OpenAiSdkProvider implements LlmProvider {
      * {@link #buildSdkMessages}）⇒ wire 形状恒等，不会出现「生产丢图 / 测试不丢图」的分裂。
      */
     static List<ChatCompletionMessageParam> toSdkMessageParams(List<ChatMessageDto> repaired) {
+        return toSdkMessageParams(repaired, null);
+    }
+
+    /** 带目标模型的版本（Gemini thought signature 回放判据；null = 零改动）。 */
+    static List<ChatCompletionMessageParam> toSdkMessageParams(List<ChatMessageDto> repaired, String modelName) {
         List<ChatCompletionMessageParam> msgs = new ArrayList<>();
         if (repaired == null) return msgs;
         // 待冲刷的 image part（来自本段连续 tool 消息）—— 段末统一作为一条 role=user 承载消息送出
@@ -1635,7 +1658,7 @@ public class OpenAiSdkProvider implements LlmProvider {
                 msgs.add(toSdkImageCarrierMessage(pendingImages));
                 pendingImages.clear();
             }
-            ChatCompletionMessageParam param = toSdkMessage(m);
+            ChatCompletionMessageParam param = toSdkMessage(m, modelName);
             if (param != null) msgs.add(param);
             // ⛔ 只收「真的上了 wire 的 tool 消息」的 image（tool 消息被丢弃 ⇒ 其 image 一并不承载）
             if (isTool && param != null) {
@@ -1686,6 +1709,11 @@ public class OpenAiSdkProvider implements LlmProvider {
     }
 
     static ChatCompletionMessageParam toSdkMessage(ChatMessageDto m) {
+        return toSdkMessage(m, null);
+    }
+
+    /** 带目标模型的版本：Gemini thought signature 回放（null / 非 Gemini → 零改动）。 */
+    static ChatCompletionMessageParam toSdkMessage(ChatMessageDto m, String modelName) {
         if (m == null || m.role() == null) return null;
         final String text = m.content() == null ? "" : m.content();
         return switch (m.role()) {
@@ -1736,20 +1764,27 @@ public class OpenAiSdkProvider implements LlmProvider {
                 //   tool_call_id 必须存在于前置 assistant 消息的 tool_calls —— 多轮 loop 下丢弃即 400）
                 if (m.toolCalls() != null && !m.toolCalls().isEmpty()) {
                     List<ChatCompletionMessageToolCall> tcs = new ArrayList<>();
+                    // Gemini 签名只贴第一个 tool_call（官方：并行调用仅首个带签名，回传也放首个）
+                    boolean signatureApplied = false;
                     for (ToolCallDto tc : m.toolCalls()) {
                         if (tc == null || tc.id() == null || tc.id().isBlank()
                             || tc.name() == null || tc.name().isBlank()) {
                             continue;
                         }
-                        tcs.add(ChatCompletionMessageToolCall.ofFunction(
+                        ChatCompletionMessageFunctionToolCall.Builder tcb =
                             ChatCompletionMessageFunctionToolCall.builder()
-                            .id(tc.id())
-                            .type(JsonValue.from("function"))
-                            .function(ChatCompletionMessageFunctionToolCall.Function.builder()
-                                .name(tc.name())
-                                .arguments(tc.arguments() == null ? "{}" : tc.arguments())
-                                .build())
-                            .build()));
+                                .id(tc.id())
+                                .type(JsonValue.from("function"))
+                                .function(ChatCompletionMessageFunctionToolCall.Function.builder()
+                                    .name(tc.name())
+                                    .arguments(tc.arguments() == null ? "{}" : tc.arguments())
+                                    .build());
+                        if (!signatureApplied) {
+                            // 有真签名→贴真的；无→贴官方免检标签；非 Gemini 目标→零改动
+                            GeminiThoughtSignature.restore(tcb, m.thinkingSignature(), modelName);
+                            signatureApplied = true;
+                        }
+                        tcs.add(ChatCompletionMessageToolCall.ofFunction(tcb.build()));
                     }
                     if (!tcs.isEmpty()) {
                         b.toolCalls(tcs);
@@ -2245,6 +2280,10 @@ public class OpenAiSdkProvider implements LlmProvider {
                         tca.index = k;
                         return tca;
                     });
+                    // Gemini 3/4 的 thought signature 在 extra_content 里（非 Gemini 恒 null → 零影响）
+                    if (toolCall.signature == null) {
+                        toolCall.signature = GeminiThoughtSignature.capture(tc._additionalProperties());
+                    }
                     tc.id().ifPresent(id -> toolCall.id = id);
                     if (tc.type().isPresent()) {
                         toolCall.type = tc.type().get().toString();
@@ -2308,9 +2347,16 @@ public class OpenAiSdkProvider implements LlmProvider {
     /** 把 state 打包成 AssistantMessage（流结束时调用）。 */
     AssistantMessage buildAssistantMessage(OpenAiStreamState state) {
         List<ToolUseBlock> blocks = new ArrayList<>(state.toolCalls.size());
+        // Gemini 签名只挂在第一个 function call 上（官方：并行调用仅首块带签名）⇒ 取最小 index
+        OpenAiToolCallAccumulator signed = null;
         for (OpenAiToolCallAccumulator acc : state.toolCalls.values()) {
             blocks.add(acc.toBlock());
+            if (acc.signature != null && !acc.signature.isBlank()
+                && (signed == null || acc.index < signed.index)) {
+                signed = acc;
+            }
         }
+        String thinkingSignature = signed == null ? null : signed.signature;
         // [DEC-04] usage 全字段透传（OpenAI prompt/completion/cached → CC input/output/cache_read）
         // [B2-R1/R2] cache_creation_input_tokens 现由 DeepSeek prompt_cache_miss_tokens 填充
         //   （非流式 extractUsage 已于 2026-08-25 接入，本处补流式对称）。
@@ -2342,7 +2388,8 @@ public class OpenAiSdkProvider implements LlmProvider {
             state.reasoning.toString(),
             apiError,
             usage,
-            state.requestId
+            state.requestId,
+            thinkingSignature
         );
     }
 
@@ -2680,6 +2727,13 @@ public class OpenAiSdkProvider implements LlmProvider {
      */
     static void logHeadProbeResponse(String sessionId, long inputTokens,
                                      long cacheRead, long cacheCreation) {
+        // 兼容旧调用（测试 / 主链）：默认主链桶
+        logHeadProbeResponse(sessionId, inputTokens, cacheRead, cacheCreation, true);
+    }
+
+    static void logHeadProbeResponse(String sessionId, long inputTokens,
+                                     long cacheRead, long cacheCreation,
+                                     boolean streamingMainChain) {
         if (!log.isInfoEnabled()) {
             return;
         }
@@ -2688,8 +2742,8 @@ public class OpenAiSdkProvider implements LlmProvider {
             long prevRead;
             long turn;
             synchronized (HEAD_PROBE_STATE) {
-                // 恒主链桶：本方法只在 doStream（流式主链）被调，其出站行也记在主链桶
-                HeadProbeState st = headProbeStateLocked(sessionId, true);
+                // 与出站同桶：主链与后台 fork 各自维护基线（fork 的 prompt 不同，不能踩主链）
+                HeadProbeState st = headProbeStateLocked(sessionId, streamingMainChain);
                 prevInput = st.lastInputTokens;
                 prevRead = st.lastCacheReadTokens;
                 turn = st.lastTurn;
@@ -2704,10 +2758,11 @@ public class OpenAiSdkProvider implements LlmProvider {
             String hitRate = inputTokens > 0L
                 ? String.format(Locale.ROOT, "%.1f%%", cacheRead * 100.0 / inputTokens)
                 : "-";
-            log.info("[前缀缓存探针] 响应 sessionId={} turn={} input={} cacheRead={} cacheCreate={} 命中率={} "
+            log.info("[前缀缓存探针] 响应 sessionId={} turn={} chain={} input={} cacheRead={} cacheCreate={} 命中率={} "
                     + "上一条input={} 掉幅(上一条input-本次cacheRead)={} 上一条cacheRead={} "
                     + "cacheRead跌幅={} cacheBreak判定={}",
-                sessionId, turn, inputTokens, cacheRead, cacheCreation, hitRate,
+                sessionId, turn, streamingMainChain ? "stream" : "side",
+                inputTokens, cacheRead, cacheCreation, hitRate,
                 prevInput, dropVsPrevInput, prevRead, dropVsPrevRead, cacheBreakLike);
         } catch (Exception e) {
             log.warn("[前缀缓存探针] 响应掉幅计算失败: {}", e.toString());

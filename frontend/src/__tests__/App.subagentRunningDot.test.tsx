@@ -60,7 +60,7 @@ vi.mock('@/api/projects', () => ({ projectApi: { list: vi.fn(async () => []), cr
 vi.mock('@/api/market', () => ({ marketApi: {} }))
 vi.mock('@/api/command', () => ({ commandApi: { list: vi.fn(async () => []), executeBuiltin: vi.fn() } }))
 vi.mock('@/api/tasks', () => ({
-  tasksApi: { stopAllTasks: vi.fn(), backgroundAll: vi.fn(), list: vi.fn(async () => []) },
+  tasksApi: { stopAllTasks: vi.fn(), backgroundAll: vi.fn(), list: vi.fn(async () => []), listSnapshot: vi.fn(async () => null) },
 }))
 vi.mock('@/api/settings', () => ({ settingsApi: { get: vi.fn(async () => ({ theme: 'dark', fontSize: 14, animationsEnabled: true })), update: vi.fn() } }))
 vi.mock('@/api/attachment', () => ({ attachmentApi: { config: vi.fn(async () => ({ localRead: false })) } }))
@@ -68,7 +68,7 @@ vi.mock('@/api/claudeMd', () => ({
   getIncludeStatus: vi.fn(async () => ({ needsApproval: false, files: [] })),
   describeIncludeStatusProbeFailure: () => null,
 }))
-vi.mock('@/api/socket', () => ({ sendPermissionResponse: vi.fn(), createSocketClient: () => null }))
+vi.mock('@/api/socket', () => ({ sendPermissionResponse: vi.fn(), createSocketClient: () => null, onSocketConnect: () => () => {} }))
 vi.mock('@/utils/projectFolder', () => ({ selectProjectFolder: vi.fn(async () => null) }))
 vi.mock('@/utils/debugLog', () => ({ debugLog: vi.fn(async () => {}) }))
 vi.mock('@/components/modals/DiffModal', () => ({ DiffModal: () => null }))

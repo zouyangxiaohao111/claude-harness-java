@@ -1,0 +1,161 @@
+/* ============================================================================
+ * 全应用滚动条「默认隐藏 / 悬停·滚动显示」（2026-12-08 用户裁定）
+ * ----------------------------------------------------------------------------
+ * 目标：滚动条静止时视觉隐藏但**宽度不变**（不抖动布局）。2026-12-09 用户最终裁定
+ *       “不仅是主对话，任何一个页面都是如此”：鼠标停在内容区/焦点进入一律不显示，
+ *       只有指针精确进入滚动条轨道、连续快滚、或键盘主动滚动时才显示细拇指；
+ *       滚动停止 900ms 后直接隐去。
+ *
+ * 实现分两条通道，**都不改任何宽度/gutter**（这是「不抖」的前提）：
+ *   A. 走 ::-webkit-scrollbar 通道的元素（全站默认 8px、.diff-pane 6px、
+ *      .kb-folder-tree 4px 等）：只把 thumb/track 的背景色压透明，显示时换色。
+ *   B. 原本声明了标准 scrollbar-width: thin 的容器（Chromium 实际 10px）：
+ *      只覆盖标准 scrollbar-color（透明 ↔ 主题色），**保留 thin 的 10px**。
+ *      ⛔ 千万不能对 scrollbar-width:auto 的元素设置非 auto 的 scrollbar-color：
+ *         实测（probe11）那会把 8px 自定义条打回 15px 原生条，布局立刻抖 7px。
+ *
+ * 原生滚动条颜色不可过渡/动画（探针：transition/@keyframes 采样均为终值），
+ * 故这里**不做淡出**，只有「900ms 后直接消失」；也不加任何 transition。
+ *
+ * 门控：JS 安装成功才给 <html> 打 data-sb-autohide；JS 失败则本文件所有规则
+ * 全不生效 → 自动退回「常显」（fail-open），不会把滚动条永久弄丢。
+ * ==========================================================================*/
+
+/* --- 拇指配色：跟随容器文字色，自动适配浅色/深色/portal/KB 白底 ---------------
+ * color-mix + currentColor 让拇指在深色底上偏亮、浅色底上偏暗，无需按主题逐个写；
+ * 不支持 color-mix 的引擎退回固定浅色值（WebView2 151 / Chromium 151 均支持）。 */
+:root {
+  --sb-thumb: rgba(20, 24, 31, 0.32);
+  --sb-thumb-drag: rgba(20, 24, 31, 0.55);
+  /* thin 通道的「常显色」：默认 transparent；无 hover / 高对比模式下由媒体查询改成可见色 */
+  --sb-thin-thumb: transparent;
+}
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+  :root {
+    --sb-thumb: color-mix(in srgb, currentColor 32%, transparent);
+    --sb-thumb-drag: color-mix(in srgb, currentColor 55%, transparent);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * A. WebKit 通道：默认透明（轨道/角落同样透明）
+ * -------------------------------------------------------------------------*/
+html[data-sb-autohide]::-webkit-scrollbar-thumb,
+html[data-sb-autohide] *::-webkit-scrollbar-thumb {
+  background-color: transparent !important;
+}
+
+html[data-sb-autohide]::-webkit-scrollbar-track,
+html[data-sb-autohide] *::-webkit-scrollbar-track,
+html[data-sb-autohide]::-webkit-scrollbar-corner,
+html[data-sb-autohide] *::-webkit-scrollbar-corner {
+  background-color: transparent !important;
+}
+
+/* 显示：只认 JS 精确标记（2026-12-09 用户裁定“任何页面都是如此”）。
+ * ⛔ 不再用 :has(*:hover) / :focus-within —— 鼠标停在内容区、键盘焦点进入都不显示；
+ * 只有指针精确进入滚动条轨道（.sb-hover）、连续快滚或键盘滚动（.sb-scrolling）才显示。
+ * 根元素 html 自身的 viewport 滚动条不在 `*` 后代选择器覆盖范围内，故单独列出。 */
+html[data-sb-autohide].sb-hover::-webkit-scrollbar-thumb,
+html[data-sb-autohide] .sb-hover::-webkit-scrollbar-thumb,
+html[data-sb-autohide].sb-scrolling::-webkit-scrollbar-thumb,
+html[data-sb-autohide] .sb-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--sb-thumb) !important;
+}
+html[data-sb-autohide].sb-scrolling::-webkit-scrollbar-thumb,
+html[data-sb-autohide] .sb-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--sb-thumb-drag) !important;
+}
+
+/* ---------------------------------------------------------------------------
+ * B. 标准 scrollbar-width: thin 容器：保留 thin 实际 10px，只切颜色
+ * 选择器快照见 evidence/implementation/width-mapping.md（对应 globals.css 与
+ * kb-*.css 里所有 Chromium 生效的 scrollbar-width: thin 落点）。
+ * -------------------------------------------------------------------------*/
+html[data-sb-autohide] :is(
+  .kp-detail-body,
+  .ws-hp-list,
+  .ws-peer-list,
+  .inbox-list,
+  .app.workspace-surface .right-drawer-body,
+  .app.workspace-surface .right-tabs-scroll,
+  .kb-scope .kb-activity-filter-options,
+  .kb-scope .provider-select-popup.wk-popover .t-popup__content,
+  .kb-scope .aside_box .menu_top,
+  .kb-scope .folder-picker__list,
+  .kb-scope .tag-filter-panel--documents .tag-filter-panel__body,
+  .kb-scope .tag-picker-list,
+  .kb-scope .kb-folder-tree__body,
+  .kb-scope .igv-strip,
+  .kb-scope .igv-info__content,
+  .kb-scope .igv-info__details
+) {
+  scrollbar-color: var(--sb-thin-thumb) transparent !important;
+}
+
+html[data-sb-autohide] :is(
+  .kp-detail-body,
+  .ws-hp-list,
+  .ws-peer-list,
+  .inbox-list,
+  .app.workspace-surface .right-drawer-body,
+  .app.workspace-surface .right-tabs-scroll,
+  .kb-scope .kb-activity-filter-options,
+  .kb-scope .provider-select-popup.wk-popover .t-popup__content,
+  .kb-scope .aside_box .menu_top,
+  .kb-scope .folder-picker__list,
+  .kb-scope .tag-filter-panel--documents .tag-filter-panel__body,
+  .kb-scope .tag-picker-list,
+  .kb-scope .kb-folder-tree__body,
+  .kb-scope .igv-strip,
+  .kb-scope .igv-info__content,
+  .kb-scope .igv-info__details
+):is(.sb-hover, .sb-scrolling) {
+  scrollbar-color: var(--sb-thumb) transparent !important;
+}
+
+/* ---------------------------------------------------------------------------
+ * 第三方自绘条豁免
+ * -------------------------------------------------------------------------*/
+/* Univer 表格用 .univer-scrollbar-thin 自绘原生条（颜色走 --scrollbar-thumb），
+ * 属「已有常显行为」，不被全局透明压掉。Monaco / xterm 6 用的是自有 DOM 滑块，
+ * 不走原生滚动条，本文件天然不影响。 */
+html[data-sb-autohide] .univer-scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb, rgba(0, 0, 0, 0.2)) !important;
+}
+html[data-sb-autohide] .univer-scrollbar-thin::-webkit-scrollbar-track {
+  background-color: var(--scrollbar-track, transparent) !important;
+}
+
+/* ---------------------------------------------------------------------------
+ * 可访问性 / 无 hover 设备：常显
+ * -------------------------------------------------------------------------*/
+/* 触屏与「无 hover 的粗指针」没有可靠的悬停反馈 ⇒ 常显细拇指，避免唯一位置反馈丢失。
+ * 根元素（html）的 viewport 滚动条也必须在内。 */
+@media (hover: none), (pointer: coarse) {
+  :root { --sb-thin-thumb: var(--sb-thumb); }
+  html[data-sb-autohide]::-webkit-scrollbar-thumb,
+  html[data-sb-autohide] *::-webkit-scrollbar-thumb {
+    background-color: var(--sb-thumb) !important;
+  }
+}
+
+/* 高对比模式：默认隐藏不满足非文本对比（probe10：仍是透明）⇒ 常显且用系统色。 */
+@media (forced-colors: active) {
+  :root { --sb-thin-thumb: ButtonText; }
+  html[data-sb-autohide]::-webkit-scrollbar-thumb,
+  html[data-sb-autohide] *::-webkit-scrollbar-thumb {
+    background-color: ButtonText !important;
+  }
+}
+
+/* 用户要求「更多对比度」：常显不透明拇指（probe12 实测 contrast:more 下透明隐藏不可接受）。 */
+@media (prefers-contrast: more) {
+  :root { --sb-thin-thumb: currentColor; }
+  html[data-sb-autohide]::-webkit-scrollbar-thumb,
+  html[data-sb-autohide] *::-webkit-scrollbar-thumb {
+    background-color: currentColor !important;
+  }
+}
+
+/* prefers-reduced-motion：本文件不含任何 transition/animation，天然满足（无需额外分支）。 */

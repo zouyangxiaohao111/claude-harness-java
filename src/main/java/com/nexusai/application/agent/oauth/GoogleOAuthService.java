@@ -201,8 +201,8 @@ public class GoogleOAuthService {
     }
 
     /**
-     * token 端点专用 client：Google 端点不在 {@code OutboundProxy} 的代理白名单里，
-     * 设置页配了出站线路时应无条件走代理（与 Claude 链同口径），⛔ 不改 OutboundProxy。
+     * token 端点专用 client：OAuth 端点（oauth2.googleapis.com）不一定命中 provider 主机的
+     * 代理白名单，设置页配了出站线路时应无条件走代理（与 Claude 链同口径）。
      */
     static HttpClient newTokenHttpClient() {
         return HttpClient.newBuilder()

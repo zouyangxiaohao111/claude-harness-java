@@ -293,6 +293,14 @@ public class AnthropicSdkProvider implements LlmProvider {
         if (config.baseUrl() != null && !config.baseUrl().isBlank()) {
             builder.baseUrl(normalizeBaseUrl(config.baseUrl()));
         }
+        // 出站代理：按 baseUrl 主机判断，只对境外提供商域名生效（与 OpenAiSdkProvider 同口径）。
+        // baseUrl 留空 = SDK 默认 https://api.anthropic.com（境外）⇒ 同样走设置页的出站线路。
+        String proxyTarget = (config.baseUrl() == null || config.baseUrl().isBlank())
+            ? "https://api.anthropic.com" : config.baseUrl();
+        java.net.Proxy outbound = OutboundProxy.httpProxyFor(proxyTarget);
+        if (outbound != null) {
+            builder.proxy(outbound);
+        }
         if (readIdleMs != null && readIdleMs > 0) {
             // ⚠️ javac 无法直呼 Kotlin 方法名 `default`（Java 关键字）⇒ 经反射桥取默认实例，
             //   再 toBuilder() 只覆盖 read 档（其余三档保持 SDK 默认——行为零偏移）。
@@ -2902,6 +2910,11 @@ public class AnthropicSdkProvider implements LlmProvider {
             return;
         }
         String signature = m.thinkingSignature() == null ? "" : m.thinkingSignature();
+        // 其它 provider 的签名信封（Gemini gemini_tool_call / Responses responses_output）不是
+        // Anthropic 签名，原样发出去会被真 Claude 校验拒绝 ⇒ 当空签名（本仓 DeepSeek 端点接受空串）。
+        if (ThinkingSignatureEnvelopes.kindOf(signature) != null) {
+            signature = "";
+        }
         blocks.add(ContentBlockParam.ofThinking(ThinkingBlockParam.builder()
             .thinking(m.reasoning())
             .signature(signature)

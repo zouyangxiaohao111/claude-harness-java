@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProvidersPanel } from '../ProvidersPanel'
 import type { Provider } from '@/api/types'
+import type { BuiltinProviderStatus } from '@/api/providers'
 import type { UseProviders } from '@/hooks/useProviders'
 
 /**
@@ -32,6 +33,7 @@ vi.mock('@/api/providers', () => ({
 }))
 
 import { putHttpProxy, testHttpProxy } from '@/api/settings'
+import { providerApi } from '@/api/providers'
 
 const PROVIDER: Provider = {
   id: 'p-1', name: 'DeepSeek', type: 'openai_compatible',
@@ -111,5 +113,35 @@ describe('ProvidersPanel · 出站代理脱敏', () => {
     expect(testHttpProxy).toHaveBeenCalledWith('http://user:****@127.0.0.1:7897')
     expect(putHttpProxy).toHaveBeenCalledWith('http://user:****@127.0.0.1:7897')
     expect(container.textContent).not.toContain('端口写在冒号后面')
+  })
+
+  /**
+   * 境外提供商（「国际」组内置品牌）必须能填出站代理 —— 否则受限网络下
+   * 「从提供商读取模型」直接 connect timeout，表现为 Google Gemini 导入不了模型。
+   */
+  it('「国际」组提供商（Google Gemini）渲染出站代理入口', async () => {
+    vi.mocked(providerApi.listBuiltin).mockResolvedValueOnce([{
+      key: 'gemini', group: '国际', name: 'Google Gemini', type: 'openai_compatible',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      subtitle: '', configured: true, providerId: 'p-1', providerName: 'DeepSeek',
+      modelCount: 0,
+      connections: [{ id: 'p-1', name: 'DeepSeek', modelCount: 0, enabled: true }],
+      models: null,
+    }] as BuiltinProviderStatus[])
+    await draw()
+    expect(document.getElementById('pv-http-proxy-intl-p-1')).toBeTruthy()
+  })
+
+  it('「国内」组提供商不渲染出站代理入口（始终直连）', async () => {
+    vi.mocked(providerApi.listBuiltin).mockResolvedValueOnce([{
+      key: 'deepseek', group: '国内', name: 'DeepSeek', type: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      subtitle: '', configured: true, providerId: 'p-1', providerName: 'DeepSeek',
+      modelCount: 0,
+      connections: [{ id: 'p-1', name: 'DeepSeek', modelCount: 0, enabled: true }],
+      models: null,
+    }] as BuiltinProviderStatus[])
+    await draw()
+    expect(document.getElementById('pv-http-proxy-intl-p-1')).toBeNull()
   })
 })

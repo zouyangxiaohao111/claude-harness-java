@@ -906,7 +906,7 @@ public class ProviderService {
                     : "无法解密 API key", null);
         }
         String testUrl = resolveRemoteBaseUrl(r, p) + "/models";
-        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        HttpClient client = newModelsHttpClient(testUrl);
         long t0 = System.nanoTime();
         try {
             // 请求组装复用 buildModelsRequest（与 fetchRemoteModels 单一真源）——
@@ -985,7 +985,7 @@ public class ProviderService {
         }
         String modelsUrl = resolveRemoteBaseUrl(r, p) + "/models";
         try {
-            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+            HttpClient client = newModelsHttpClient(modelsUrl);
             HttpRequest req = buildModelsRequest(r, p, apiKey, modelsUrl).build();
             HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
             int sc = resp.statusCode();
@@ -998,7 +998,7 @@ public class ProviderService {
             if (sc < 200 || sc >= 300) {
                 return new RemoteModelsResponse(false, List.of(), "HTTP " + sc);
             }
-            List<RemoteModelDto> models = parseRemoteModels(resp.body());
+            List<RemoteModelDto> models = normalizeGoogleModelIds(modelsUrl, parseRemoteModels(resp.body()));
             return new RemoteModelsResponse(true, models,
                 "读取到 " + models.size() + " 个模型");
         } catch (java.net.ConnectException ce) {
@@ -1029,6 +1029,20 @@ public class ProviderService {
         }
         String url = (p.getBaseUrl() == null ? "" : p.getBaseUrl()).trim();
         return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+    }
+
+    /**
+     * 远端探测（{@code /models}）用的 HttpClient：境外提供商按设置页「出站线路」走代理，
+     * 国内 / 本地始终直连（判据同对话链 {@link com.nexusai.infra.llm.OutboundProxy}）。
+     *
+     * <p>WHY 必须显式挂钩：{@code test()} / {@code fetchRemoteModels()} 是用户点「从提供商读取」的
+     * 唯一入口；不挂钩时境外域名在受限网络下直接 connect timeout，表现为「导入不了模型」。
+     */
+    private static HttpClient newModelsHttpClient(String url) {
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10));
+        java.net.ProxySelector selector = com.nexusai.infra.llm.OutboundProxy.selectorFor(url);
+        if (selector != null) builder.proxy(selector);
+        return builder.build();
     }
 
     /**
@@ -1098,6 +1112,37 @@ public class ProviderService {
         } catch (Exception e) {
             log.warn("parseRemoteModels failed: {}", e.toString());
             return List.of();
+        }
+    }
+
+    /**
+     * Google 原生 {@code /models} 返回资源名（{@code models/gemini-4-*}），而 OpenAI 兼容层
+     * 与档位绑定要的是裸 ID（{@code gemini-4-*}）。
+     *
+     * <p>WHY 在导入边界统一去前缀：档位存的是 {@code providerName/modelName}，模型行若带
+     * {@code models/} 前缀 ⇒ 解析不到 ⇒ 界面显示「未配置」（2026-12-06 实测）。
+     * 仅对 googleapis.com 生效，其它厂商的 id 原样保留；去前缀后去重。
+     */
+    private static List<RemoteModelDto> normalizeGoogleModelIds(String url, List<RemoteModelDto> models) {
+        if (models.isEmpty() || !isGoogleApiHost(url)) return models;
+        List<RemoteModelDto> out = new ArrayList<>(models.size());
+        Set<String> seen = new HashSet<>();
+        for (RemoteModelDto m : models) {
+            String id = m.id();
+            if (id != null && id.startsWith("models/")) id = id.substring("models/".length());
+            if (id == null || id.isBlank() || !seen.add(id)) continue;
+            out.add(new RemoteModelDto(id, m.name(), m.contextWindow(), m.maxOutputTokens()));
+        }
+        return out;
+    }
+
+    /** 是否 Google Generative Language 主机（含其子域）。 */
+    private static boolean isGoogleApiHost(String url) {
+        try {
+            String host = URI.create(url).getHost();
+            return host != null && (host.equals("googleapis.com") || host.endsWith(".googleapis.com"));
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 

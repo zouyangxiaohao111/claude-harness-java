@@ -167,6 +167,11 @@ interface SessionListProps {
 /** flatHistory 下的单一隐式组键（不渲染组标题，故该键不出现在界面上）。 */
 const FLAT_GROUP_KEY = '__flat__'
 
+/** 「更早」展开状态键：与项目 id 共用 expandedOlder，用前缀避免撞键。 */
+const PINNED_OLDER_KEY = '__pinned__'
+const FAMILY_OLDER_PREFIX = '__family__:'
+const FAMILY_OLDER_BLOCK_KEY = '__family_older__'
+
 /** 相对时间标签：今天 / 昨天 / 前天 / N天前（≤7）/ 月-日（更早） */
 function formatRelativeTime(iso?: string): string {
   if (!iso) return ''
@@ -228,8 +233,8 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
   const [imOpen, setImOpen] = useState(true)
   /** 派生块内按「源」分组：已收起的源 id 集合（默认全部展开）。 */
   const [collapsedFamilyRoots, setCollapsedFamilyRoots] = useState<Set<string>>(new Set())
-  /** [folder-group] 项目分组内「更早」子组：用户手动展开过的组键集合（默认全部收起）。
-   *  当前会话落在「更早」里时由渲染派生强制展开（见 olderOpen），不写进本集合。 */
+  /** [folder-group] 「更早」子组（项目分组 / 置顶 / 派生共用）：用户手动展开过的组键集合（默认全部收起）。
+   *  当前会话落在「更早」里时由渲染派生强制展开（renderOlderSubGroup），不写进本集合。 */
   const [expandedOlder, setExpandedOlder] = useState<Set<string>>(new Set())
   /** 悬停的家族根 id：同族行一起高亮（跨块 —— 置顶里的创建者 ↔ 派生块里的子会话）。 */
   const [hoverFamily, setHoverFamily] = useState<string | null>(null)
@@ -392,8 +397,20 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
     )
   }
 
+  /**
+   * [folder-group 2026-11-26 · 2026-12-04 扩展到置顶/派生] 是否归入「更早」：
+   * 超过 OLDER_THAN_DAYS 天未更新；运行中 / 待处理豁免（长任务的 updatedAt 可能很旧）。
+   */
+  const isOlderForFold = (s: SessionDto) => isOlderSession(s.updatedAt ?? s.createdAt)
+    && runningSessionIds?.has(s.id) !== true
+    && pendingSessionIds?.has(s.id) !== true
+
   const pinnedSessions = sessions.filter((s) => s.pinned === true)
   const unpinnedSessions = sessions.filter((s) => s.pinned !== true)
+  // 置顶块同样按「更早」拆分（与项目分组同一口径）；flatHistory 平铺不拆。
+  const pinnedSorted = sortSessionsWithPinned(pinnedSessions)
+  const pinnedRecent = pinnedSorted.filter((s) => !isOlderForFold(s))
+  const pinnedOlder = pinnedSorted.filter(isOlderForFold)
 
   // [session-family] 家族色与派生数（纯展示，不参与排序/权限）。
   //   家族 = 沿 derivedFromSessionId 上溯到根；同族同色，两个根两种色。
@@ -430,6 +447,22 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
     }
     return [...byRoot.values()].sort((a, b) => b.latest - a.latest)
   })()
+  /**
+   * 派生组是否整组归档：以「源」自身时间判定（2026-12-04 用户：派生的源也要并入更早）；
+   * 源已删时退化为组内最新时间。组内有运行/待处理成员 ⇒ 不归档（与项目分组同一豁免，
+   * 避免把正在跑的会话藏起来）。
+   */
+  const isOlderFamilyGroup = (group: { rootId: string; members: SessionDto[]; latest: number }) => {
+    const root = sessionById.get(group.rootId)
+    const sourceOlder = root
+      ? isOlderForFold(root)
+      : (group.latest > 0 && isOlderSession(new Date(group.latest).toISOString()))
+    if (!sourceOlder) return false
+    return group.members.every((m) =>
+      runningSessionIds?.has(m.id) !== true && pendingSessionIds?.has(m.id) !== true)
+  }
+  const familyRecentGroups = familyGroups.filter((g) => !isOlderFamilyGroup(g))
+  const familyOlderGroups = familyGroups.filter(isOlderFamilyGroup)
   // 项目分组只放「未置顶 + 非 IM + 非家族」——置顶 / IM / 家族已在上面的视图块里，不再重复。
   //   ⚠️ flatHistory 是「平铺、无分组标题」的旧口径：不启用三块拆分，会话全部留在平铺列表里。
   const projectSessions = flatHistory
@@ -596,6 +629,121 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
         </div>
       )}
     </div>
+    )
+  }
+
+  /**
+   * 「更早」子组（项目分组 / 置顶 / 派生共用同一形态与展开状态）：
+   * 默认收起；当前会话落在其中时强制展开，保证可见。
+   */
+  const renderOlderSubGroup = (key: string, older: SessionDto[]) => {
+    if (older.length === 0) return null
+    const open = expandedOlder.has(key) || older.some((s) => s.id === activeSession)
+    const toggle = () => setExpandedOlder((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key); else next.add(key)
+      return next
+    })
+    return (
+      <>
+        <div
+          className="older-head"
+          onClick={toggle}
+          role="button"
+          aria-expanded={open}
+          title="超过 3 天未更新的会话"
+        >
+          <GroupChev open={open} />
+          <svg className="older-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </svg>
+          <span className="older-label">更早</span>
+          <span className="older-badge">{older.length}</span>
+        </div>
+        {open && older.map((s) => renderSessionRow(s))}
+      </>
+    )
+  }
+
+  /**
+   * 派生块的单个「源」组：源渲染成组标题（可折叠子会话），组内子会话再按「更早」拆分。
+   * 抽成函数是因为「较新的源组」与派生块「更早」里的旧源组要渲染同一结构。
+   * `foldChildren=false`：旧源组整组已归档，组内不再二次折叠（一次展开全显示）。
+   */
+  const renderFamilyGroup = (
+    group: { rootId: string; color: string; members: SessionDto[]; latest: number },
+    foldChildren = true,
+  ) => {
+    const rootSession = sessionById.get(group.rootId)
+    const open = !collapsedFamilyRoots.has(group.rootId)
+    const toggle = () => setCollapsedFamilyRoots((prev) => {
+      const next = new Set(prev)
+      if (next.has(group.rootId)) next.delete(group.rootId); else next.add(group.rootId)
+      return next
+    })
+    const children = group.members.filter((m) => m.id !== group.rootId)
+    const recentChildren = children.filter((m) => !isOlderForFold(m))
+    const olderChildren = children.filter(isOlderForFold)
+    return (
+      <div className="family-group" key={group.rootId}>
+        {/* 「源」= 完整会话行（hover / 状态点 / 时间 / ⋯ 菜单与别处一致），
+            标题后多一个 chevron 只折叠该源的子会话。创建者已删时退化为只用 id 的静态行。 */}
+        {rootSession ? (
+          renderSessionRow(rootSession, { open, onToggle: toggle })
+        ) : (
+          <div className="session-item has-family source-missing" style={{ '--fam': group.color } as CSSProperties}>
+            <span className="fam-bar" aria-hidden="true" />
+            <button
+              type="button"
+              className="session-collapse-btn"
+              aria-expanded={open}
+              aria-label={open ? '收起该源的派生会话' : '展开该源的派生会话'}
+              onClick={(e) => { e.stopPropagation(); toggle() }}
+            >
+              <ChevronIcon open={open} />
+            </button>
+            <span className="title">{group.rootId}（源已删除）</span>
+            <span className="time">{group.members.length}</span>
+          </div>
+        )}
+        {open && (foldChildren ? recentChildren : children).map((m) => renderSessionRow(m))}
+        {open && foldChildren && renderOlderSubGroup(FAMILY_OLDER_PREFIX + group.rootId, olderChildren)}
+      </div>
+    )
+  }
+
+  /** 派生块的「更早」：整组归档（源也并入），展开后仍按「源组」渲染。 */
+  const renderOlderFamilyGroups = () => {
+    if (familyOlderGroups.length === 0) return null
+    const open = expandedOlder.has(FAMILY_OLDER_BLOCK_KEY)
+      || familyOlderGroups.some((g) => g.members.some((m) => m.id === activeSession))
+    const toggle = () => setExpandedOlder((prev) => {
+      const next = new Set(prev)
+      if (next.has(FAMILY_OLDER_BLOCK_KEY)) next.delete(FAMILY_OLDER_BLOCK_KEY)
+      else next.add(FAMILY_OLDER_BLOCK_KEY)
+      return next
+    })
+    const count = familyOlderGroups.reduce((n, g) => n + g.members.length, 0)
+    return (
+      <>
+        <div
+          className="older-head"
+          onClick={toggle}
+          role="button"
+          aria-expanded={open}
+          title="超过 3 天未更新的派生会话（含创建者）"
+        >
+          <GroupChev open={open} />
+          <svg className="older-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </svg>
+          <span className="older-label">更早</span>
+          <span className="older-badge">{count}</span>
+        </div>
+        {open && familyOlderGroups.map((g) => renderFamilyGroup(g, false))}
+      </>
     )
   }
 
@@ -781,7 +929,14 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
               <span className="label-right">{renderRunBadges(pinnedSessions)}</span>
             </div>
           )}
-          {(flatHistory || pinnedOpen) && sortSessionsWithPinned(pinnedSessions).map((s) => renderSessionRow(s))}
+          {(flatHistory || pinnedOpen) && (flatHistory
+            ? pinnedSorted.map((s) => renderSessionRow(s))
+            : (
+              <>
+                {pinnedRecent.map((s) => renderSessionRow(s))}
+                {renderOlderSubGroup(PINNED_OLDER_KEY, pinnedOlder)}
+              </>
+            ))}
         </div>
       )}
 
@@ -810,42 +965,8 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
             <span className="count">{derivedSessions.length}</span>
             <span className="label-right">{renderRunBadges(derivedSessions)}</span>
           </div>
-          {derivedOpen && familyGroups.map((group) => {
-            const rootSession = sessionById.get(group.rootId)
-            const open = !collapsedFamilyRoots.has(group.rootId)
-            const toggle = () => setCollapsedFamilyRoots((prev) => {
-              const next = new Set(prev)
-              if (next.has(group.rootId)) next.delete(group.rootId); else next.add(group.rootId)
-              return next
-            })
-            return (
-              <div className="family-group" key={group.rootId}>
-                {/* 「源」= 完整会话行（hover / 状态点 / 时间 / ⋯ 菜单与别处一致），
-                    标题后多一个 chevron 只折叠该源的子会话。创建者已删时退化为只用 id 的静态行。 */}
-                {rootSession ? (
-                  renderSessionRow(rootSession, { open, onToggle: toggle })
-                ) : (
-                  <div className="session-item has-family source-missing" style={{ '--fam': group.color } as CSSProperties}>
-                    <span className="fam-bar" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="session-collapse-btn"
-                      aria-expanded={open}
-                      aria-label={open ? '收起该源的派生会话' : '展开该源的派生会话'}
-                      onClick={(e) => { e.stopPropagation(); toggle() }}
-                    >
-                      <ChevronIcon open={open} />
-                    </button>
-                    <span className="title">{group.rootId}（源已删除）</span>
-                    <span className="time">{group.members.length}</span>
-                  </div>
-                )}
-                {open && group.members
-                  .filter((m) => m.id !== group.rootId)
-                  .map((m) => renderSessionRow(m))}
-              </div>
-            )
-          })}
+          {derivedOpen && familyRecentGroups.map((g) => renderFamilyGroup(g))}
+          {derivedOpen && renderOlderFamilyGroups()}
         </div>
       )}
 
@@ -918,18 +1039,8 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
         // [folder-group] 超过 3 天的会话收进「更早」子组（默认收起）；flatHistory 平铺不拆。
         // ⚠️ 运行中 / 待处理会话豁免（即使 updatedAt 旧也不收）——保住 2026-11-23 run-block
         //   「运行中会话仍留在项目分组、不隐藏」的不变量（updatedAt 只跟用户消息走，长任务可能旧）。
-        const isOlder = (s: SessionDto) => isOlderSession(s.updatedAt ?? s.createdAt)
-          && runningSessionIds?.has(s.id) !== true
-          && pendingSessionIds?.has(s.id) !== true
-        const recent = flatHistory ? sorted : sorted.filter((s) => !isOlder(s))
-        const older = flatHistory ? [] : sorted.filter((s) => isOlder(s))
-        // 当前会话落在「更早」里 ⇒ 强制展开（保证可见，与 groupsDefaultCollapsed 自动展开当前组同语义）。
-        const olderOpen = expandedOlder.has(key) || older.some((s) => s.id === activeSession)
-        const toggleOlder = () => setExpandedOlder((prev) => {
-          const next = new Set(prev)
-          if (next.has(key)) next.delete(key); else next.add(key)
-          return next
-        })
+        const recent = flatHistory ? sorted : sorted.filter((s) => !isOlderForFold(s))
+        const older = flatHistory ? [] : sorted.filter(isOlderForFold)
         return (
           <div key={key} className="left-section">
             {/* flatHistory：不渲染分组标题 —— 会话平铺，无项目/文件夹分组概念 */}
@@ -962,26 +1073,7 @@ export function SessionList({ sessions, activeSession, switchSession, projectPat
             )}
             {recent.map((s) => renderSessionRow(s))}
             {/* [folder-group] 「更早」子组：时钟图标 + 计数徽章 + 上间距软分隔（不画线），默认收起。 */}
-            {older.length > 0 && (
-              <>
-                <div
-                  className="older-head"
-                  onClick={toggleOlder}
-                  role="button"
-                  aria-expanded={olderOpen}
-                  title="超过 3 天未更新的会话"
-                >
-                  <GroupChev open={olderOpen} />
-                  <svg className="older-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <circle cx="12" cy="12" r="9" />
-                    <path d="M12 7v5l3 2" />
-                  </svg>
-                  <span className="older-label">更早</span>
-                  <span className="older-badge">{older.length}</span>
-                </div>
-                {olderOpen && older.map((s) => renderSessionRow(s))}
-              </>
-            )}
+            {renderOlderSubGroup(key, older)}
           </div>
         )
       })}

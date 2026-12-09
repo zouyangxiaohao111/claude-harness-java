@@ -55,8 +55,9 @@ describe('SessionList · [V283] 置顶', () => {
         <SessionList
           sessions={[
             // 未置顶的 updatedAt 更新 —— 旧口径下它才该排第一
-            mkSession('sess-normal', 'p-1', '2026-09-12T23:59:59Z'),
-            mkSession('sess-pin', 'p-1', '2026-09-01T00:00:00Z', true),
+            // 日期用近期：旧会话会被「更早」子组默认收起（2026-12-04 置顶块也归档）
+            mkSession('sess-normal', 'p-1', new Date().toISOString()),
+            mkSession('sess-pin', 'p-1', new Date(Date.now() - 86_400_000).toISOString(), true),
           ]}
           activeSession="sess-normal"
           switchSession={vi.fn()}

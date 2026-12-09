@@ -284,7 +284,10 @@ export const MarkdownTextV2 = memo(function MarkdownTextV2({
     const localAnchor = target.closest('a[data-local-file]') as HTMLAnchorElement | null
     if (localAnchor) {
       e.preventDefault()
-      void openLocalFile(localAnchor.getAttribute('data-local-file') ?? '')
+      const abs = localAnchor.getAttribute('data-local-file') ?? ''
+      // 宿主注入 onOpenLocal（统一右栏）时优先；未注入沿旧通道交系统默认程序。
+      if (linkOptions.onOpenLocal) { linkOptions.onOpenLocal(abs); return }
+      void openLocalFile(abs)
       return
     }
 
@@ -305,6 +308,7 @@ export const MarkdownTextV2 = memo(function MarkdownTextV2({
         // 兜底：渲染器没改写成 data-local-file 的绝对本地路径（自定义 renderer 宿主）
         const absolute = localFilePathOf(href)
         if (absolute !== null) {
+          if (linkOptions.onOpenLocal) { linkOptions.onOpenLocal(absolute); return }
           void openLocalFile(absolute)
           return
         }
@@ -312,6 +316,7 @@ export const MarkdownTextV2 = memo(function MarkdownTextV2({
           void (async () => {
             const abs = await resolveLocalPath(href, null)
             if (!abs) return
+            if (linkOptions.onOpenLocal) { linkOptions.onOpenLocal(abs); return }
             const result = await openLocalFileInternally(abs)
             if (result === 'opened') return
             // 无内部预览器 / html 过大：退回系统默认程序
@@ -461,6 +466,8 @@ export const MarkdownTextV2 = memo(function MarkdownTextV2({
                   void (async () => {
                     const abs = await resolveLocalPath(href, path)
                     if (!abs) return
+                    // 注入 onOpenLocal ⇒ 「客户端内打开」也走统一右栏；未注入沿旧独立窗预览。
+                    if (linkOptions.onOpenLocal) { linkOptions.onOpenLocal(abs); return }
                     const result = await openLocalFileInternally(abs)
                     if (result === 'opened') return
                     // 无内部预览器 / html 过大：退回系统默认程序

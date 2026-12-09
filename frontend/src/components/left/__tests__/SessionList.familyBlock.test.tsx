@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { SessionList } from '../SessionList'
 import type { SessionDto } from '@/api/types'
 
-// [folder-group 2026-11-26] 普通会话（plain）日期用「相对今天」造：它落在项目分组，
-// 固定旧日期会被「超过3天收进更早」默认收起导致行不可见。派生/置顶/IM 成员不受归档影响。
+// [folder-group 2026-11-26 · 2026-12-04] 日期一律用「相对今天」造：普通会话、置顶、派生
+// 都会把「超过3天」的条目收进「更早」默认收起，写死旧日期会让断言看不到行。
 const recentIso = (daysAgo = 0): string => {
   const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - daysAgo); return d.toISOString()
 }
@@ -82,8 +82,8 @@ const render = (sessions: SessionDto[], extra: Partial<Parameters<typeof Session
 describe('SessionList · [session-family] 派生块', () => {
   it('派生块按源分组：源渲染成组标题，组内是它派生的会话；这些会话不再出现在项目分组里', () => {
     render([
-      mkSession('root', '2026-11-03T00:00:00Z'),
-      mkSession('child', '2026-11-02T00:00:00Z', { parent: 'root' }),
+      mkSession('root', recentIso(1)),
+      mkSession('child', recentIso(0), { parent: 'root' }),
       mkSession('plain', recentIso(0)),
     ])
     // 源是完整会话行：有家族色条 + 折叠按钮（与普通行同样的 hover/状态/时间）
@@ -103,10 +103,10 @@ describe('SessionList · [session-family] 派生块', () => {
 
   it('两个源 → 两个组标题；组可单独展开/收起', () => {
     render([
-      mkSession('rootA', '2026-11-06T00:00:00Z'),
-      mkSession('childA', '2026-11-05T00:00:00Z', { parent: 'rootA' }),
-      mkSession('rootB', '2026-11-04T00:00:00Z'),
-      mkSession('childB', '2026-11-03T00:00:00Z', { parent: 'rootB' }),
+      mkSession('rootA', recentIso(3)),
+      mkSession('childA', recentIso(2), { parent: 'rootA' }),
+      mkSession('rootB', recentIso(1)),
+      mkSession('childB', recentIso(1), { parent: 'rootB' }),
     ])
     expect(container.querySelectorAll('.family-group').length).toBe(2)
     expect(titlesIn('.family-block').length).toBe(4)
@@ -123,10 +123,10 @@ describe('SessionList · [session-family] 派生块', () => {
 
   it('同族同色、两族异色（--fam 一致/不一致）', () => {
     render([
-      mkSession('rootA', '2026-11-05T00:00:00Z'),
-      mkSession('childA', '2026-11-04T00:00:00Z', { parent: 'rootA' }),
-      mkSession('rootB', '2026-11-03T00:00:00Z'),
-      mkSession('childB', '2026-11-02T00:00:00Z', { parent: 'rootB' }),
+      mkSession('rootA', recentIso(2)),
+      mkSession('childA', recentIso(1), { parent: 'rootA' }),
+      mkSession('rootB', recentIso(1)),
+      mkSession('childB', recentIso(0), { parent: 'rootB' }),
     ])
     expect(famColor('rootA')).toBeTruthy()
     expect(famColor('childA')).toBe(famColor('rootA'))
@@ -142,8 +142,8 @@ describe('SessionList · [session-family] 派生块', () => {
 
   it('⭐ 置顶的创建者：置顶块里有整行，派生块里作为「源」组标题，不重复成行', () => {
     render([
-      mkSession('root', '2026-11-03T00:00:00Z', { pinned: true }),
-      mkSession('child', '2026-11-02T00:00:00Z', { parent: 'root' }),
+      mkSession('root', recentIso(1), { pinned: true }),
+      mkSession('child', recentIso(0), { parent: 'root' }),
     ])
     const pinnedSection = container.querySelectorAll('.left-section')[0]
     const pinnedTitles = Array.from(pinnedSection.querySelectorAll('.session-item')).map((e) => e.textContent ?? '')
@@ -159,8 +159,8 @@ describe('SessionList · [session-family] 派生块', () => {
   it('⭐ 置顶成员在派生块 / IM 块里出现时，行首是金色实心星（不是空白星）', () => {
     render(
       [
-        mkSession('root', '2026-11-03T00:00:00Z', { pinned: true }),
-        mkSession('child', '2026-11-02T00:00:00Z', { parent: 'root', pinned: true }),
+        mkSession('root', recentIso(1), { pinned: true }),
+        mkSession('child', recentIso(0), { parent: 'root', pinned: true }),
       ],
       { imSessionIds: new Set(['child']) },
     )
@@ -177,8 +177,8 @@ describe('SessionList · [session-family] 派生块', () => {
   it('⭐ IM ∩ 派生：同一会话在两块都出现，颜色一致', () => {
     render(
       [
-        mkSession('root', '2026-11-03T00:00:00Z'),
-        mkSession('child', '2026-11-02T00:00:00Z', { parent: 'root' }),
+        mkSession('root', recentIso(1)),
+        mkSession('child', recentIso(0), { parent: 'root' }),
       ],
       { imSessionIds: new Set(['child']) },
     )
@@ -201,8 +201,8 @@ describe('SessionList · [session-family] 三块可折叠', () => {
 
   it('派生块点标题收起/展开', () => {
     render([
-      mkSession('root', '2026-11-03T00:00:00Z'),
-      mkSession('child', '2026-11-02T00:00:00Z', { parent: 'root' }),
+      mkSession('root', recentIso(1)),
+      mkSession('child', recentIso(0), { parent: 'root' }),
     ])
     const label = container.querySelector('.family-label')!
     expect(titlesIn('.family-block').length).toBe(2)

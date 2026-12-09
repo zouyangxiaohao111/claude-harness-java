@@ -27,7 +27,7 @@ vi.mock('@/utils/monaco', () => ({
   monacoLangOf: () => 'markdown',
   MONACO_COMMON_OPTS: {},
 }))
-vi.mock('@/utils/standalonePreview', () => ({ openStandalone: vi.fn() }))
+vi.mock('@/utils/standalonePreview', () => ({ openStandalone: vi.fn(), previewKindOfPath: () => null }))
 
 const MD = '# 标题一\n\n这是一段**加粗**正文。\n\n- 列表项 A\n- 列表项 B\n'
 

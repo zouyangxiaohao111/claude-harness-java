@@ -148,15 +148,15 @@ public final class OutboundProxy {
     /**
      * 按目标地址决定是否走代理（OkHttp）。
      *
-     * <p>⭐ <b>只对境外官方域名生效</b>：`OpenAiSdkProvider.buildClient` 是 DeepSeek / Qwen / Azure
-     * 等<b>所有 OpenAI 兼容 provider 共用</b>的；若在这里无条件返回代理，给 ChatGPT 订阅配的代理
-     * 会把国内模型也一起送进 7897。用户明确要求「不用 ChatGPT 时其他模型不能走代理」。
+     * <p>⭐ <b>只对境外提供商域名生效</b>：`OpenAiSdkProvider.buildClient` 是 DeepSeek / Qwen / Azure
+     * 等<b>所有 OpenAI 兼容 provider 共用</b>的；若在这里无条件返回代理，给境外服务配的代理
+     * 会把国内模型也一起送进 7897。用户明确要求「不用境外服务时其他模型不能走代理」。
      *
      * @param urlOrHost baseUrl 或完整 URL（可为 null）
-     * @return 命中境外官方域名 → 代理；否则 null（直连）
+     * @return 命中境外提供商域名 → 代理；否则 null（直连）
      */
     public static Proxy httpProxyFor(String urlOrHost) {
-        if (!isForeignOfficialHost(hostOf(urlOrHost))) {
+        if (!isForeignProviderHost(hostOf(urlOrHost))) {
             return null;
         }
         return httpProxy();
@@ -164,7 +164,7 @@ public final class OutboundProxy {
 
     /** 按端点决定 ProxySelector（java.net.http）；规则同 {@link #httpProxyFor(String)}。 */
     public static ProxySelector selectorFor(String urlOrHost) {
-        if (!isForeignOfficialHost(hostOf(urlOrHost))) {
+        if (!isForeignProviderHost(hostOf(urlOrHost))) {
             return null;
         }
         return selector();
@@ -198,16 +198,26 @@ public final class OutboundProxy {
     /**
      * 需要代理的域名（按后缀匹配，覆盖子域）。
      *
-     * <p>只收「境内直连会被拒或需要跨境」的官方端点；国内厂商（deepseek / dashscope / 智谱…）
-     * 一律不在内 ⇒ 直连。新增境外厂商时在这里加一条即可。
+     * <p>只收「境内直连会被拒或需要跨境」的官方/合作伙伴端点；国内厂商（deepseek / dashscope /
+     * 智谱…）一律不在内 ⇒ 直连。新增境外厂商时在这里加一条即可。
+     *
+     * <p>域名清单 = {@code BuiltinProviderCatalog} 里「国际」组的全部 host：
+     * OpenAI / Anthropic / Google（Gemini API Key 用 generativelanguage，订阅用 cloudcode-pa，
+     * 两者都在 googleapis.com 下）/ OpenRouter / Groq / xAI / Mistral / OpenCode。
      */
-    static boolean isForeignOfficialHost(String host) {
+    static boolean isForeignProviderHost(String host) {
         if (host == null) {
             return false;
         }
         return host.equals("chatgpt.com") || host.endsWith(".chatgpt.com")
             || host.equals("openai.com") || host.endsWith(".openai.com")
-            || host.equals("anthropic.com") || host.endsWith(".anthropic.com");
+            || host.equals("anthropic.com") || host.endsWith(".anthropic.com")
+            || host.equals("googleapis.com") || host.endsWith(".googleapis.com")
+            || host.equals("openrouter.ai") || host.endsWith(".openrouter.ai")
+            || host.equals("api.groq.com")
+            || host.equals("api.x.ai") || host.endsWith(".x.ai")
+            || host.equals("api.mistral.ai") || host.endsWith(".mistral.ai")
+            || host.equals("opencode.ai") || host.endsWith(".opencode.ai");
     }
 
     private static InetSocketAddress parse(String raw) {

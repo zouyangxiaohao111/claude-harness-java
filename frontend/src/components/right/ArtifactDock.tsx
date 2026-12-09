@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { artifactsApi, type ArtifactContent, type SessionArtifactDto } from '@/api/artifacts'
+import { artifactsApi, artifactRevisionOf, type ArtifactContent, type SessionArtifactDto } from '@/api/artifacts'
 import { ApiError } from '@/api/rest'
 import { MarkdownTextV2 } from '@/markdown/vendor/renderer'
 import { monaco, monacoLangOf, MONACO_COMMON_OPTS } from '@/utils/monaco'
@@ -44,6 +44,25 @@ export interface ArtifactDockProps {
   /** 用户手动拖宽后回写（App 存 state，避免面板自己持有宽度） */
   width: number
   onWidthChange: (w: number) => void
+  /**
+   * 嵌入统一右栏（2026-12-07）时为 true：宽度交给外层面板，隐藏自带拖拽条。
+   * 三态预览/保存/产物列表/全屏/浏览器/关闭等能力全部保留。
+   */
+  embedded?: boolean
+  /**
+   * 编辑缓冲变化上报（2026-12-07 草稿保护）：`content !== baseline` 即 dirty。
+   * 单纯进入编辑态不上报 dirty；保存成功后 `data.content` 变新基线，自动回 clean。
+   */
+  onDraftChange?: (artifactId: string, content: string, baseline: string) => void
+  /**
+   * 重挂载时取 App 缓存的草稿（会话切走再回来）：仅当基线一致且确有修改时恢复。
+   */
+  getCachedDraft?: (artifactId: string) => { content: string; baseline: string } | null
+  /**
+   * 保存成功后回写列表元数据（2026-12-08）：后端 PUT 不推送，App 用真实返回值更新
+   * `sessionArtifacts` 行的 sizeBytes/updatedAt，避免等 15 秒轮询才拿到新版本号。
+   */
+  onSaved?: (artifactId: string, meta: { sizeBytes: number; updatedAt: string }) => void
 }
 
 /**
@@ -56,36 +75,130 @@ export interface ArtifactDockProps {
 const MIN_W = 320
 const MAX_W = 1600
 
+/**
+ * 保存返回的版本是否应临时压过列表行。
+ *
+ * <p>保存先于列表刷新落地：PUT 返回值是本地的真实新版本，而 props 里的列表行可能还没追上，
+ * 此时用 savedMeta 抵消旧 revision，避免保存后立刻重取到旧内容。但列表一旦追上/更新，
+ * 必须交回列表真实 metadata —— 否则一次保存会让该产物此后永远停在 savedMeta 版本，
+ * 远端 V3 更新再也刷不出来（B1 blocker）。
+ *
+ * <p>相等时间戳也交给列表行：那里可能带着 size/localPath 的新变化，不能被旧 override 遮蔽。
+ * 时间戳无效时：saved 无效 ⇒ 不用；列表无时间戳/无效而 saved 有效 ⇒ 临时信任 saved。
+ */
+function savedMetaSupersedes(
+  artifact: Pick<SessionArtifactDto, 'id' | 'updatedAt'>,
+  savedMeta: { id: string; updatedAt: string } | null,
+): boolean {
+  if (!savedMeta || savedMeta.id !== artifact.id) return false
+  if (!artifact.updatedAt) return true
+  const savedAt = Date.parse(savedMeta.updatedAt)
+  if (!Number.isFinite(savedAt)) return false
+  const realAt = Date.parse(artifact.updatedAt)
+  if (!Number.isFinite(realAt)) return true
+  return savedAt > realAt
+}
+
 export function ArtifactDock({
-  sessionId, artifact, items, initialEdit = false, onSelect, onClose, onExpand, width, onWidthChange,
+  sessionId, artifact, items, initialEdit = false, onSelect, onClose, onExpand, width, onWidthChange, embedded = false,
+  onDraftChange, getCachedDraft, onSaved,
 }: ArtifactDockProps) {
   const [data, setData] = useState<ArtifactContent | null>(null)
+  /** 当前 data 属于哪个产物：切换产物时旧 data 不得参与 dirty/恢复判断。 */
+  const [loadedId, setLoadedId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [mode, setMode] = useState<'preview' | 'source' | 'edit'>('preview')
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
+  /** 保存接口返回的真实版本，抵消 App 列表更新前的旧 revision（同值回写不重复重取）。 */
+  const [savedMeta, setSavedMeta] = useState<{ id: string; sizeBytes: number; updatedAt: string } | null>(null)
+  /** dirty 期间挂起刷新，取消/保存（dirty=false）后借此触发一次补取。 */
+  const [reloadTick, setReloadTick] = useState(0)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const boxRef = useRef<HTMLDivElement>(null)
+  const loadedIdRef = useRef<string | null>(null)
+  const loadedSessionRef = useRef<string | null>(null)
+  const loadedRevisionRef = useRef<string | null>(null)
+  const pendingRevisionRef = useRef<string | null>(null)
+  const prevInitialEditRef = useRef(false)
+  const dirtyRef = useRef(false)
 
   const kind = artifact ? artifactKindOf(artifact) : 'file'
   const editable = !!artifact && isTextArtifact(artifact)
   const isHtml = kind === 'html'
 
-  // 换产物 → 重置三态与内容（编辑态切走不保存，用户明确换了目标）
+  /** 同 id 更新时后端只变 updatedAt/sizeBytes（localPath 兜底）⇒ 作为内容版本。 */
+  const revision = useMemo(() => {
+    if (!artifact) return null
+    const meta = savedMetaSupersedes(artifact, savedMeta) ? savedMeta : null
+    return artifactRevisionOf(meta
+      ? { ...artifact, updatedAt: meta.updatedAt, sizeBytes: meta.sizeBytes }
+      : artifact)
+  }, [artifact, savedMeta])
+
+  // 列表行追上保存版本 ⇒ 清掉临时 override：
+  // 之后版本判断只认列表真实 metadata，远端新版本不会再被旧 savedMeta 挡住。
   useEffect(() => {
-    if (!artifact) return
+    if (!artifact || !savedMeta) return
+    if (savedMeta.id !== artifact.id) return
+    const savedAt = Date.parse(savedMeta.updatedAt)
+    const realAt = artifact.updatedAt ? Date.parse(artifact.updatedAt) : NaN
+    if (Number.isFinite(savedAt) && Number.isFinite(realAt) && realAt >= savedAt) setSavedMeta(null)
+  }, [artifact?.id, artifact?.updatedAt, savedMeta])
+  /** 已加载基线（仅属于当前产物、非二进制）。 */
+  const baseline = artifact && loadedId === artifact.id && data && !data.binary && data.content != null
+    ? data.content
+    : null
+  /** 编辑缓冲与基线不同 = dirty：此时绝不覆盖用户正在改的内容。 */
+  const isDirty = !!artifact && editable && baseline != null && draft !== baseline
+  dirtyRef.current = isDirty
+
+  // 换产物 or 同 id 版本变化 → 重取内容。
+  // 同 id 版本刷新保留用户当前 mode（预览/源码/编辑），只有换产物才重置三态。
+  useEffect(() => {
+    if (!artifact || revision == null) return
+    const sameArtifact = loadedIdRef.current === artifact.id && loadedSessionRef.current === sessionId
+    const sameRevision = sameArtifact && loadedRevisionRef.current === revision
+    if (sameRevision) {
+      // 用户在已打开的同一产物上点「编辑」：只切 mode，不必重取内容。
+      if (prevInitialEditRef.current !== initialEdit) {
+        prevInitialEditRef.current = initialEdit
+        setMode(initialEdit ? 'edit' : 'preview')
+      }
+      return
+    }
+    // dirty：不替换编辑缓冲/不清基线，只记录待刷新版本；取消/保存后再取最新。
+    if (sameArtifact && dirtyRef.current) {
+      pendingRevisionRef.current = revision
+      return
+    }
+
     let alive = true
     setLoading(true)
     setError(null)
     setData(null)
-    // 卡片「编辑」进入 → 直接编辑态；普通点开 → 预览
-    setMode(initialEdit ? 'edit' : 'preview')
-    artifactsApi.content(sessionId, artifact.id)
+    setLoadedId(null)
+    pendingRevisionRef.current = null
+    prevInitialEditRef.current = initialEdit
+    if (!sameArtifact) setMode(initialEdit ? 'edit' : 'preview')
+    artifactsApi.content(sessionId, artifact.id, revision)
       .then((d) => {
         if (!alive) return
+        const base = d.content ?? ''
+        // 会话切走再回来：服务端基线没变才恢复缓存草稿，避免覆盖别处的新内容。
+        const cached = getCachedDraft?.(artifact.id)
+        if (cached && cached.baseline === base && cached.content !== base) {
+          setDraft(cached.content)
+          setMode('edit')
+        } else {
+          setDraft(base)
+        }
         setData(d)
-        setDraft(d.content ?? '')
+        setLoadedId(artifact.id)
+        loadedIdRef.current = artifact.id
+        loadedSessionRef.current = sessionId
+        loadedRevisionRef.current = revision
         setLoading(false)
       })
       .catch((e) => {
@@ -95,7 +208,23 @@ export function ArtifactDock({
       })
     return () => { alive = false }
     // initialEdit 也在依赖里：右栏已开着同一产物时点「编辑」，也要切进编辑态
-  }, [sessionId, artifact?.id, initialEdit])
+  }, [sessionId, artifact?.id, revision, initialEdit, reloadTick, getCachedDraft])
+
+  // dirty 期间挂起了新版本：用户取消/保存使 dirty=false 后补取一次最新内容。
+  useEffect(() => {
+    if (!artifact || isDirty) return
+    const pending = pendingRevisionRef.current
+    if (pending && pending !== loadedRevisionRef.current) setReloadTick((t) => t + 1)
+  }, [artifact?.id, isDirty, revision])
+
+  // 上报真实 dirty：缓冲 ≠ 已加载基线。只进入编辑态不改内容 ⇒ 不算 dirty；
+  // 保存成功后 setData 把基线更新为缓冲内容 ⇒ 自动回 clean（缓存随之清空）。
+  useEffect(() => {
+    if (!artifact || !editable || !data || data.binary || data.content == null) return
+    if (loadedId !== artifact.id) return
+    const baseline = data.content
+    onDraftChange?.(artifact.id, draft, baseline)
+  }, [artifact?.id, editable, data, draft, loadedId, onDraftChange])
 
   // Monaco 只在源码/编辑态挂载（预览态用 iframe / Markdown，不需要编辑器实例）
   useEffect(() => {
@@ -133,9 +262,14 @@ export function ArtifactDock({
   })()
   const richPayload: StandalonePayload | null = useMemo(
     () => (artifact && richType
-      ? { v: 1, type: richType, title: artifact.title, artifact: { sessionId, artifactId: artifact.id } }
+      ? {
+          v: 1,
+          type: richType,
+          title: artifact.title,
+          artifact: { sessionId, artifactId: artifact.id, version: revision ?? undefined },
+        }
       : null),
-    [artifact?.id, richType, sessionId, artifact?.title],
+    [artifact?.id, richType, sessionId, artifact?.title, revision],
   )
   const rich = usePreviewContent(richPayload)
 
@@ -145,9 +279,21 @@ export function ArtifactDock({
     setSaving(true)
     setError(null)
     try {
-      await artifactsApi.saveContent(sessionId, artifact.id, content)
+      const res = await artifactsApi.saveContent(sessionId, artifact.id, content)
       setData((prev) => (prev ? { ...prev, content } : prev))
       setMode('preview')
+      // 保存成功即本地已是最新内容：清掉 dirty 期间的挂起版本，避免再重取一次。
+      pendingRevisionRef.current = null
+      if (res) {
+        const meta = { sizeBytes: res.sizeBytes, updatedAt: res.updatedAt }
+        setSavedMeta({ id: artifact.id, ...meta })
+        // 先认保存返回的版本：App 列表行更新到同值前，effect 也不会把它当“新版本”。
+        loadedRevisionRef.current = artifactRevisionOf({ ...artifact, ...meta })
+        // 已消费的 initialEdit 与当前 prop 对齐：保存本身已回到预览，
+        // effect 不能再把仍为 true 的 initialEdit 当成一次新的「进编辑」请求（B2）。
+        prevInitialEditRef.current = initialEdit
+        onSaved?.(artifact.id, meta)
+      }
     } catch (e) {
       setError(e instanceof ApiError ? e.userMessage() : String(e))
     } finally {
@@ -190,10 +336,12 @@ export function ArtifactDock({
   const isMarkdown = data?.mime === 'text/markdown'
 
   return (
-    <div className="artifact-dock" style={{ width }}>
-      <div className="ad-resizer" onMouseDown={startResize} title="拖拽调整宽度" />
+    <div className={`artifact-dock${embedded ? ' embedded' : ''}`} style={{ width: embedded ? '100%' : width }}>
+      {!embedded && <div className="ad-resizer" onMouseDown={startResize} title="拖拽调整宽度" />}
 
-      {/* 顶部：类型图标 + 文件名 + 全屏 / 浏览器 / 关闭(×) */}
+      {/* 顶部：类型图标 + 文件名 + 全屏 / 浏览器 / 关闭(×)
+          嵌入统一右栏时由外层标签栏承担标题/关闭/全屏动作，避免两套头。 */}
+      {!embedded && (
       <div className="ad-head">
         <span className={`ad-ico k-${kind}`}><ArtifactKindIcon kind={kind} size={13} /></span>
         <span className="ad-name" title={artifact.localPath ?? artifact.title}>{artifact.title}</span>
@@ -221,8 +369,7 @@ export function ArtifactDock({
           </button>
         </div>
       </div>
-
-      {/* 三态切换（仅文本类有；二进制没有编辑/源码概念） */}
+      )}
       {isText && (
         <div className="ad-modes" role="group" aria-label="查看模式">
           <button type="button" className={`ad-mode${mode === 'preview' ? ' on' : ''}`} onClick={() => setMode('preview')}>预览</button>

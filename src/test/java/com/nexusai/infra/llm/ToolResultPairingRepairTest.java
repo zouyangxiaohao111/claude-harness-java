@@ -199,6 +199,40 @@ class ToolResultPairingRepairTest {
         assertThat(out.get(1).toolCalls()).isEmpty();
     }
 
+    // ─────────── [BUG-6] 工具绑定 user 夹在 tool_result 之间（Skill 指令） ───────────
+
+    @Test
+    @DisplayName("[BUG-6] 历史已交错 [assistant(Skill,lookup) → tool(Skill) → user(技能指令) → tool(lookup)] "
+        + "→ 不丢弃真实 lookup 结果，透明重排为 assistant → tools → user（零占位伪造）")
+    void interleavedToolBoundUser_isReordered_realToolResultNotDropped() {
+        // WHY：Skill 的 user 技能指令带 sourceToolUseID = Skill tool_use id，被错误地排在
+        //   tool(Skill) 之后、tool(lookup) 之前。旧实现把该 user 当结果区段截断点 → lookup 判悬挂
+        //   补 "[Tool result missing]"，随后真实 lookup 结果被当孤儿丢弃（数据保真度灾难）。
+        ChatMessageDto asst = assistant("", call("toolu_skill"), call("toolu_lookup"));
+        ChatMessageDto skillResult = toolResult("toolu_skill", "skill-ok");
+        ChatMessageDto instruction = user("<command-name>demo</command-name>")
+            .withSourceToolUseID("toolu_skill");
+        ChatMessageDto lookupResult = toolResult("toolu_lookup", "lookup-real");
+        List<ChatMessageDto> in = List.of(user("go"), asst, skillResult, instruction, lookupResult);
+
+        List<ChatMessageDto> out = ToolResultPairingRepair.ensureToolResultPairing(in);
+
+        assertThat(out).hasSize(5);
+        assertThat(roles(out)).containsExactly(
+            Role.user, Role.assistant, Role.tool, Role.tool, Role.user);
+        assertThat(out.get(1)).isSameAs(asst);
+        assertThat(out.get(2).toolCallId()).isEqualTo("toolu_skill");
+        assertThat(out.get(2).content()).isEqualTo("skill-ok");
+        assertThat(out.get(3).toolCallId()).as("真实 lookup 结果必须保留").isEqualTo("toolu_lookup");
+        assertThat(out.get(3).content()).isEqualTo("lookup-real");
+        assertThat(out.get(4)).as("技能指令重排到全部 tool_result 之后（对象不变）").isSameAs(instruction);
+        assertThat(out).noneSatisfy(m -> assertThat(m.content())
+            .isEqualTo(ToolResultPairingRepair.SYNTHETIC_TOOL_RESULT_PLACEHOLDER));
+
+        // 幂等：重排后的列表再跑一次 → 零改动（同一引用）
+        assertThat(ToolResultPairingRepair.ensureToolResultPairing(out)).isSameAs(out);
+    }
+
     // ─────────── 边界② tool 结果无前置 tool_use（反向） ───────────
 
     @Test

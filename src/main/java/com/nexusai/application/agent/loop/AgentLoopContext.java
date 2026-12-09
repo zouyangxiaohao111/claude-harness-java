@@ -2405,6 +2405,11 @@ public record AgentLoopContext(
         java.util.List<String> resultIds = outcome.resultToolUseIds();
         java.util.Map<String, com.nexusai.application.agent.tool.ToolResult> resultById =
             pairResultsByToolUseId(results, resultIds);
+        // [BUG-6] 本批成功 append 了 tool_result 的调用（按 toolCalls 原序）——全部 tool_result
+        //   落完之后再逐个 flush 其 newMessages（见下方 3b），否则 Skill 的 user 指令会紧跟其
+        //   tool_result flush，把同批后续工具（如 lookup_entity）的 tool_result 隔断 →
+        //   ToolResultPairingRepair 丢弃真实结果并伪造 "[Tool result missing]"。
+        List<ToolUseBlock> toolsToFlush = new ArrayList<>(msg.toolCalls().size());
         for (ToolUseBlock call : msg.toolCalls()) {
             com.nexusai.application.agent.tool.ToolResult r = resultById.remove(call.id());
             if (r == null) {
@@ -2492,19 +2497,26 @@ public record AgentLoopContext(
             if (onMessage != null) {
                 onMessage.accept(toolResultMsg);
             }
-            // [fix-toolcalls-400 C] 该工具 newMessages 紧跟其 tool_result flush ·
-            //   对齐 CC toolExecution.ts:1478 addToolResult 先 / :1566-1570 newMessages 后。
+            // [fix-toolcalls-400 C] 该工具 newMessages 的 flush **延迟到 3b**（全部 tool_result
+            //   落完之后）· 对齐 CC toolExecution.ts:1478 addToolResult 先 / :1566-1570 newMessages 后。
             //   工具执行期 (StreamingToolExecutor dispatch → ToolResultApplier.apply) 只把 newMessages
-            //   暂存进 AgentState (stashNewMessages, 不立即 addAll); 此处 tool_result 落地后才 flush,
-            //   保证 state.messages 顺序 = assistant(tool_calls) → tool(tool_result) → user(newMessages),
-            //   否则 Read pdf pages 等 isMeta image user 消息夹在 assistant tool_calls 与 tool_result
-            //   之间 → provider 原序透传 → Anthropic 400 "assistant message with tool_calls must be
-            //   followed by tool messages"。无 newMessages 的工具 (多数) 缓存空, 本步无操作。
-            flushNewMessagesAfterToolResult(state, toolUseId, toolName);
+            //   暂存进 AgentState (stashNewMessages, 不立即 addAll)。
+            //   ⛔ [BUG-6] 不得在此处逐工具 flush：Skill 的 user 技能指令会落在它自己的 tool_result
+            //   之后、把同一 assistant 后续工具的 tool_result 隔断 → 内存序变成
+            //   assistant(N calls) → tool(Skill) → user(技能指令) → tool(lookup_entity)，
+            //   ToolResultPairingRepair 在 user 处截断结果区段，丢弃真实 lookup 结果并伪造错误。
+            //   正确顺序 = assistant(N calls) → tool(1..N) → user(newMessages...)。
+            toolsToFlush.add(call);
             traceEmit(ctx, new com.nexusai.application.agent.diff.TraceEvent(
                 com.nexusai.application.agent.diff.TraceEvent.Kind.TOOL_RESULT,
                 toolName, System.currentTimeMillis(),
                 java.util.Map.of("id", toolUseId, "isError", isError)));
+        }
+        // 3b. [BUG-6] 全部 tool_result 已连续落完 → 再按 toolCalls 原序逐个 flush 该工具的
+        //   newMessages。保证内存序恒为 assistant(N calls) → tool(1..N) → user(newMessages...)，
+        //   同批任一工具的 user 指令都不会夹在 tool_result 之间（Skill + lookup_entity 等批调用）。
+        for (ToolUseBlock call : toolsToFlush) {
+            flushNewMessagesAfterToolResult(state, call.id(), call.name());
         }
         // [fix-toolcalls-400 C] 兜底 drain: aborted/synthetic/配对缺口 等边缘路径下, 工具执行期已暂存
         //   但未在本轮任一 tool_result 后 flush 的 newMessages, 在全部 tool_result 之后统一落盘,

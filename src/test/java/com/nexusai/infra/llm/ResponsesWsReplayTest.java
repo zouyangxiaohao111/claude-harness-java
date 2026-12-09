@@ -69,11 +69,23 @@ class ResponsesWsReplayTest {
     @DisplayName("WS 请求带 client_metadata.session_id（codex ResponsesApiRequest 同形）")
     void wsRequestCarriesClientMetadata() {
         var req = ResponsesSdkProvider.buildWsRequest(
-            "gpt-6.1-sol", "sys", List.of(), null, 128000, "sess-1", "high", null);
+            "gpt-6.1-sol", "sys", List.of(), null, 128000, "sess-1", "high", null, false);
         assertThat(req._additionalProperties())
             .containsKey("client_metadata");
         assertThat(String.valueOf(req._additionalProperties().get("client_metadata")))
             .contains("session_id");
+    }
+
+    @Test
+    @DisplayName("store 开关映射到 wire：false=不存，true=存")
+    void storeFlagMapsToWire() {
+        var off = ResponsesSdkProvider.buildWsRequest(
+            "gpt-6.1-sol", "sys", List.of(), null, 128000, "sess-1", "high", null, false);
+        var on = ResponsesSdkProvider.buildWsRequest(
+            "gpt-6.1-sol", "sys", List.of(), null, 128000, "sess-1", "high", null, true);
+
+        assertThat(off.store()).contains(false);
+        assertThat(on.store()).contains(true);
     }
 
     @Test

@@ -105,7 +105,7 @@ public class ClaudeOAuthService {
      * token 端点专用 client。
      *
      * <p>⭐ 必须用 {@link OutboundProxy#dynamicSelector()} 而不是
-     * {@link OutboundProxy#selectorFor(String)}：后者只对白名单域名（openai/anthropic 系）生效，
+     * {@link OutboundProxy#selectorFor(String)}：后者只对境外提供商白名单域名生效，
      * {@code claude.ai} / {@code platform.claude.com} 不在表内，直连会在受限网络下失败。
      * 本 client 只发 OAuth 两个端点（都在境外），无条件按设置页「出站线路」走代理即正确；
      * ⛔ 不改 {@link OutboundProxy} 本身（它有别的通道在用）。

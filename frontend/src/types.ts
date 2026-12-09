@@ -124,6 +124,33 @@ export type FontSize = 'small' | 'medium' | 'large'
 
 export type RightTab = 'files' | 'tasks' | 'projects' | 'terminal'
 
+/**
+ * 统一右栏的标签键（2026-12-07 右栏改造）。
+ *
+ * <p>固定功能标签 + 两类可多开的资源标签：
+ * `file:<projectId>:<path>`（项目文件/变更文件）与 `artifact:<id>`（产物）。
+ * 固定标签为单例；资源标签按 key 去重。`RightTab` 保留给旧图标轨形态。
+ */
+export type RightPanelTabKey =
+  | 'overview'
+  | 'projects'
+  | 'artifacts'
+  | 'files'
+  | 'sources'
+  | 'team'
+  | 'run'
+  | 'terminal'
+  /** @deprecated 旧图标轨「任务」混合页；抽屉已无入口（独立「待办」= 'todo'）。保留仅为
+   *  `RightTab` → `setRightTab` 的类型兼容（App.tsx 的 `setRightTabCb` 入参更宽）。 */
+  | 'tasks'
+  | 'todo'
+  | 'browser'
+  | 'guide'
+  | `file:${string}`
+  | `artifact:${string}`
+  /** 统一右栏预览资源标签（附件 / 本地链接 → `PreviewBody`）。token 由 `previewTokenOf` 稳定生成。 */
+  | `preview:${string}`
+
 /** Settings navigation tabs (P2 expands from 4 → 8). */
 export type SettingsTab =
   | 'general'

@@ -35,6 +35,10 @@ const readDir = (absDir: string, destination: PermissionUpdateDestination = 'ses
 const setModeAcceptEdits = (destination: PermissionUpdateDestination = 'session'): PermissionUpdate => ({
   type: 'setMode', mode: 'acceptEdits', destination,
 })
+/** 计划批准第一档（bypass 可用时）· ExitPlanModeTool.checkPermissions → setMode(bypassPermissions) */
+const setModeBypass = (destination: PermissionUpdateDestination = 'session'): PermissionUpdate => ({
+  type: 'setMode', mode: 'bypassPermissions', destination,
+})
 const addDirs = (dirs: string[], destination: PermissionUpdateDestination = 'session'): PermissionUpdate => ({
   type: 'addDirectories', directories: dirs, destination,
 })
@@ -482,6 +486,57 @@ describe('[计划审批卡 2026-11-19] 折叠态截断提示 + 计划文件基�
     )
     expect(container.textContent).toContain('共 0 行')
     expect(container.textContent).not.toContain('未展开')
+  })
+})
+
+describe('[计划审批卡] 第一档跟随 bypass 可用性（CC buildPlanApprovalOptions）', () => {
+  const plan = '1. 第一步\n2. 第二步'
+
+  it('后端建议含 bypassPermissions ⇒ 主按钮「批准并绕过权限」，点击回传 setMode=bypassPermissions', () => {
+    // WHY：从绕过权限进入 plan 的会话批准计划后必须回到绕过；
+    //   旧实现固定回传 acceptEdits，用户会被降级成「可编辑」（sess-44695099）。
+    const onDecision = vi.fn()
+    render(
+      <PermissionBubble
+        request={req({
+          toolName: 'ExitPlanMode',
+          toolInput: { plan, planFilePath: '/tmp/plan.md' },
+          suggestions: [setModeBypass(), setModeAcceptEdits()],
+        })}
+        onDecision={onDecision}
+      />,
+    )
+    const primary = buttons().find((b) => b.textContent === '批准并绕过权限')
+    expect(primary).toBeTruthy()
+    expect(buttons().some((b) => b.textContent === '批准并执行')).toBe(false)
+
+    act(() => primary!.click())
+
+    const [id, decision, , , updates] = onDecision.mock.calls[0]
+    expect(id).toBe('r1')
+    expect(decision).toBe('allow')
+    expect(updates).toEqual([{ type: 'setMode', mode: 'bypassPermissions', destination: 'session' }])
+  })
+
+  it('无 bypass 建议 ⇒ 主按钮仍是「批准并执行」且回传 acceptEdits（既有行为不变）', () => {
+    const onDecision = vi.fn()
+    render(
+      <PermissionBubble
+        request={req({
+          toolName: 'ExitPlanMode',
+          toolInput: { plan, planFilePath: '/tmp/plan.md' },
+          suggestions: [setModeAcceptEdits(), { type: 'setMode', mode: 'default', destination: 'session' }],
+        })}
+        onDecision={onDecision}
+      />,
+    )
+    const primary = buttons().find((b) => b.textContent === '批准并执行')
+    expect(primary).toBeTruthy()
+
+    act(() => primary!.click())
+
+    const [, , , , updates] = onDecision.mock.calls[0]
+    expect(updates).toEqual([{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }])
   })
 })
 

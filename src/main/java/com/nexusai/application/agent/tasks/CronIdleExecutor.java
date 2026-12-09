@@ -2106,8 +2106,10 @@ public class CronIdleExecutor {
         //   createScheduledTaskFireMessage（role=system / subtype=scheduled_task_fire / isMeta=false）。
         //   前端 MessageList 已按该 subtype 渲染 system-notice；role=system 不进模型上下文
         //   （LlmAgentLoop:14626-14630 两条 provider 路径均过滤）⇒ 只做可见标记，不污染对话。
-        //   仅 cron（WORKLOAD_CRON）落提示，busy-queued / task-notification 不受影响。
-        final boolean isCronRun = NotificationQueue.WORKLOAD_CRON.equals(cmd.workload());
+        //   仅「真定时任务」落提示：workload=cron 且带 scheduleId。IM 入站消息（ImInboundRouter）
+//   复用了 WORKLOAD_CRON 但 scheduleId=null，不能把用户微信/飞书消息包成「定时任务」。
+final boolean isCronRun = NotificationQueue.WORKLOAD_CRON.equals(cmd.workload())
+            && cmd.scheduleId() != null && !cmd.scheduleId().isBlank();
         final String cronScheduleName = isCronRun ? resolveScheduleName(cmd.scheduleId()) : null;
         final java.util.concurrent.atomic.AtomicBoolean cronDoneNoticeSent =
             new java.util.concurrent.atomic.AtomicBoolean(false);

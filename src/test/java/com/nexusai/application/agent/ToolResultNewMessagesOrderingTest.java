@@ -75,6 +75,83 @@ class ToolResultNewMessagesOrderingTest {
         };
     }
 
+    /**
+     * 模拟 Skill：返回携带 user 技能指令的 newMessages（sourceToolUseID = 本次 tool_use id，
+     * 对齐 SkillToolImpl 的 tagMessagesWithToolUseID）。
+     */
+    private static Tool skillLikeTool(String name) {
+        return new Tool() {
+            @Override public String name() { return name; }
+            @Override public String description() { return "skill-like tool returning user instruction newMessages"; }
+            @Override public com.fasterxml.jackson.databind.JsonNode inputSchema() { return JSON.createObjectNode(); }
+            @Override public AgentToolResult execute(ToolUseBlock call) {
+                ChatMessageDto instruction = new ChatMessageDto(
+                    UUID.randomUUID().toString(), null, Role.user, "user",
+                    "<command-name>demo</command-name>\ninstructions", null, null, null, null, null,
+                    "刚刚", OffsetDateTime.now(), null, null, null,
+                    List.of(), List.of(), null,
+                    false, false, null, null, false, null, null, null)
+                    .withSourceToolUseID(call.id());
+                return ToolResult.successWithNewMessages(call.id(), "skill ok", List.of(instruction));
+            }
+            @Override public boolean isConcurrencySafe(com.fasterxml.jackson.databind.JsonNode input) { return true; }
+            @Override public String interruptBehavior() { return "block"; }
+        };
+    }
+
+    @Test
+    @DisplayName("[BUG-6] 批调用 [Skill(带 user newMessages) + lookup_entity] 不交错：assistant → tool(Skill) → tool(lookup) → user(技能指令)")
+    void multiToolBatch_skillNewMessagesFlushedOnlyAfterAllToolResults() {
+        Tool skillTool = skillLikeTool("Skill");
+        Tool lookupTool = TestContexts.dummyTool("lookup_entity");
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(skillTool);
+        registry.register(lookupTool);
+        AgentLoopContext ctx = TestContexts.agentLoopContext(registry, null, null, null, null);
+        AgentState state = new AgentState("sys", "sess-bug6-" + UUID.randomUUID().toString().substring(0, 8), null);
+        state.incrementTurn();
+        ToolUseContext perTurnTuc = ToolUseContext.of(
+                com.nexusai.application.agent.subagent.AgentContext.createAgentId(), "sess-bug6")
+            .withAvailableTools(List.of(skillTool, lookupTool));
+        String turnAssistantId = UUID.randomUUID().toString();
+
+        ToolUseBlock skillCall = new ToolUseBlock("call_skill_1", "Skill", JSON.createObjectNode());
+        ToolUseBlock lookupCall = new ToolUseBlock(
+            "call_lookup_1", "lookup_entity", JSON.createObjectNode().put("name", "张三"));
+        AssistantMessage msg = new AssistantMessage("I'll invoke skill then lookup", "tool_calls",
+            List.of(skillCall, lookupCall));
+
+        StreamingToolExecutor exec = AgentLoopContext.buildStreamingExecutor(
+            ctx, perTurnTuc, state, turnAssistantId, null, true, null, null);
+        assertThat(exec).as("availableTools 非空 → 必须构建出真实 executor").isNotNull();
+        exec.add(skillCall, ToolParent.of(turnAssistantId), null);
+        exec.add(lookupCall, ToolParent.of(turnAssistantId), null);
+
+        String result = AgentLoopContext.handleToolCallsTurn(
+            ctx, perTurnTuc, state, msg, "I'll invoke skill then lookup", 0, turnAssistantId,
+            exec, new ArrayList<>(), QuerySource.USER, null,
+            null, null, null, null, null);
+        assertThat(result).as("工具轮返回 continue 让外层 loop 继续").isEqualTo("continue");
+
+        List<ChatMessageDto> msgs = state.rawMessages();
+        assertThat(msgs).as("assistant + 2 条 tool_result + 1 条 user 技能指令").hasSize(4);
+        assertThat(msgs.get(0).role()).isEqualTo(Role.assistant);
+        // 意图锚（变异点）：两条 tool_result 必须连续，Skill 的 user 指令不得夹在中间
+        assertThat(msgs.get(1).role()).as("第 2 条必须是 tool_result").isEqualTo(Role.tool);
+        assertThat(msgs.get(1).toolCallId()).isEqualTo("call_skill_1");
+        assertThat(msgs.get(2).role()).as("[BUG-6] 第 3 条必须仍是 tool_result（lookup），不能被 user 隔断")
+            .isEqualTo(Role.tool);
+        assertThat(msgs.get(2).toolCallId()).isEqualTo("call_lookup_1");
+        assertThat(msgs.get(2).content())
+            .as("lookup_entity 的真实结果必须保留").isEqualTo("dummy: lookup_entity");
+        assertThat(msgs.get(3).role()).as("末条 = user 技能指令（全部 tool_result 之后）").isEqualTo(Role.user);
+        assertThat(msgs.get(3).sourceToolUseID()).as("技能指令打标 sourceToolUseID = Skill tool_use id")
+            .isEqualTo("call_skill_1");
+
+        // 修复后工具结果连续 → 发送边界修复零改动（同一引用，不再伪造 Tool result missing）
+        assertThat(com.nexusai.infra.llm.ToolResultPairingRepair.ensureToolResultPairing(msgs)).isSameAs(msgs);
+    }
+
     @Test
     @DisplayName("单工具带 newMessages：state.messages = assistant(tool_calls) → tool(tool_result) → user(isMeta 页图)")
     void newMessages_flushAfterSameToolToolResult() {

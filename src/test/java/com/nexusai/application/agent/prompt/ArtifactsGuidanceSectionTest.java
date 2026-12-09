@@ -39,8 +39,12 @@ class ArtifactsGuidanceSectionTest {
     }
 
     private static SystemPromptAssemblyInput inputWith(String sessionId) {
+        return inputWith(sessionId, Set.of("Read", "Edit"));
+    }
+
+    private static SystemPromptAssemblyInput inputWith(String sessionId, Set<String> tools) {
         return new SystemPromptAssemblyInput(
-                Set.of("Read", "Edit"),
+                tools,
                 "claude-sonnet-4-6",
                 List.of(),
                 List.of(),
@@ -59,7 +63,11 @@ class ArtifactsGuidanceSectionTest {
 
     /** 取该段 compute 的文本（未注册 / compute 返回 null ⇒ null）。 */
     private static String sectionText(String sessionId) throws Exception {
-        List<SystemPromptSection> sections = SystemPromptSections.buildDynamicSections(inputWith(sessionId));
+        return sectionText(inputWith(sessionId));
+    }
+
+    private static String sectionText(SystemPromptAssemblyInput input) throws Exception {
+        List<SystemPromptSection> sections = SystemPromptSections.buildDynamicSections(input);
         SystemPromptSection section = sections.stream()
                 .filter(s -> "artifacts_guidance".equals(s.name()))
                 .findFirst()
@@ -162,7 +170,36 @@ class ArtifactsGuidanceSectionTest {
     void noSessionMeansNoSection() throws Exception {
         NexusaiPaths.setConfigHomeDirOverride(tempDir.resolve("config-home").toString());
 
-        assertThat(sectionText(null)).isNull();
+        assertThat(sectionText((String) null)).isNull();
         assertThat(sectionText("  ")).isNull();
+    }
+
+    @Test
+    @DisplayName("有 Artifact 工具 ⇒ 主路径改为调用工具发布，并给出工具真实返回键 artifactId 作交付引用")
+    void artifactToolIsPrimaryPath() throws Exception {
+        NexusaiPaths.setConfigHomeDirOverride(tempDir.resolve("config-home").toString());
+
+        String text = sectionText(inputWith(SESSION, Set.of("Read", "Artifact")));
+
+        assertThat(text).as("HTML 报告/页面/看板优先调用 Artifact 工具").contains("Artifact");
+        assertThat(text).as("用工具返回的 id 作交付引用，而不是贴一串绝对路径").contains("artifactId");
+        assertThat(text).as("⛔ 工具 JSON 里没有 artifact_id，提示词不得引用不存在的字段")
+            .doesNotContain("artifact_id");
+        assertThat(text).as("单文件发布必须明确要求 self-contained（内联 CSS/JS、data URI 图片）")
+            .contains("self-contained").contains("data:");
+        assertThat(text).as("如实说明兄弟资源（./style.css 等）无法解析，不谎称多文件已支持")
+            .contains("cannot resolve sibling resources");
+        assertThat(text).as("仍保留二进制/固定位置的目录兜底").contains("copy the final file into this directory");
+        // 兜底仍要说明「系统扫目录」，但主路径是工具结果
+        assertThat(text).contains("system scans this");
+    }
+
+    @Test
+    @DisplayName("只读人格（无 Artifact/Write/Edit/Bash）⇒ 不注入写盘发布指令")
+    void readOnlyPersonalityGetsNoSection() throws Exception {
+        NexusaiPaths.setConfigHomeDirOverride(tempDir.resolve("config-home").toString());
+
+        assertThat(sectionText(inputWith(SESSION, Set.of("Read", "Glob", "Grep"))))
+            .as("没有写文件能力的人格不应被要求写盘/发布").isNull();
     }
 }

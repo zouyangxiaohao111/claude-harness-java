@@ -832,6 +832,9 @@ public class SessionArtifactService {
         // ignoreNulls=true：只更新非空列（size_bytes / updated_at），url / source_message_id 等
         // 本来就是 null 的列保持 null（MyBatis-Flex 默认忽略 null 字段，语义正好对上）。
         artifactMapper.update(row, true);
+        // [产物实时推送 2026-12-08] 用户编辑保存后，其它打开的预览/标签也能拿到新 updatedAt/size
+        // （created=false：这是更新已有行，不是新产物；⛔ 不新建事件/轮询通道）。
+        pushArtifactUpsert(sessionId, row, false);
         log.info("[artifact-edit] 写回产物内容成功 session={} artifactId={} 字节数={} 路径={}",
                 sessionId, artifactId, newSize, resolved);
         return new ArtifactContentUpdateResponse(row.getId(), newSize, now);
@@ -1241,6 +1244,55 @@ public class SessionArtifactService {
         }
     }
 
+    /**
+     * 显式发布专用：返回一个**严格晚于** {@code previousIso} 的 ISO-8601 时间戳文本。
+     *
+     * <p><b>WHY 不能直接用 {@code now}</b>：两次显式发布可能落在同一毫秒（Windows 时钟粒度），
+     * 或系统时钟回拨使 {@code now} 早于上次确认值；此时若照抄 {@code now}，DB 行
+     * {@code updated_at} 不变 ⇒ 前端 {@code artifactRevisionOf = updatedAt|sizeBytes|localPath}
+     * 判不出新版本，用户「重新发布」仍看不到刷新。
+     *
+     * <p>格式：本列是 TEXT，应用统一写 {@link java.time.OffsetDateTime#toString()}（带偏移、可含
+     * 小数秒），所以不存在「DB 把毫秒截断成秒」的问题；仍按 {@code Instant} 比较而不是字符串比较，
+     * 避免「带/不带小数秒」的字典序与时间序不一致。
+     *
+     * @param candidateIso 期望写入的时间（通常是 {@code OffsetDateTime.now().toString()}）
+     * @param previousIso  行上已有的更新时间（可能为 null / 历史非 ISO 文本）
+     * @return 保证严格晚于 {@code previousIso} 的时间戳文本；无法解析 previous 时原样返回 candidate
+     */
+    private static String strictlyLaterTimestamp(String candidateIso, String previousIso) {
+        java.time.OffsetDateTime previous = parseArtifactTimestamp(previousIso);
+        if (previous == null) {
+            return candidateIso;
+        }
+        java.time.OffsetDateTime candidate = parseArtifactTimestamp(candidateIso);
+        if (candidate != null && candidate.toInstant().isAfter(previous.toInstant())) {
+            return candidate.toString();
+        }
+        // candidate 缺失 / 同毫秒 / 时钟回拨 ⇒ 在「上次确认值」上前进 1ms（TEXT 列不会截断，
+        // 且 1ms 足以让 OffsetDateTime.toString() 产生不同文本）。
+        return previous.plusNanos(1_000_000L).toString();
+    }
+
+    /** 宽容解析产物时间戳：ISO 带偏移（应用写入格式）或 SQLite {@code datetime('now')} 的本地格式。 */
+    private static java.time.OffsetDateTime parseArtifactTimestamp(String iso) {
+        if (iso == null || iso.isBlank()) {
+            return null;
+        }
+        try {
+            return java.time.OffsetDateTime.parse(iso);
+        } catch (Exception ignored) {
+            // 历史行理论上不会是 SQLite 默认值（应用一直显式写 updated_at），但兜底不抛。
+        }
+        try {
+            return java.time.LocalDateTime.parse(iso, java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
+                    .atZone(java.time.ZoneId.systemDefault())
+                    .toOffsetDateTime();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void upsert(String sessionId, String kind, String title, String localPath, String url,
                         Long sizeBytes, String summary, String now, String sourceMessageId) {
         upsert(sessionId, kind, title, localPath, url, sizeBytes, summary, now, sourceMessageId, null);
@@ -1252,10 +1304,37 @@ public class SessionArtifactService {
      * @param origin 产物来源通道 · {@code deliverables} / {@code project-write}；
      *               {@code null} = 不标注（来源类条目、或调用方不关心）
      */
-    private void upsert(String sessionId, String kind, String title, String localPath, String url,
+    private UpsertResult upsertResult(String sessionId, String kind, String title, String localPath, String url,
                         Long sizeBytes, String summary, String now, String sourceMessageId,
                         String origin) {
-        try {
+        return upsertResult(sessionId, kind, title, localPath, url, sizeBytes, summary, now,
+                sourceMessageId, origin, RefreshPolicy.DEDUPE);
+    }
+
+    /**
+     * 写入策略 · 区分「旁路采集去重」与「显式发布强制刷新」。
+     *
+     * <p><b>WHY 不能用同一个「未变即跳过」</b>：目录扫描 / WriteEdit 钩子每 2 秒把目录里所有文件重走
+     * 一遍，若每次都刷新时间戳+推送，旧产物会被顶到最新且事件洪水；而用户点「重新发布」时，
+     * 哪怕文件 size/mtime 都没变（生成器输出确定、拷贝保留时间戳、粗粒度文件系统），
+     * 也必须产生一个**新版本**让前端按 {@code updatedAt} 判定并刷新 —— 「通常 mtime 会变」不是契约。
+     */
+    private enum RefreshPolicy {
+        /** 旁路采集：未变（大小同且 mtime 不晚于上次确认）⇒ 跳过时间戳刷新与推送。 */
+        DEDUPE,
+        /** 显式发布（Artifact 工具）：每次调用都确认一个新版本，未变也推进 updatedAt 并推 created=false。 */
+        FORCE_REFRESH
+    }
+
+    /**
+     * 幂等写入（带刷新策略）。
+     *
+     * @param policy {@link RefreshPolicy#DEDUPE}=未变即跳过；{@link RefreshPolicy#FORCE_REFRESH}=
+     *               即使 size/mtime 未变也把 updatedAt 严格推进到上次确认值之后并推 created=false
+     */
+    private UpsertResult upsertResult(String sessionId, String kind, String title, String localPath, String url,
+                        Long sizeBytes, String summary, String now, String sourceMessageId,
+                        String origin, RefreshPolicy policy) {
             // ⭐ 幂等键 = (session, kind, title) · **不含轮次**（V279 起）。
             //   WHY 去掉了 sourceMessageId（2026-11-10 用户裁定）：原键含轮次，而轮末
             //   syncDeliverablesFromDir 把「本轮 id」喂给目录里**每一个**文件 ⇒ 同一文件每轮
@@ -1281,12 +1360,12 @@ public class SessionArtifactService {
                 //       会把轮内监看（按 mtime 精确去重）的判断给压掉 ⇒ 编辑中不再实时推送。
                 //   ⛔ source 没有磁盘文件 ⇒ 走「url/大小/摘要全同」的记录级判据。
                 boolean unchanged = isUnchangedArtifact(existing, localPath, url, sizeBytes, summary);
-                if (unchanged) {
+                if (unchanged && policy == RefreshPolicy.DEDUPE) {
                     if (log.isDebugEnabled()) {
                         log.debug("[artifact-extract] UPSERT 未变（跳过刷新时间戳+推送） session={} kind={} title={}",
                                 sessionId, kind, title);
                     }
-                    return;
+                    return new UpsertResult(existing, false, false);
                 }
                 // 旧副本路径必须在覆盖前抓下来：新副本名带「路径 hash」，路径不变时同名覆盖，
                 // 路径变了（用户换了文件）则旧副本成为孤儿 —— 见下方 cleanupReplacedCopy。
@@ -1296,7 +1375,11 @@ public class SessionArtifactService {
                 existing.setUrl(url);
                 existing.setSizeBytes(sizeBytes);
                 existing.setSummary(summary);
-                existing.setUpdatedAt(now);
+                // 显式发布必须**严格晚于**上次确认值（同毫秒/时钟回拨/DB 文本精度都要考虑），
+                // 否则前端 artifactRevisionOf（updatedAt|sizeBytes|localPath）判不出新版本。
+                existing.setUpdatedAt(policy == RefreshPolicy.FORCE_REFRESH
+                        ? strictlyLaterTimestamp(now, existing.getUpdatedAt())
+                        : now);
                 // ⭐ 归属与通道**只在原本为空时补写**，已有值一律不覆盖。
                 // WHY：既然键里没有轮次，每轮都会走到这个分支；若无条件覆盖归属，这个文件就会
                 //   在历史轮次之间「搬家」（用户 2026-11-05 报过的正是这个）。首次产出那一轮
@@ -1320,7 +1403,7 @@ public class SessionArtifactService {
                 }
                 // [产物实时推送] 内容变了 → 推给前端（前端按 id 幂等更新，不重复插行）
                 pushArtifactUpsert(sessionId, existing, false);
-                return;
+                return new UpsertResult(existing, false, true);
             }
             SessionArtifactRecord row = new SessionArtifactRecord();
             row.setId("art-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8));
@@ -1344,11 +1427,29 @@ public class SessionArtifactService {
             }
             // [产物实时推送] 新产物 → 前端即时插入并按需自动展开侧栏
             pushArtifactUpsert(sessionId, row, true);
+            return new UpsertResult(row, true, true);
+    }
+
+    /**
+     * 幂等写入的**吞异常包装**（采集旁路专用）：任何入库异常只 WARN，绝不影响对话 / 扫描。
+     *
+     * <p>与 {@link #upsertResult} 分离的原因：目录扫描/写盘钩子是旁路增强，单条失败不能让整轮
+     * 采集崩掉；而显式发布（{@link #publishArtifactFile}）必须拿到「登记失败」这一事实，
+     * ⛔ 不能把「只落盘」当发布成功。
+     */
+    private void upsert(String sessionId, String kind, String title, String localPath, String url,
+                        Long sizeBytes, String summary, String now, String sourceMessageId,
+                        String origin) {
+        try {
+            upsertResult(sessionId, kind, title, localPath, url, sizeBytes, summary, now, sourceMessageId, origin);
         } catch (Exception e) {
             log.warn("[artifact-extract] 入库失败（跳过该条，不影响其它条目） session={} kind={} title={}: {}",
                     sessionId, kind, title, e.toString());
         }
     }
+
+    /** upsert 的结果：{@code record}=落库后的行；{@code created}=本次是否新建；{@code changed}=是否真的写入（false=未变跳过）。 */
+    private record UpsertResult(SessionArtifactRecord record, boolean created, boolean changed) {}
 
     /** 字符串 null/空白判定（归属/通道「只在原本为空时写入」用）。 */
     private static boolean isBlank(String s) {
@@ -1769,6 +1870,117 @@ public class SessionArtifactService {
             return false;
         }
     }
+
+    /**
+     * 显式发布一个**已落盘**的交付物并返回真实登记结果 · {@code Artifact} 工具专用入口。
+     *
+     * <p><b>WHY 需要它</b>（2026-12-08 用户裁定「直接引导调用产物发布，精准获取 id」）：
+     * 此前 {@code ArtifactTool} 只把文本写进 deliverables 目录再返回一段纯文本，<b>不登记 DB、
+     * 不生成 artifactId、不发 STOMP</b>；子目录（默认 {@code <slug>/index.html}）又不在单层目录扫描
+     * 范围内 ⇒ 工具「发布成功」却永远不出现在产物面板。本方法让「发布即登记」复用既有
+     * {@link #upsertResult}（同 DB 行、同 {@code pushArtifactUpsert} 事件、同唯一键），
+     * ⛔ 不新增事件/表/列，也不迁移历史数据。
+     *
+     * <p><b>身份 = 相对交付物目录的入口路径</b>（如 {@code report.html}、{@code deck/index.html}），
+     * 顶层文件与历史 {@code title=文件名} 同值（不变），子目录文件用相对路径避免「两个
+     * {@code index.html} 撞同一行」；返回的 {@code created} 来自 DB 写入结果，⛔ 不是「文件是否存在」。
+     *
+     * <p><b>每次调用 = 一个新版本</b>（2026-12-08 用户裁定「调用发布要精准获取并动态刷新」）：即使文件
+     * {@code size}/{@code mtime} 与上次完全相同，也走 {@link RefreshPolicy#FORCE_REFRESH} 推进真实行的
+     * {@code updated_at}（严格晚于上次确认值）并推 {@code created=false} 的既有 upsert 事件；
+     * 新建仍是 {@code created=true}。目录扫描 / WriteEdit 旁路不受影响（仍按未变去重，⛔ 不刷事件洪水）。
+     *
+     * <p><b>安全</b>：必须位于本会话 {@code deliverables} 目录内；拒绝符号链接与 realpath 越界
+     * （lexically 在目录内、实际指针指向外部的路径也不能过关）。
+     *
+     * @param sessionId        真实会话 id
+     * @param file             已落盘的绝对路径
+     * @param type             产物类型（仅随结果回传；现有 DB 只有 kind 列，不落 type）
+     * @param titleOverride    title 覆盖（通常 null ⇒ 用相对入口路径作 title）
+     * @param sourceMessageId  归属的 userMessageId（可为 null）
+     * @return 真实登记结果（id / kind / 入口 / title / 大小 / updatedAt / created）
+     * @throws ValidationException 路径越界 / 符号链接绕过 / 非普通文件 / 源码文件等
+     * @throws RuntimeException    DB 写入失败（由调用方明确报错，⛔ 不伪装成功）
+     */
+    public PublishedArtifact publishArtifactFile(String sessionId, Path file, String type,
+                                                 String titleOverride, String sourceMessageId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new ValidationException("产物发布缺少会话 id");
+        }
+        if (com.nexusai.common.SessionKeys.isNoSession(sessionId)) {
+            // 与 ArtifactCollectionHooks 同口径：⛔ 不把产物挂到假/哨兵会话上（那是伪造归属）。
+            throw new ValidationException("产物发布缺少真实会话 id（NO_SESSION）");
+        }
+        if (file == null) {
+            throw new ValidationException("产物发布缺少文件路径");
+        }
+        Path base = deliverablesDir(sessionId).toAbsolutePath().normalize();
+        Path target = file.toAbsolutePath().normalize();
+        if (target.equals(base) || !target.startsWith(base)) {
+            throw new ValidationException("产物路径越界（不在交付物目录内）: " + target);
+        }
+        try {
+            if (Files.isSymbolicLink(target)) {
+                throw new ValidationException("产物路径是符号链接，拒绝发布: " + target);
+            }
+            // realpath 双检：父目录里若有指向目录外的符号链接，lexically 仍 startsWith(base) 也要拦。
+            Path realBase = Files.exists(base) ? base.toRealPath() : base;
+            Path realTarget = target.toRealPath();
+            if (!realTarget.startsWith(realBase)) {
+                throw new ValidationException("产物路径经符号链接越界，拒绝发布: " + target);
+            }
+        } catch (ValidationException ve) {
+            throw ve;
+        } catch (java.io.IOException ioe) {
+            throw new ValidationException("产物路径校验失败: " + ioe.getMessage());
+        }
+        if (!Files.isRegularFile(target)) {
+            throw new ValidationException("产物不是普通文件，拒绝发布: " + target);
+        }
+        if (isSourceCodeFile(target)) {
+            throw new ValidationException("源码文件不能作为交付物发布: " + target);
+        }
+        String rel = base.relativize(target).toString().replace('\\', '/');
+        String title = clip(
+                (titleOverride != null && !titleOverride.isBlank()) ? titleOverride : rel, TITLE_MAX);
+        if (title == null) {
+            throw new ValidationException("产物标题为空，无法发布");
+        }
+        Long sizeBytes;
+        try {
+            sizeBytes = Files.size(target);
+        } catch (java.io.IOException e) {
+            sizeBytes = null;
+        }
+        String now = OffsetDateTime.now().toString();
+        // ⭐ 显式发布 = 用户「重新发布」的明确意图：即使 size/mtime 未变也必须确认一个新版本
+        //   （推进真实行 updatedAt + 推 created=false），否则前端按 updatedAt 判不出刷新。
+        //   目录扫描 / WriteEdit 旁路仍走 DEDUPE，不会每 2 秒发无意义事件。
+        UpsertResult result = upsertResult(sessionId, KIND_DELIVERABLE, title, target.toString(), null,
+                sizeBytes, null, now, sourceMessageId, ORIGIN_DELIVERABLES, RefreshPolicy.FORCE_REFRESH);
+        SessionArtifactRecord row = result.record();
+        log.info("[artifact-publish] 发布并登记 session={} id={} entry={} created={} type={}",
+                sessionId, row.getId(), rel, result.created(), type);
+        return new PublishedArtifact(row.getId(), sessionId, row.getKind(), type, rel,
+                row.getTitle(), row.getSizeBytes(), row.getUpdatedAt(), result.created());
+    }
+
+    /**
+     * 显式发布结果（供 {@code Artifact} 工具回执给模型/前端）。
+     *
+     * @param artifactId DB 行 id（{@code art-xxxxxxxx}）
+     * @param sessionId  会话 id
+     * @param kind       DB kind（{@code deliverable}）
+     * @param type       产物类型（slide_deck / presentation / visual_design / data_dashboard / page；仅回传）
+     * @param entry      相对交付物目录的入口路径（如 {@code deck/index.html}）
+     * @param title      展示 title（顶层=文件名；子目录=相对入口）
+     * @param sizeBytes  文件字节数（未知 → null）
+     * @param updatedAt  本次确认时间（显式发布**必定严格晚于**该行上次值；created=true 时为首次时间）
+     * @param created    本次是否新建 DB 行（⛔ 不是「文件是否存在」）
+     */
+    public record PublishedArtifact(String artifactId, String sessionId, String kind, String type,
+                                    String entry, String title, Long sizeBytes, String updatedAt,
+                                    boolean created) {}
 
     /**
      * 项目内文档入库（Write/Edit 写了 {@code docs/xxx.md} 这类文件时调用）· V279 起。

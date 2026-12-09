@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.nexusai.application.agent.LlmAgentLoop;
 import com.nexusai.application.agent.permission.PermissionMode;
 import com.nexusai.application.agent.permission.PermissionResult;
+import com.nexusai.application.agent.permission.PermissionUpdate;
 import com.nexusai.application.agent.permission.ToolPermissionContext;
 import com.nexusai.application.agent.tool.AbortController;
 import com.nexusai.application.agent.tool.AgentToolResult;
@@ -202,6 +203,35 @@ class EnterPlanModeExitPlanModeV2Test {
         assertThat(pr).isInstanceOf(PermissionResult.Ask.class);
         assertThat(((PermissionResult.Ask) pr).message()).isEqualTo("Exit plan mode?");
         assertThat(exitPlanModeTool.requiresUserInteraction()).isTrue();
+        // bypass 不可用（planCtx 的 available=false）⇒ 第一档回落 acceptEdits（CC :721-725）
+        List<PermissionUpdate> suggestions = ((PermissionResult.Ask) pr).suggestions();
+        assertThat(suggestions).hasSize(2);
+        assertThat(((PermissionUpdate.SetMode) suggestions.get(0)).mode())
+            .isEqualTo(PermissionMode.ACCEPT_EDITS);
+        assertThat(((PermissionUpdate.SetMode) suggestions.get(1)).mode())
+            .isEqualTo(PermissionMode.DEFAULT);
+    }
+
+    @Test
+    @DisplayName("ExitPlanMode bypass 可用 ⇒ 第一档建议 setMode=bypassPermissions（CC buildPlanApprovalOptions :716-720）")
+    void exitPlanModeSuggestsBypassWhenAvailable() {
+        // 对齐 CC：bypass 可用时 keep-context 第一档是「Yes, and bypass permissions」，
+        // 而不是固定 acceptEdits —— 否则从绕过权限进入 plan 的会话批准后会掉到可编辑模式。
+        ToolPermissionContext bypassPlanCtx = new ToolPermissionContext(
+            PermissionMode.PLAN, Map.of(), Map.of(), Map.of(), Map.of(),
+            true, false, Map.of(), false, false, PermissionMode.BYPASS_PERMISSIONS);
+        ToolUseContext ctx = ctxWithAppState(bypassPlanCtx, null);
+
+        PermissionResult pr = exitPlanModeTool.checkPermissions(JsonNodeFactory.instance.objectNode(), ctx);
+
+        assertThat(pr).isInstanceOf(PermissionResult.Ask.class);
+        List<PermissionUpdate> suggestions = ((PermissionResult.Ask) pr).suggestions();
+        assertThat(suggestions).hasSize(2);
+        assertThat(((PermissionUpdate.SetMode) suggestions.get(0)).mode())
+            .as("bypass 可用时第一档必须是绕过权限（CC ExitPlanModePermissionRequest.tsx:716-720）")
+            .isEqualTo(PermissionMode.BYPASS_PERMISSIONS);
+        assertThat(((PermissionUpdate.SetMode) suggestions.get(1)).mode())
+            .isEqualTo(PermissionMode.DEFAULT);
     }
 
     @Test

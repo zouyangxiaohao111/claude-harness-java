@@ -38,7 +38,7 @@ interface PlanApprovalSlotValue {
   request: PermissionRequestItem
   // 参数形状由 App 的实现决定，这里只做透传（组件内部以 as never 交给 PlanApprovalCard）
   onDecision: (...args: any[]) => void
-  onPlanClearContext?: (plan: string) => void
+  onPlanClearContext?: (plan: string, mode?: 'acceptEdits' | 'bypassPermissions') => void
 }
 export const PlanApprovalSlot = createContext<PlanApprovalSlotValue | null>(null)
 
@@ -83,7 +83,7 @@ import { useSubagentStore } from '@/stores/subagentStore'
 import { useChatStore, selectStreamIds, selectStreamBlock, LIVE_SEQ_BASE } from '@/stores/chatStore'
 import type { ApiFlowError } from '@/stores/chatStore'
 import { tasksApi } from '@/api/tasks'
-import { openStandalone, previewKindOfAttachment } from '@/utils/standalonePreview'
+import { openStandalone, previewKindOfAttachment, type StandaloneAttachment } from '@/utils/standalonePreview'
 
 /**
  * 知识库 ReAct 轮的用户消息 content 开头带 `<runtime_context scope="this_turn">…</runtime_context>`
@@ -566,11 +566,33 @@ const FINISH_REASON_COLOR: Record<string, string> = {
   content_filter: 'var(--warning)',
 }
 
+/**
+ * [回放结果语义] 非实时宿主（子代理 transcript 回放）的真实结局。
+ *
+ * <p>子代理详情没有会话流式态（`activeTurnKeys` 恒空），正文轮末状态行原先恒显示「已完成」，
+ * 与列表里的「未知/未收尾/失败/已停止/运行中」互相矛盾。宿主通过
+ * {@link MessageListProps.historicalOutcome} 显式注入真实结局；主聊天（实时会话）不传 ⇒ 文案保持原行为。
+ *
+ * <p>⚠️ 单值结局只作用于**最后一个有效 assistant 轮**（见渲染处的 `historicalOutcomeTurnKey`），
+ * 早前完整历史轮不染成末轮结局。
+ */
+export type HistoricalOutcome = 'running' | 'completed' | 'failed' | 'stopped' | 'incomplete' | 'unknown'
+
+/** 回放结局 → 状态行文案（与右栏 OUTCOME_META 同一套词；running 复用正文既有「正在执行」）。 */
+const HISTORICAL_OUTCOME_LABEL: Record<HistoricalOutcome, string> = {
+  running: '正在执行',
+  completed: '已完成',
+  failed: '失败',
+  stopped: '已停止',
+  incomplete: '未收尾',
+  unknown: '未知',
+}
+
 interface MessageListProps {
   /** [plan-approval inline] 待审批的 ExitPlanMode 请求：按 toolUseId 锚定到对应工具卡之后 */
   pendingPlanApproval?: PermissionRequestItem | null
   onPlanDecision?: PlanApprovalSlotValue['onDecision']
-  onPlanClearContext?: (plan: string) => void
+  onPlanClearContext?: (plan: string, mode?: 'acceptEdits' | 'bypassPermissions') => void
   /** 当前会话 id：父级订阅流式【稳定行序】（selectStreamIds → streamOrder）；流式块内容订阅下沉到每行
    *  StreamBlockRow（selectStreamBlock → streams[sid] 块对象），不再由 App 顶层订阅整条 streams 引用 */
   sessionId: string
@@ -592,6 +614,15 @@ interface MessageListProps {
    * <p>缺省（知识库等其它宿主未传）→ 回落 `!turnEnded`（有块且未 idle ⇒ 仍在跑）。
    */
   turnRunning?: boolean
+  /**
+   * [回放结果语义] 该轮真实结局（只在**非实时宿主**传，如子代理 transcript 回放）。
+   *
+   * <p>不传（主聊天）⇒ 轮末状态行维持「正在执行 / 已完成」旧行为。
+   * 传了 ⇒ **仅最后一个有效 assistant 轮**按真实结局渲染；「未知 / 未收尾」绝不显示「已完成」，
+   * `running` 与实时运行态同视觉（正在执行 + 波浪点 + 扫光条）。
+   * ⚠️ 不从正文文本推断状态，也不替代 `isRunningTurn` 的运行门控。
+   */
+  historicalOutcome?: HistoricalOutcome
   /**
    * 知识库引用点击（正文里的 `[N]` chip）。
    *
@@ -618,6 +649,14 @@ interface MessageListProps {
    * @param title       显示名（chip 上的 filename）
    */
   onOpenKbDoc?: (knowledgeId: string, title?: string | null) => void
+  /**
+   * 点击用户气泡里的**文件附件卡**（非图片 / 知识库 / 技能）→ 宿主决定打开方式。
+   *
+   * <p>主聊天 App 下一批注入：走统一右栏预览标签（`preview:<token>`）；**未注入时**
+   * 退回独立预览窗（`openStandalone`），知识库面板 / 子代理 transcript 等其它宿主零改动。
+   * 知识库 chip 与卡片上带 contentId 的知识库分支优先于本回调（见点击处实现）。
+   */
+  onOpenAttachment?: (item: StandaloneAttachment) => void
   /** 滚动贴底状态回调（「回到底部」按钮由 Composer 工具栏渲染 · 离底时 App 传 showToBottom=true） */
   onNearBottomChange?: (atBottom: boolean) => void
   /** [window-paging] 顶部「加载更早」（hasMore 时显示）：App 取窗口首条 beforeMessageId 拉前页 prependMessages */
@@ -645,6 +684,12 @@ interface MessageListProps {
   linkBaseDirs?: string[]
   /** 正文链接打不开时的提示（App 注入 toast；省略则只 console.warn）。 */
   onLinkUnresolved?: (href: string, reason: 'not-found' | 'too-large' | 'unsupported' | 'failed') => void
+  /**
+   * 主聊天 App 注入：正文里的本地链接（绝对/相对，左键与右键「在客户端内打开」）
+   * 优先交给统一右栏预览（`preview:<token>`）。未注入（知识库 / 子代理 transcript 等）
+   * ⇒ 沿旧通道：绝对路径交系统默认程序、相对路径走客户端内独立预览窗。
+   */
+  onOpenLocal?: (absPath: string) => void
   /** [历史轮用量] 后端按轮聚合的真实用量（键 = 发起该轮的 userMessageId · 只补消息级无 token 的轮） */
   turnUsageFallback?: Map<string, TurnUsageDto>
   /** [用户消息编辑重发] 用户气泡 hover 铅笔 → 裁剪该消息起全部对话并用新文本重发（App 注入）。
@@ -1654,7 +1699,7 @@ function TurnFooter({ artifactCount, changeCount, onOpen, usageLabel }: {
 /** 编辑态附件 chip：投递通道给的字段 + 上传回填的 contentId（`AcceptedAttachment` 本身不含它）。 */
 type EditAttachmentChip = AcceptedAttachment & { contentId?: string }
 
-export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, onEditResend, onForkTurn, onEditingChange, footer, highlighted, processExpanded, collapsedTailKeep, hiddenSegCount, turnHasIntermediate, isFinalOfTurn, isRunningTurn, liveTurnMs, showProcessHeader, turnDurationMs, turnKey, onToggleProcess, showHeader, groupTitle, summaryToolName, prose = false, onOpenPeerSession, systemInjected }: {
+export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, onOpenAttachment, onEditResend, onForkTurn, onEditingChange, footer, highlighted, processExpanded, collapsedTailKeep, hiddenSegCount, turnHasIntermediate, isFinalOfTurn, isRunningTurn, historicalOutcome, liveTurnMs, showProcessHeader, turnDurationMs, turnKey, onToggleProcess, showHeader, groupTitle, summaryToolName, prose = false, onOpenPeerSession, systemInjected }: {
   msg: ChatMessageDto
   onDelete: (id: string) => void
   /** [peer-message] 来源会话标题显式点击 → 打开该会话（仅点击；⛔ 渲染/事件不跳转） */
@@ -1663,6 +1708,8 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
   onOpenRefFile?: (path: string) => void
   /** 知识库文档 chip 点击：传了就在页面内右侧抽屉打开（见 {@link MessageListProps.onOpenKbDoc}） */
   onOpenKbDoc?: (knowledgeId: string, title?: string | null) => void
+  /** 文件附件卡点击（见 MessageListProps.onOpenAttachment）；知识库分支优先。 */
+  onOpenAttachment?: (item: StandaloneAttachment) => void
   /** [用户消息编辑重发] 见 MessageListProps */
   onEditResend?: (messageId: string, newText: string, onTrimmed?: () => void, attachments?: AttachmentRequest[]) => Promise<void>
   /**
@@ -1693,6 +1740,8 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
   isFinalOfTurn?: boolean
   /** [方案 3] 该轮是否**还在跑**（决定状态行显示「正在执行 + 动态时长 + 扫光条」而不是「已完成」）。 */
   isRunningTurn?: boolean
+  /** [回放结果语义] 该轮真实结局（非实时宿主注入；主聊天不传 ⇒ 旧文案不变）。 */
+  historicalOutcome?: HistoricalOutcome
   /** [方案 3] 本轮已耗时（ms · 进行中由父级每秒推进；结束态用 turnDurationMs）。 */
   liveTurnMs?: number | null
   /** 是否在该消息顶部渲染「已完成」行（每轮仅第一条含中间过程的消息渲染一次） */
@@ -2112,6 +2161,12 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
     && (intermediateReasoning !== '' || intermediateToolCalls.length > 0
       // [content-blocks] 折叠区里还有思考/工具段 ⇒ 同样要有「已完成/正在执行」开关
       || (foldBlockSegments ?? []).some((s) => s.kind !== 'text'))
+  /**
+   * [回放结果语义] 注入的 `running` 与实时运行态（`isRunningTurn`）同视觉：状态行「正在执行」+
+   * 波浪点 + 扫光条。只影响本行的**展示**，不参与 `activeTurnKeys` 的运行门控/计时。
+   */
+  const historicalRunning = historicalOutcome === 'running'
+  const runningLike = isRunningTurn === true || historicalRunning
   const turnDuration = formatTurnDuration(turnDurationMs)
   // [2026-11-01 方案 3] 进行中的实时时长：由父级每秒推进 `liveTurnMs`（见 MessageListInner 的 tick），
   //   这里只做格式化。缺省回落 turnDurationMs（旧数据 / 非轮次宿主）。
@@ -2537,9 +2592,13 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
               ))}
               {userFileAtts.map((a, i) => {
                 const ext = /\.([^./\\]+)$/.exec(a.filename ?? '')?.[1]?.toUpperCase().slice(0, 8) ?? ''
-                const open = () => (onOpenKbDoc && a.contentId
-                  ? onOpenKbDoc(a.contentId, a.filename)
-                  : openStandalone({ type: previewKindOfAttachment(a), title: a.filename ?? '预览', item: a }))
+                // KB chip / 卡片上的知识库分支优先；其次宿主注入的文件附件回调（统一右栏）；
+                // 都未提供时退回独立预览窗（旧行为，其它宿主零改动）。
+                const open = () => {
+                  if (onOpenKbDoc && a.contentId) { onOpenKbDoc(a.contentId, a.filename); return }
+                  if (onOpenAttachment) { onOpenAttachment(a); return }
+                  openStandalone({ type: previewKindOfAttachment(a), title: a.filename ?? '预览', item: a })
+                }
                 return (
                   <div
                     key={`file-${i}`}
@@ -2876,16 +2935,20 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
                 {/* [2026-11-01 方案 3] 状态行：进行中 =「正在执行 · 动态时长」+ 波浪点（与「思考中」同款）；
                     已结束 =「已完成 · 时长」。两者都可点击收起/展开 —— 用户裁定「未完成也能收」。
                     进行中收起后仍保留这一行 + 扫光条 ⇒ 一眼看出还在跑，但不再占屏幕。 */}
-                {showProcessHeader && (hasIntermediate || isRunningTurn || turnHasIntermediate) && (
+                {showProcessHeader && (hasIntermediate || runningLike || turnHasIntermediate) && (
                   <button
                     type="button"
-                    className={`turn-process-toggle${isRunningTurn ? ' running' : ''}`}
+                    className={`turn-process-toggle${runningLike ? ' running' : ''}`}
                     onClick={toggleProcess}
                     aria-expanded={processExpanded === true}
                     title={processExpanded ? '收起本轮中间过程' : '展开本轮中间过程'}
                   >
-                    <span className="turn-process-status">{isRunningTurn ? '正在执行' : '已完成'}</span>
-                    {isRunningTurn && (
+                    <span className="turn-process-status">{runningLike
+                      ? '正在执行'
+                      : historicalOutcome
+                        ? HISTORICAL_OUTCOME_LABEL[historicalOutcome]
+                        : '已完成'}</span>
+                    {runningLike && (
                       <span className="wave-dots" aria-hidden="true"><i /><i /><i /></span>
                     )}
                     {(isRunningTurn ? liveDuration : turnDuration) && (
@@ -2906,7 +2969,7 @@ export function Message({ msg, onDelete, onRunHtml, onOpenRefFile, onOpenKbDoc, 
                     ⛔ 必须与状态行**同条件**（showProcessHeader）：`isRunningTurn` 对该轮**每一行**
                     assistant 都成立，用它画就会每段各出一条（用户实测「扫光条有好几个」）。
                     一轮只能有一条 —— 它属于「本轮状态」，不属于任何单个 assistant 段。 */}
-                {showProcessHeader && isRunningTurn && <div className="exec-scan-line" aria-hidden="true" />}
+                {showProcessHeader && runningLike && <div className="exec-scan-line" aria-hidden="true" />}
                 {/* [2026-11-20 用户裁定] 系统注入行（技能清单 / 日期 / 工具清单变化）→ 放在
                     「已完成 / 正在执行」**下方**、折叠内容之上；跟随轮展开态（收起时与折叠区一起隐藏）。
                     父级已把这些行从按 seq 的位置摘掉，只挂在本轮的承载行（状态行落点）。 */}
@@ -3263,7 +3326,7 @@ const EMPTY_FOLD_KEYS: ReadonlySet<string> = new Set<string>()
  */
 const COLLAPSED_TAIL_SEGMENTS = 3
 
-function MessageListInner({ messages, sessionId, onDelete, conversationId, scrollSignal, thinking, turnRunning: turnRunningProp, onNearBottomChange, onOpenRefFile, onOpenKbDoc, onLoadOlder, jumpToMessage, onOpenRightTab, artifacts, onOpenArtifact, onEditArtifact, onOpenArtifactInBrowser, linkBaseDirs, onLinkUnresolved, turnUsageFallback, onEditResend, onForkTurn, foldedTurnCount = 0, onExpandOlder, onCitationClick, citationTitlesByMessage: citationTitleMapByMsg, tailFooter, prose = false, pendingPlanApproval, onPlanDecision, onPlanClearContext, peerHeldItems, peerHeldActing, peerHeldRowErrors, onPeerAccept, onPeerReject, onOpenPeerSession, focusPeer }: MessageListProps) {
+function MessageListInner({ messages, sessionId, onDelete, conversationId, scrollSignal, thinking, turnRunning: turnRunningProp, historicalOutcome, onNearBottomChange, onOpenRefFile, onOpenKbDoc, onOpenAttachment, onLoadOlder, jumpToMessage, onOpenRightTab, artifacts, onOpenArtifact, onEditArtifact, onOpenArtifactInBrowser, linkBaseDirs, onLinkUnresolved, onOpenLocal, turnUsageFallback, onEditResend, onForkTurn, foldedTurnCount = 0, onExpandOlder, onCitationClick, citationTitlesByMessage: citationTitleMapByMsg, tailFooter, prose = false, pendingPlanApproval, onPlanDecision, onPlanClearContext, peerHeldItems, peerHeldActing, peerHeldRowErrors, onPeerAccept, onPeerReject, onOpenPeerSession, focusPeer }: MessageListProps) {
   // 知识库引用 chip 开关（渲染期赋值：Message 深处按它决定是否把 [N] 转成链接）
   citationChipEnabled = !!onCitationClick
   citationTitlesByMessage = citationTitleMapByMsg ?? {}
@@ -3809,6 +3872,33 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
     }
     return rows
   }, [groups, apiErrorMap, rowKey])
+  /**
+   * [回放结果语义] 宿主结局只作用于**最后一个有效 assistant 轮**。
+   *
+   * <p><b>WHY 用 flatRows 而不是 `messages[messages.length-1]`</b>：
+   * <ul>
+   *   <li>`flatRows` 是既有轮次模型（groups → turnKey → anchorSeq 排序）的最终行序，
+   *       与「状态行落点」（firstAssistantRowKeys）同源，自造门控会漂移；</li>
+   *   <li>数组末项可能是 **tool 结果行**（`role=tool`，不进对话流）或被过滤的 system/meta 行
+   *       —— 取末项会漏掉真正所属的末轮；这里只推进 assistant 行，工具/系统行既不推进也不清空；</li>
+   *   <li>末轮含多段 assistant（思考/工具/收尾）时同属一个 turnKey，取最后一段仍是同一轮。</li>
+   * </ul>
+   * ⚠️ 末轮必须有 assistant 行（= 有过程头可标）；若最新一轮只有用户提问（尚无输出），
+   * 不把结局回落到更早的已完成轮。无 assistant 行 → null（没有状态行可标，不猜）。
+   */
+  const historicalOutcomeTurnKey = useMemo(() => {
+    if (flatRows.length === 0) return null
+    /** 末轮（最后一条可见行所属轮）。新一轮刚发出、尚无 assistant 行时它就是新轮本身。 */
+    const lastTurnKey = flatRows[flatRows.length - 1]!.turnKey
+    let assistantKey: string | null = null
+    for (const row of flatRows) {
+      if (row.kind === 'blk') { assistantKey = row.turnKey; continue }
+      if (row.kind === 'msg' && row.m.role === 'assistant') assistantKey = row.turnKey
+    }
+    // 末轮没有 assistant 行 ⇒ 宿主结局属于「还没有过程头的新轮」，
+    // ⛔ 不能回落到更早的已完成轮（那会把早前完整历史染成末轮失败/未知）。
+    return assistantKey === lastTurnKey ? assistantKey : null
+  }, [flatRows])
   // 【贴底·切会话】reset 的判据是【会话身份】（sessionId + conversationId）——
   //   只有真正切换会话 / partial 压缩·裁剪旋转 conversationId 才重置回最新（截图 / 打开会话停在最底部）。
   //   prepend 不改变身份，故「加载更多」不会触发贴底（⛔ 别再改回 [messages[0]?.id]：prepend 必然
@@ -4846,8 +4936,8 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
   // [正文链接 2026-11-27] 相对路径解析基准（交付物目录 → 绑定项目根）传给正文渲染器；
   //   引用稳定，避免 memo 失效。⛔ 必须在下面「空态 return」之前（hooks 不得条件执行）。
   const localLinkOptions = useMemo(
-    () => ({ baseDirs: linkBaseDirs ?? [], onUnresolved: onLinkUnresolved }),
-    [linkBaseDirs, onLinkUnresolved],
+    () => ({ baseDirs: linkBaseDirs ?? [], onUnresolved: onLinkUnresolved, onOpenLocal }),
+    [linkBaseDirs, onLinkUnresolved, onOpenLocal],
   )
   // 空态（置于所有 hooks 之后 · React 19 hooks 规则：hooks 前不得条件 return）
   //   ⚠️ 有待确认来信时必须渲染：新会话可能一条历史都没有，但 hold 卡要在流里可见
@@ -6065,7 +6155,7 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
           const rowNode = (
             <ErrorBoundary key={row.key} tag="MessageList.row.msg" compact
               title="这条消息显示失败" hint="其余内容不受影响。">
-              <MemoMessage msg={row.m} onDelete={onDelete} onRunHtml={openHtmlPreview} onOpenRefFile={onOpenRefFile} onOpenKbDoc={onOpenKbDoc}
+              <MemoMessage msg={row.m} onDelete={onDelete} onRunHtml={openHtmlPreview} onOpenRefFile={onOpenRefFile} onOpenKbDoc={onOpenKbDoc} onOpenAttachment={onOpenAttachment}
                 onEditResend={onEditResend}
                 onEditingChange={handleEditingChange}
                 onForkTurn={onForkTurn}
@@ -6079,6 +6169,7 @@ function MessageListInner({ messages, sessionId, onDelete, conversationId, scrol
                 turnHasIntermediate={firstIntermediateByTurn.has(row.turnKey)}
                 isFinalOfTurn={isFinalOfTurnFor(row)}
                 isRunningTurn={activeTurnKeys.has(row.turnKey)}
+                historicalOutcome={row.turnKey === historicalOutcomeTurnKey ? historicalOutcome : undefined}
                 liveTurnMs={(() => {
                   // 进行中：now - 该轮起点（每秒随 nowTick 推进）；非进行中返回 null（用静态 turnDurationMs）
                   if (!activeTurnKeys.has(row.turnKey)) return null

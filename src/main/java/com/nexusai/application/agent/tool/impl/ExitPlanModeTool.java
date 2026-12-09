@@ -438,17 +438,47 @@ public class ExitPlanModeTool implements Tool {
             log.debug("[ExitPlanModeTool] checkPermissions 返回 Ask('Exit plan mode?')（CC ExitPlanModeV2Tool.ts:234-238）");
         }
         // [plan-approval] 审批卡「执行方式」的可选项（对齐 CC buildPlanApprovalOptions）：
-        //   保留上下文执行 → setMode(acceptEdits)；手动批准编辑（CC: Yes, manually approve edits）→ setMode(default)。
+        //   bypass 可用 → 第一档 setMode(bypassPermissions)（CC "Yes, and bypass permissions"，
+        //   ExitPlanModePermissionRequest.tsx:716-720）；否则 setMode(acceptEdits)（"Yes, auto-accept edits"）。
+        //   手动批准编辑（CC: Yes, manually approve edits）→ setMode(default)。
         //   两者都是 SESSION 级（本次会话），与 CC 的 destination='session' 一致。
         //   用户点选后前端原样回传 updatedPermissions → onResponse 先 apply 再 complete，
         //   ExitPlanMode.execute 读到 mode != PLAN 即不再覆盖（CC 同序）。
+        //
+        //   ⛔ 旧实现固定 acceptEdits：进入 plan 前处于 bypassPermissions 的会话批准计划后
+        //   回落到 acceptEdits，用户必须手动切回绕过（sess-44695099 实测）。
+        PermissionMode elevatedMode = isBypassPermissionsModeAvailable(ctx)
+            ? PermissionMode.BYPASS_PERMISSIONS
+            : PermissionMode.ACCEPT_EDITS;
         List<PermissionUpdate> suggestions = List.of(
-            new PermissionUpdate.SetMode(PermissionUpdate.Destination.SESSION, PermissionMode.ACCEPT_EDITS),
+            new PermissionUpdate.SetMode(PermissionUpdate.Destination.SESSION, elevatedMode),
             new PermissionUpdate.SetMode(PermissionUpdate.Destination.SESSION, PermissionMode.DEFAULT));
         return new PermissionResult.Ask(
             "Exit plan mode?",
             new PermissionDecisionReason.Other("ExitPlanMode checkPermissions ask"),
             suggestions, null, input, null, false, null, List.of());
+    }
+
+    /**
+     * 当前会话是否允许绕过权限 · 决定计划批准第一档是 bypass 还是 acceptEdits
+     * （对齐 CC {@code buildPlanApprovalOptions} 的 {@code isBypassPermissionsModeAvailable}，
+     * ExitPlanModePermissionRequest.tsx:710-720）。
+     *
+     * <p>两个来源任一为真即可：per-turn / appState 上下文的可用位（{@code BypassPermissionsKillswitch}
+     * 三条件），或 {@code prePlanMode=bypassPermissions}（进入 plan 前确实在绕过模式 ⇒ 必然可用）。
+     */
+    private boolean isBypassPermissionsModeAvailable(ToolUseContext ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        ToolPermissionContext appTpc = appStateTpc(ctx);
+        if (appTpc != null && (appTpc.isBypassPermissionsModeAvailable()
+                || appTpc.prePlanMode() == PermissionMode.BYPASS_PERMISSIONS)) {
+            return true;
+        }
+        ToolPermissionContext turnTpc = ctx.permissionContext();
+        return turnTpc != null && (turnTpc.isBypassPermissionsModeAvailable()
+            || turnTpc.prePlanMode() == PermissionMode.BYPASS_PERMISSIONS);
     }
 
     @Override

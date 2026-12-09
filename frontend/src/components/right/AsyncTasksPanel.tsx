@@ -23,7 +23,55 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   pending: '等待', running: '运行中', completed: '已完成', failed: '失败', killed: '已停止',
 }
 
-export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false, onCount, maxRows = 0, showAll = false, onToggleShowAll }: {
+/**
+ * 停止单个后台任务（原 AsyncTasksPanel 行内停止的同一实现，供统一 RunTab 复用）。
+ *
+ * @return true = 调用方应刷新清单（成功 / 404 / 409 / 已知失败均刷新；仅网络/服务端错误不刷新）
+ */
+export async function killBackgroundTask(
+  taskId: string,
+  activeSessionId: string | null,
+  showToast: (msg: string, type?: 'success' | 'info') => void,
+): Promise<boolean> {
+  try {
+    const res = await tasksApi.killTask(taskId)
+    if (!res?.success) { showToast('停止失败', 'info'); return true }
+    showToast('任务已停止', 'success')
+    return true
+  } catch (e) {
+    // 404/409：任务已不存在或已非运行态 → 刷新清单 + 清本地子代理身份（原语义）
+    if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
+      showToast('该任务已结束（已刷新）', 'info')
+      if (activeSessionId) useSubagentStore.getState().forget(taskId, activeSessionId)
+      return true
+    }
+    showToast(e instanceof ApiError ? e.userMessage() : String(e), 'info')
+    return false
+  }
+}
+
+/** 停止当前会话全部异步任务（含部分失败如实提示，原语义）。 */
+export async function stopAllBackgroundTasks(
+  activeSessionId: string | null,
+  showToast: (msg: string, type?: 'success' | 'info') => void,
+): Promise<boolean> {
+  if (!activeSessionId) return false
+  try {
+    const res = await tasksApi.stopAllTasks(activeSessionId)
+    if (res?.success === false) {
+      const failedCount = res.failed ?? 0
+      showToast(failedCount > 0 ? `部分任务未能停止（${failedCount} 个）` : '部分任务未能停止', 'info')
+      return false
+    }
+    showToast('已发送全部停止', 'success')
+    return true
+  } catch (e) {
+    showToast(e instanceof ApiError ? e.userMessage() : String(e), 'info')
+    return false
+  }
+}
+
+export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false, onCount, maxRows = 0, showAll = false, onToggleShowAll, headless = false, onTasksChange, taskDetailId = null, onDetailClose, reloadToken }: {
   activeSessionId: string | null
   showToast: (msg: string, type?: 'success' | 'info') => void
   /** 折叠分组已提供标题 → 不再渲染自身标题行 */
@@ -35,10 +83,27 @@ export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false
   /** 是否展开全部（由父级统一控制 · 与运行 tab 其它分组共用） */
   showAll?: boolean
   onToggleShowAll?: () => void
+  /** 只保留 2s 轮询 + 详情弹窗，不渲染自身列表（统一 RunTab 使用同一份数据） */
+  headless?: boolean
+  /** 向父级上报真实任务清单（headless 下由 RunTab 统一渲染） */
+  onTasksChange?: (tasks: BackgroundTaskDto[]) => void
+  /** 受控详情入口：匹配到任务后打开原详情弹窗 */
+  taskDetailId?: string | null
+  onDetailClose?: () => void
+  /** 自增 → 立即重拉一次（停止后保持原“立即刷新”语义） */
+  reloadToken?: number
 }) {
   const [asyncTasks, setAsyncTasks] = useState<BackgroundTaskDto[]>([])
+  // 当前 asyncTasks 属于哪个会话：切会话后、旧列表清空重渲染前，禁止把上一会话的
+  //   列表通过 onTasksChange 短暂回灌给 RunTab。
+  const asyncTasksSession = useRef<string | null>(null)
   // [D2] 上报任务数给折叠组（0 → 折叠成一行）
   useEffect(() => { onCount?.(asyncTasks.length) }, [asyncTasks.length, onCount])
+  // headless：把同一份轮询结果交给统一 RunTab，避免父级再起一套 fetch
+  useEffect(() => {
+    if (asyncTasksSession.current !== activeSessionId) return
+    onTasksChange?.(asyncTasks)
+  }, [asyncTasks, activeSessionId, onTasksChange])
   /** 单个异步任务详情（点击列表行打开 · 用户 2026-10-21） */
   const [detail, setDetail] = useState<BackgroundTaskDto | null>(null)
   // 常驻展示（对齐子代理运行状况 · 无折叠）：2s 轮询始终执行 REST 兜底补录，子代理实时恢复
@@ -46,12 +111,37 @@ export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false
   // [刀 2c] 「缺席即删」宽限期计数：key = `${sessionId}|${taskId}` → 连续未出现在 REST 清单的次数。
   //   组件 ref（⛔ 不用模块级单槽：多会话同页会互相污染；key 带 sessionId 亦保证切换会话不串）。
   const restMissCount = useRef<Map<string, number>>(new Map())
+  // [session-epoch] 会话代际 + 请求序号：切会话/卸载后旧响应必须失效；同一会话内只允许
+  //   「比已应用响应更新」的请求落地。这样既防 A 会话慢响应回灌 B，也不会让正常慢请求
+  //   （延迟 > 2s 轮询）因为永远不是 latest 而被饿死。
+  const loadEpoch = useRef(0)
+  const requestSeq = useRef(0)
+  const lastAppliedSeq = useRef(0)
+
+  // 切会话：旧代在途请求全部作废，并先清列表，避免旧会话任务在新会话下短暂露出。
+  // 仅在 activeSessionId 变化/卸载时执行；同一会话的 2s 轮询失败不清现列表。
+  useEffect(() => {
+    loadEpoch.current += 1
+    requestSeq.current = 0
+    lastAppliedSeq.current = 0
+    restMissCount.current.clear()
+    asyncTasksSession.current = activeSessionId
+    setAsyncTasks([])
+    return () => { loadEpoch.current += 1 }
+  }, [activeSessionId])
 
   // 会话级加载（list(activeSessionId) 传会话 id · 弹窗打开时也刷新，确保会话隔离最新）
   const load = useCallback(() => {
     if (!activeSessionId) return
+    const epoch = loadEpoch.current
+    const seq = ++requestSeq.current
     tasksApi.list(activeSessionId)
       .then((list) => {
+        // 会话已切换/组件已卸载 → 丢弃；同一会话里已被更新的响应覆盖 → 丢弃。
+        if (epoch !== loadEpoch.current) return
+        if (seq <= lastAppliedSeq.current) return
+        lastAppliedSeq.current = seq
+        asyncTasksSession.current = activeSessionId
         // [subagent-restore 2026-08-25] REST 兜底补录：STOMP /topic/tasks 不重放历史事件，子代理
         //   task_started 若在 STOMP 断连/未订阅窗口被 drain 即丢失 → subagentStore 空 → 「子代理运行
         //   状况」区不显示。此处从 REST 同源（BackgroundTaskRunner 持久 task store）对子代理类型任务
@@ -135,7 +225,14 @@ export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false
     load()
     const t = setInterval(load, 2000)
     return () => clearInterval(t)
-  }, [load])
+  }, [load, reloadToken])
+
+  // 受控详情入口（统一 RunTab 的“查看详情”）：任务清单到达后再打开，避免时序空窗
+  useEffect(() => {
+    if (!headless || !taskDetailId) return
+    const task = asyncTasks.find((t) => t.id === taskDetailId)
+    if (task) setDetail(task)
+  }, [headless, taskDetailId, asyncTasks])
 
   // running 优先排序
   const sortedTasks = [...asyncTasks].sort((a, b) =>
@@ -145,54 +242,19 @@ export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false
     sortedTasks, (t) => t.status === 'running' || t.status === 'pending', showAll, maxRows,
   )
   const handleKillTask = async (taskId: string) => {
-    try {
-      const res = await tasksApi.killTask(taskId)
-      if (!res?.success) { showToast('停止失败', 'info'); void load(); return }
-      showToast('任务已停止', 'success')
-      void load()
-    } catch (e) {
-      // [stop-404/409 幂等] 任务已不存在或已非运行态（已结束/已移除）→ 刷新清单清掉幽灵"运行中"
-      //   ⚠️ 为什么 404 与 409 **都要认**（本批主因）：
-      //   后端 stopTask 对 **store-only running local_agent**（主会话后台化，不经 spawn）返回
-      //   NOT_RUNNING —— TaskController.java:229-231 把 NOT_RUNNING（以及 :233-235 的 UNSUPPORTED_TYPE）
-      //   映射为 409 Conflict。NOT_RUNNING 的语义就是「任务已结束/非运行态」；即便后端查到 status
-      //   仍是 running，killAsyncAgent 也以 runner 本地 tasks 地图为权威（首行 `tasks.get(taskId)`，
-      //   BackgroundTaskRunner.java:1233-1240），而这类任务按定义**不在**该地图 ⇒ 刀 3 永远走不到
-      //   「成功停止」分支，409 是它**唯一**可达的结果。若此处只认 404，后端那条回退把原来的 404
-      //   纠正成 409 之后，本分支再也命中不了 ⇒ 用户点停止不清卡片 ⇒ 卡片继续显示"运行中"
-      //   （正好是用户报的症状）——即「刀 3 + 刀 2a(仅 404)」互相抵消，比只做刀 2a 还差。
-      //   ⛔ 与 RightPanel.tsx 的收敛分支（404 || 409）保持同一状态码口径，两处不得再分叉。
-      if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
-        showToast('该任务已结束（已刷新）', 'info')
-        // [刀 2a] 除刷新清单外，补一次本地子代理身份清理（与 RightPanel handleKillSubagent 的 404/409
-        //   出口同语义：任务已不存在/已非运行态 ⇒ 清本地身份）。
-        //   WHY：本处理器此前从不碰 subagentStore ⇒ 在「异步任务」区点停止时，子代理卡片仍停在
-        //   "运行中"（子代理运行状况面板不收敛）。
-        //   ⚠️ 显式传 activeSessionId（第二个实参）——会话态不得经全局单槽读（forget 的
-        //   `sessionId ?? get().sessionId` 回落是给存量调用方的，新调用点一律显式传）。
-        if (activeSessionId) useSubagentStore.getState().forget(taskId, activeSessionId)
-        void load()
-        return
-      }
-      showToast(e instanceof ApiError ? e.userMessage() : String(e), 'info')
-    }
+    // 细节（404/409 收敛、subagentStore 清理）集中在 killBackgroundTask，统一 RunTab 复用同一实现
+    if (await killBackgroundTask(taskId, activeSessionId, showToast)) void load()
   }
   const handleStopAll = async () => {
-    if (!activeSessionId) return
-    try {
-      const res = await tasksApi.stopAllTasks(activeSessionId)
-      // [stop-all 假成功修正] 后端 success = (failed == 0)（TaskController.stopAll：NOT_RUNNING
-      //   幂等口径不算失败，只有真错才计入 failed）—— 失败时按 failed 数如实告知，
-      //   ⛔ 不再把「有任务没停掉」也报成功（用户裁定本批一起修）。
-      if (res?.success === false) {
-        const failedCount = res.failed ?? 0
-        showToast(failedCount > 0 ? `部分任务未能停止（${failedCount} 个）` : '部分任务未能停止', 'info')
-        return
-      }
-      showToast('已发送全部停止', 'success')
-    } catch (e) {
-      showToast(e instanceof ApiError ? e.userMessage() : String(e), 'info')
-    }
+    await stopAllBackgroundTasks(activeSessionId, showToast)
+  }
+  const closeDetail = () => {
+    setDetail(null)
+    onDetailClose?.()
+  }
+
+  if (headless) {
+    return detail ? <AsyncTaskDetailModal task={detail} onClose={closeDetail} onKill={handleKillTask} /> : null
   }
 
   return (
@@ -245,7 +307,7 @@ export function AsyncTasksPanel({ activeSessionId, showToast, hideHeader = false
         </div>
       )}
       {detail && (
-        <AsyncTaskDetailModal task={detail} onClose={() => setDetail(null)} onKill={handleKillTask} />
+        <AsyncTaskDetailModal task={detail} onClose={closeDetail} onKill={handleKillTask} />
       )}
     </>
   )

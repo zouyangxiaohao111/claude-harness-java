@@ -126,6 +126,9 @@ public final class ToolResultPairingRepair {
      *       （跨消息/消息内）→ 保留首次出现，后续剥离（CC :5698-5707，API "tool_use ids must be unique"）；</li>
      *   <li><b>空内容 / 已配对</b> → 已配对原样返回（含重复 tool_result 只留首条）；assistant 的 toolCalls
      *       被剥空且 content 为空白 → 补 {@link #TOOL_USE_INTERRUPTED_PLACEHOLDER}（CC :5725-5731）。</li>
+     *   <li><b>[BUG-6] 工具绑定 user 夹在结果之间</b> → 不当作区段截断点：暂存该 user（Skill 技能
+     *       指令，{@code sourceToolUseID} ∈ 本批 toolCalls），继续收集其后的真实 tool_result，
+     *       输出时透明重排为 {@code assistant → 全部 tool → user}，绝不丢弃真实结果或伪造占位。</li>
      * </ol>
      *
      * @param messages 出站消息列表（provider 入参，未被本方法修改）
@@ -219,12 +222,25 @@ public final class ToolResultPairingRepair {
             result.add(assistantMsg);
             lastVisibleRole = Role.assistant;
 
+            // [BUG-6] 提前算出本 assistant 的 tool_use id 集合 —— 结果区段扫描时用于识别
+            //   「工具绑定 user 消息」（Skill 技能指令等，sourceToolUseID ∈ 本批 toolCalls）。
+            List<String> toolUseIds = new ArrayList<>(keptCalls.size());
+            for (ToolCallDto tc : keptCalls) {
+                toolUseIds.add(tc.id());
+            }
+            Set<String> toolUseIdSet = new LinkedHashSet<>(toolUseIds);
+
             // 2) 前瞻该 assistant 的结果区段（紧随的 tool 消息；system 透明跳过）
+            //   [BUG-6] 工具绑定 user 消息（assistant(N calls) → tool(Skill) → user(技能指令) →
+            //   tool(lookup)）不得作为区段截断点：暂存到 deferredToolBoundUsers，稍后透明重排到
+            //   全部 tool_result 之后。否则真实 lookup 结果会被当成孤儿丢弃 + 伪造占位。
             int j = i + 1;
             List<ChatMessageDto> region = new ArrayList<>();
+            List<ChatMessageDto> deferredToolBoundUsers = new ArrayList<>();
             Set<String> presentIdSet = new LinkedHashSet<>();
             int nullIdCount = 0;
             boolean duplicateResults = false;
+            boolean toolBoundUserReordered = false;
             while (j < messages.size()) {
                 ChatMessageDto t = messages.get(j);
                 if (t == null || t.role() == null) {
@@ -235,8 +251,17 @@ public final class ToolResultPairingRepair {
                     j++;
                     continue;
                 }
+                if (t.role() == Role.user && isToolBoundUser(t, toolUseIdSet)) {
+                    deferredToolBoundUsers.add(t);
+                    j++;
+                    continue;
+                }
                 if (t.role() != Role.tool) {
                     break;
+                }
+                if (!deferredToolBoundUsers.isEmpty()) {
+                    // 该工具绑定 user 之后仍有本批 tool_result ⇒ 原序把结果区段隔断，需重排（BUG-6 回放）。
+                    toolBoundUserReordered = true;
                 }
                 region.add(t);
                 String id = t.toolCallId();
@@ -248,11 +273,6 @@ public final class ToolResultPairingRepair {
                 j++;
             }
 
-            List<String> toolUseIds = new ArrayList<>(keptCalls.size());
-            for (ToolCallDto tc : keptCalls) {
-                toolUseIds.add(tc.id());
-            }
-            Set<String> toolUseIdSet = new LinkedHashSet<>(toolUseIds);
             List<String> missingIds = new ArrayList<>();
             for (String id : toolUseIds) {
                 if (!presentIdSet.contains(id)) {
@@ -266,9 +286,16 @@ public final class ToolResultPairingRepair {
                 }
             }
 
-            if (missingIds.isEmpty() && orphanedIds.isEmpty() && !duplicateResults && nullIdCount == 0) {
+            if (missingIds.isEmpty() && orphanedIds.isEmpty() && !duplicateResults && nullIdCount == 0
+                    && !toolBoundUserReordered) {
                 // 已配对：区段原样（对象同一 · 位置不变 · 出站字节不变）
                 result.addAll(region);
+                // [BUG-6] 工具绑定 user 若已位于全部结果之后（无 tool_result 被其隔断）→ 原位追加，
+                //   顺序/引用均不变（幂等分支）。
+                if (!deferredToolBoundUsers.isEmpty()) {
+                    result.addAll(deferredToolBoundUsers);
+                    lastVisibleRole = Role.user;
+                }
                 i = j;
                 continue;
             }
@@ -280,8 +307,8 @@ public final class ToolResultPairingRepair {
             //   下面的合成/剥离逻辑完全照常执行。
             if (firstTimeReporting(assistantMsg.id(), missingIds)) {
                 log.warn("[ToolResultPairingRepair] 配对修复: 悬挂 tool_use={} 孤儿 tool_result={} 重复结果={} "
-                        + "无 id 结果={} · session={} assistantMsgId={} · {}",
-                    missingIds, orphanedIds, duplicateResults, nullIdCount,
+                        + "无 id 结果={} 工具绑定user重排={} · session={} assistantMsgId={} · {}",
+                    missingIds, orphanedIds, duplicateResults, nullIdCount, deferredToolBoundUsers.size(),
                     assistantMsg.sessionId(), assistantMsg.id(),
                     // [2026-11-01 抓现行] 只补观测，不改行为。用于回答「数据完好却报悬挂」时唯一还缺的事实：
                     //   缺失的 tool_use 在**本列表**里到底是「整条不存在」还是「存在但不在相邻区段」。
@@ -325,6 +352,12 @@ public final class ToolResultPairingRepair {
                 }
                 result.add(t);
             }
+            // 5) [BUG-6] 工具绑定 user 消息（Skill 技能指令等）透明重排到全部 tool_result 之后，
+            //    保持 assistant(N calls) → tool(1..N) → user(newMessages...) 的内存序。
+            if (!deferredToolBoundUsers.isEmpty()) {
+                result.addAll(deferredToolBoundUsers);
+                lastVisibleRole = Role.user;
+            }
             i = j;
         }
 
@@ -336,6 +369,23 @@ public final class ToolResultPairingRepair {
             log.debug("[ToolResultPairingRepair] 修复完成: {} → {} 条", messages.size(), result.size());
         }
         return result;
+    }
+
+    /**
+     * [BUG-6] 是否为「工具绑定 user 消息」：{@code Role.user} 且 {@code sourceToolUseID} 属于
+     * 当前 assistant 的 toolCalls（SkillTool 给技能指令打标 sourceToolUseID = Skill tool_use id，
+     * 对齐 CC SkillTool.ts:729-755 tagMessagesWithToolUseID）。
+     *
+     * <p>这类消息可能被错误地排在 {@code assistant(N calls) → tool(Skill) → user(技能指令) →
+     * tool(lookup)} 中间；它既不是工具结果、也不应截断结果区段，必须透明跳过并在输出时重排到
+     * 全部 tool_result 之后。普通 user 消息（sourceToolUseID 为空）不受影响，仍是区段边界。
+     */
+    private static boolean isToolBoundUser(ChatMessageDto m, Set<String> toolUseIds) {
+        return m != null
+            && m.role() == Role.user
+            && m.sourceToolUseID() != null
+            && !m.sourceToolUseID().isBlank()
+            && toolUseIds.contains(m.sourceToolUseID());
     }
 
     /**

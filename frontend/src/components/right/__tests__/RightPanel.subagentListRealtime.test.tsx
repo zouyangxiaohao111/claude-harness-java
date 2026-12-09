@@ -134,4 +134,41 @@ describe('右栏子代理列表 · 状态实时', () => {
       vi.useRealTimers()
     }
   })
+
+  it('切会话立即清空旧历史子代理；新会话请求失败也不能露上一会话的行', async () => {
+    listMock.mockImplementation((sessionId: string) => sessionId === SID
+      ? Promise.resolve([{ agentId: AGENT_HEX, agentType: 'local_agent', description: 'alice-A', status: 'completed', createdAt: 1 }])
+      : Promise.reject(new Error('session B failed')))
+
+    render(SID)
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(container.textContent).toContain('alice-A')
+    expect(container.querySelectorAll('.todo-row').length).toBe(1)
+
+    render('sess-2')
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(container.textContent, '切会话后不得残留 A 的历史行').not.toContain('alice-A')
+    expect(container.querySelectorAll('.todo-row').length, 'B 请求失败时列表必须为空').toBe(0)
+  })
+
+  it('同一会话 5s 刷新失败保留历史列表，不清空不重建行', async () => {
+    vi.useFakeTimers()
+    try {
+      listMock
+        .mockResolvedValueOnce([{ agentId: AGENT_HEX, agentType: 'local_agent', description: 'alice-keep', status: 'completed', createdAt: 1 }])
+        .mockRejectedValue(new Error('history poll failed'))
+
+      render(SID)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(container.textContent).toContain('alice-keep')
+      const rowBefore = container.querySelector('.todo-row')
+
+      act(() => { vi.advanceTimersByTime(5000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(container.textContent, '同会话轮询失败必须保留现列表').toContain('alice-keep')
+      expect(container.querySelector('.todo-row'), '失败不得清空/重建行').toBe(rowBefore)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

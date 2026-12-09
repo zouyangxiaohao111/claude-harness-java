@@ -51,6 +51,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.lang.Nullable;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Component;
 
@@ -433,13 +434,13 @@ public class AgentLoopContextFactory {
     public AgentLoopContext shared(String projectRoot) {
         // [批 3c] sessionId 传 null：本重载无会话形参（其会话值由调用方以 projectRoot 显式承载；
         //   projectRoot 非空时根本不走会话回落分支，见 freshSession）。
-        return build(null, null, null, freshSession(projectRoot, null), null);
+        return build(null, null, null, freshSession(projectRoot, null), null, null);
     }
 
     public AgentLoopContext forSession(String streamTopic, String streamSessionId, String streamUserMessageId) {
         // [批 3c] 会话标识取本方法已有的显式形参 streamSessionId（原经裸 MDC 会话槽在
         //   freshSession → resolveFallbackWorkspaceDir 内取，已改为形参穿透）。
-        return build(streamTopic, streamSessionId, streamUserMessageId, freshSession(null, streamSessionId), null);
+        return build(streamTopic, streamSessionId, streamUserMessageId, freshSession(null, streamSessionId), null, null);
     }
     /**
      * 会话 ctx · 主循环 run() 专用 5 参重载。
@@ -455,11 +456,30 @@ public class AgentLoopContextFactory {
      */
     public AgentLoopContext forSession(String streamTopic, String streamSessionId, String streamUserMessageId,
             AgentLoopContext.LoopSessionState session, ApplicationEventPublisher overridePublisher) {
-        return build(streamTopic, streamSessionId, streamUserMessageId, session, overridePublisher);
+        return build(streamTopic, streamSessionId, streamUserMessageId, session, overridePublisher, null);
+    }
+
+    /**
+     * 会话 ctx · 主循环 run() 专用 6 参重载（per-run 覆盖 wsTemplate）。
+     *
+     * <p><b>WHY 需要 overrideWsTemplate</b>：`LlmAgentLoop` 的 per-request 流上下文经
+     * {@code setStreamContext(...)} 注入到实例字段 {@code wsTemplate}（生产可为
+     * {@code ReactProgressRelay} 之类的 {@link SimpMessagingTemplate} 子类）。若本方法不把它
+     * 透传进 {@link #build}，build 会用工厂自身的全局 STOMP 单例，事件将绕过 per-run 通道
+     * （如江山问数 REACT 运行期 relay 收到 0 帧）。
+     *
+     * @param overrideWsTemplate per-run 覆盖的 STOMP 模板；{@code null} → 回落工厂单例
+     *                           {@code this.wsTemplate}（保持旧 5 参行为）。
+     */
+    public AgentLoopContext forSession(String streamTopic, String streamSessionId, String streamUserMessageId,
+            AgentLoopContext.LoopSessionState session, ApplicationEventPublisher overridePublisher,
+            @Nullable SimpMessagingTemplate overrideWsTemplate) {
+        return build(streamTopic, streamSessionId, streamUserMessageId, session, overridePublisher, overrideWsTemplate);
     }
 
     private AgentLoopContext build(String streamTopic, String streamSessionId, String streamUserMessageId,
-            AgentLoopContext.LoopSessionState session, ApplicationEventPublisher overridePublisher) {
+            AgentLoopContext.LoopSessionState session, ApplicationEventPublisher overridePublisher,
+            @Nullable SimpMessagingTemplate overrideWsTemplate) {
         if (session == null) {
             // [批 3c] sessionId = streamSessionId（build 调用链上已有的显式会话来源）。
             session = freshSession(null, streamSessionId);
@@ -494,7 +514,9 @@ public class AgentLoopContextFactory {
             skillCatalog, memoryPrefetcher, memoryStorage, tokenBudgetChecker,
             queryConfig, llmProviderFactory,
             transientErrorHandler, maxTokensHandler,
-            extractMemoriesAgent, autoDreamConsolidator, wsTemplate, streamTopic,
+            extractMemoriesAgent, autoDreamConsolidator,
+            // per-run 覆盖优先；null 回落工厂全局单例（旧 5 参行为不变）。
+            overrideWsTemplate != null ? overrideWsTemplate : wsTemplate, streamTopic,
             streamSessionId, streamUserMessageId,
             featureFlags != null ? featureFlags : FeatureFlags.ALL_DISABLED,
             reactiveCompactor, contextCollapse, skillDiscoveryPrefetch, skillSearchPrefetch,

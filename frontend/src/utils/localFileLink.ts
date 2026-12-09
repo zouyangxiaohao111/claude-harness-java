@@ -10,7 +10,7 @@
  * 运行程序 ⇒ 只放行常见文档/媒体类型，其余拒绝并留日志。
  */
 
-import { openStandalone, previewKindOfPath, type PreviewType } from '@/utils/standalonePreview'
+import { openStandalone, previewKindOfPath, type PreviewType, type StandalonePayload } from '@/utils/standalonePreview'
 
 /** 允许交给系统默认程序打开的类型（文档 / 图片 / 音视频）。 */
 const OPENABLE_EXT = /\.(?:html?|pdf|md|markdown|txt|log|csv|json|ya?ml|png|jpe?g|gif|webp|bmp|svg|mp4|webm|mov|m4v|mp3|wav|m4a|ogg|flac|docx?|xlsx?|pptx?|epub)$/i
@@ -162,29 +162,47 @@ export function mediaTypeOf(path: string): string | undefined {
 
 export type InternalOpenResult = 'opened' | 'too-large' | 'unsupported' | 'failed'
 
+/** 本地文件 → 预览载荷的构造结果（右栏与独立窗共用同一份构造规则）。 */
+export type LocalPreviewBuild =
+  | { ok: true; payload: StandalonePayload }
+  | { ok: false; reason: 'too-large' | 'unsupported' | 'failed' }
+
 /**
- * 在客户端内预览本地文件（独立预览窗，与产物「全屏」同一套渲染）。
+ * 本地绝对路径 → 可渲染的预览载荷（**唯一构造规则**，右栏/独立窗都走它）。
  *
- * <p>html 没有 path 源 ⇒ 先读文本再以 `code` 内联；超过
- * {@link INTERNAL_HTML_MAX_CHARS} 直接返回 `too-large`，由调用方退回系统浏览器。
+ * <p>html 没有可播放的 url/path 源 ⇒ 先读文本再以 `code` 内联（并保留 `item.path`
+ * 供 `previewTokenOf` 生成稳定的 `local:` 去重键）；超过 {@link INTERNAL_HTML_MAX_CHARS}
+ * 返回 `too-large`，由调用方退回系统浏览器。其余类型沿用 `item` 三态（path 源）。
  */
-export async function openLocalFileInternally(path: string): Promise<InternalOpenResult> {
+export async function buildLocalPreviewPayload(path: string): Promise<LocalPreviewBuild> {
   const type = internalPreviewTypeOf(path)
-  if (!type) return 'unsupported'
+  if (!type) return { ok: false, reason: 'unsupported' }
   const title = path.split(/[/\\]/).pop() || path
   try {
     if (type === 'html') {
       const { readFile } = await import('@tauri-apps/plugin-fs')
       const bytes = await readFile(path)
       const code = new TextDecoder('utf-8').decode(bytes)
-      if (code.length > INTERNAL_HTML_MAX_CHARS) return 'too-large'
-      openStandalone({ type: 'html', title, code })
-      return 'opened'
+      if (code.length > INTERNAL_HTML_MAX_CHARS) return { ok: false, reason: 'too-large' }
+      // 同时带 item.path：html 渲染读 code，但其 token 仍以本地路径为准（重复点击同文件去重）。
+      return { ok: true, payload: { type: 'html', title, code, item: { filename: title, path, mediaType: mediaTypeOf(path) } } }
     }
-    openStandalone({ type, title, item: { filename: title, path, mediaType: mediaTypeOf(path) } })
-    return 'opened'
+    return { ok: true, payload: { type, title, item: { filename: title, path, mediaType: mediaTypeOf(path) } } }
   } catch (e) {
-    console.warn('[localFileLink] 内部预览失败:', path, e)
-    return 'failed'
+    console.warn('[localFileLink] 构建本地预览载荷失败:', path, e)
+    return { ok: false, reason: 'failed' }
   }
+}
+
+/**
+ * 在客户端内预览本地文件（独立预览窗，与产物「全屏」同一套渲染）。
+ *
+ * <p>构造载荷的读取 / 体积上限逻辑复用 {@link buildLocalPreviewPayload}；
+ * 本函数保持旧的 `InternalOpenResult` 返回契约（调用方据此回退系统浏览器）。
+ */
+export async function openLocalFileInternally(path: string): Promise<InternalOpenResult> {
+  const built = await buildLocalPreviewPayload(path)
+  if (!built.ok) return built.reason
+  openStandalone(built.payload)
+  return 'opened'
 }
