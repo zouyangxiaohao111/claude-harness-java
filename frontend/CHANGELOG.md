@@ -2,6 +2,12 @@
 
 All notable changes to NexusAI will be documented in this file.
 
+## [0.1.96] - 2026-12-09
+
+### Added
+
+- 修复右栏预览与产物发布的 bug
+
 ## [0.1.94] - 2026-12-02
 
 ### Added
